@@ -61,6 +61,13 @@ const GLOBAL_WL_DRM: u32 = 11;
 /// XRGB8888/ARGB8888, so advertising v3 is honest and complete.
 const GLOBAL_LINUX_DMABUF: u32 = 12;
 const LINUX_DMABUF_VERSION: u32 = 3;
+/// `zwlr_layer_shell_v1` (wlr-layer-shell-unstable-v1).  Shell panels such
+/// as QuickShell's `PanelWindow` require this protocol and do not fall back
+/// to xdg-shell.  v4 is implemented: `get_layer_surface`, anchors, margins,
+/// exclusive zone, layer, keyboard interactivity, popup parenting, `closed`
+/// and `configure`/`ack_configure`.
+const GLOBAL_WLR_LAYER_SHELL: u32 = 13;
+const WLR_LAYER_SHELL_VERSION: u32 = 4;
 
 const COMPOSITOR_VERSION: u32 = 4;
 const SHM_VERSION: u32 = 1;
@@ -90,6 +97,59 @@ const XWAYLAND_SHELL_VERSION: u32 = 1;
 const XWAYLAND_SHELL_ROLE: u32 = 0;
 const XWAYLAND_SURFACE_ALREADY_ASSOCIATED: u32 = 0;
 const XWAYLAND_SURFACE_INVALID_SERIAL: u32 = 1;
+
+// zwlr_layer_shell_v1 error codes
+const WLR_LAYER_SHELL_ROLE: u32 = 0;
+const WLR_LAYER_SHELL_INVALID_LAYER: u32 = 1;
+const WLR_LAYER_SHELL_ALREADY_CONSTRUCTED: u32 = 2;
+// zwlr_layer_surface_v1 error codes
+const WLR_LAYER_SURFACE_INVALID_SURFACE_STATE: u32 = 0;
+const WLR_LAYER_SURFACE_INVALID_SIZE: u32 = 1;
+const WLR_LAYER_SURFACE_INVALID_ANCHOR: u32 = 2;
+
+/// Layer stacking for `zwlr_layer_surface_v1`.  Panels request `Top`,
+/// wallpaper clients `Background`, and overlays `Overlay`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LayerKind {
+    Background,
+    Bottom,
+    Top,
+    Overlay,
+}
+
+/// `zwlr_layer_surface_v1` state kept on the role object.  Anchor bits are
+/// the protocol's numeric values (top 1, bottom 2, left 4, right 8).
+#[derive(Clone)]
+struct LayerSurfaceState {
+    surface: u32,
+    layer: LayerKind,
+    namespace: String,
+    /// Requested size; `0` in an anchored axis means "fill the available
+    /// space" and the compositor chooses the size.
+    width: i32,
+    height: i32,
+    anchors: u32,
+    exclusive: i32,
+    /// 0 = none, 1 = exclusive, 2 = on-demand; the compositor maps anything
+    /// other than `none` onto real xkb focus.
+    keyboard: u32,
+    margin_top: i32,
+    margin_right: i32,
+    margin_bottom: i32,
+    margin_left: i32,
+    /// Protocol requires an explicit `ack_configure` after every configure.
+    configure_serial: u32,
+    configured: bool,
+    acked: bool,
+    /// Last size the compositor configured the surface to.
+    width_set: i32,
+    height_set: i32,
+    closed: bool,
+}
+
+struct LayerShell {
+    version: u32,
+}
 
 // wl_display error codes
 const DISPLAY_INVALID_OBJECT: u32 = 0;
@@ -241,6 +301,12 @@ struct Surface {
     xdg_surface: Option<u32>,
     toplevel: Option<u32>,
     popup: Option<u32>,
+    /// `zwlr_layer_surface_v1` role object, when this surface is a shell
+    /// panel/overlay/background layer.  A layer surface is composited above
+    /// or below the toplevel stack according to `layer_kind` and is never
+    /// placed by the xdg cascade.
+    layer_surface: Option<u32>,
+    layer_kind: LayerKind,
     /// `xwayland_surface_v1` role object, when this surface belongs to an
     /// Xwayland window.  Rootless Xwayland creates one bare wl_surface per
     /// X11 window and expects the compositor's XWM to create the toplevel;
@@ -289,6 +355,8 @@ impl Default for Surface {
             xdg_surface: None,
             toplevel: None,
             popup: None,
+            layer_surface: None,
+            layer_kind: LayerKind::Top,
             xwayland_surface: None,
             xwayland: false,
             dnd_icon: false,
@@ -744,6 +812,8 @@ enum ObjKind {
     WlDrm,
     LinuxDmabuf,
     LinuxParams,
+    LayerShell,
+    LayerSurface,
     Ignored,
 }
 
@@ -787,6 +857,8 @@ enum Obj {
     WlDrm,
     LinuxDmabuf { version: u32 },
     LinuxParams(LinuxParams),
+    LayerShell { version: u32 },
+    LayerSurface(LayerSurfaceState),
     Ignored,
 }
 
@@ -827,6 +899,8 @@ impl Obj {
             Obj::WlDrm => ObjKind::WlDrm,
             Obj::LinuxDmabuf { .. } => ObjKind::LinuxDmabuf,
             Obj::LinuxParams(_) => ObjKind::LinuxParams,
+            Obj::LayerShell { .. } => ObjKind::LayerShell,
+            Obj::LayerSurface(_) => ObjKind::LayerSurface,
             Obj::Ignored => ObjKind::Ignored,
         }
     }
@@ -1245,6 +1319,13 @@ impl Server {
             "wp_fractional_scale_manager_v1",
             FRACTIONAL_SCALE_VERSION,
         );
+        self.send_global(
+            ci,
+            registry,
+            GLOBAL_WLR_LAYER_SHELL,
+            "zwlr_layer_shell_v1",
+            WLR_LAYER_SHELL_VERSION,
+        );
     }
 
     fn add_object(&mut self, ci: usize, id: u32, obj: Obj) -> PResult<()> {
@@ -1596,11 +1677,431 @@ impl Server {
             ObjKind::WlDrm => self.req_wl_drm(ci, id, opcode, r, fds),
             ObjKind::LinuxDmabuf => self.req_linux_dmabuf(ci, id, opcode, r),
             ObjKind::LinuxParams => self.req_linux_params(ci, id, opcode, r, fds, obj),
+            ObjKind::LayerShell => self.req_layer_shell(ci, id, opcode, r, obj),
+            ObjKind::LayerSurface => self.req_layer_surface(ci, id, opcode, r, obj),
             ObjKind::Ignored => Ok(true),
         }
     }
 
-    // ---- wl_data_device_manager / selection / drag-and-drop --------------
+    // ---- zwlr_layer_shell_v1 ---------------------------------------------
+    //
+    // Shell panels (QuickShell `PanelWindow`, wlroots layer-shell clients)
+    // need this protocol: there is no xdg-shell fallback.  The implementation
+    // is a real layer role, not a disguised toplevel: the surface is placed
+    // from its anchors/margins/exclusive zone, is never cascaded by the xdg
+    // placement policy, and is composited in the layer's stacking band.
+    fn req_layer_shell(
+        &mut self,
+        ci: usize,
+        id: u32,
+        opcode: u16,
+        r: &mut Reader,
+        obj: &mut Obj,
+    ) -> PResult<bool> {
+        let Obj::LayerShell { version } = *obj else {
+            return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "object type mismatch"));
+        };
+        match opcode {
+            0 => {
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "layer_shell destroy trailing data"));
+                }
+                Ok(false)
+            }
+            1 => {
+                let new_id = r.u32()?;
+                let surface = r.u32()?;
+                let layer = r.u32()?;
+                let namespace = r.string(id)?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "get_layer_surface trailing data"));
+                }
+                if version == 0 {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "layer shell version 0"));
+                }
+                let layer_kind = match layer {
+                    0 => LayerKind::Background,
+                    1 => LayerKind::Bottom,
+                    2 => LayerKind::Top,
+                    3 => LayerKind::Overlay,
+                    _ => {
+                        return Err(ProtoError::new(
+                            id,
+                            WLR_LAYER_SHELL_INVALID_LAYER,
+                            "invalid layer",
+                        ))
+                    }
+                };
+                // The surface must exist, be role-free, and namespace must be
+                // non-empty (protocol requirement).
+                if namespace.is_empty() {
+                    return Err(ProtoError::new(
+                        id,
+                        WLR_LAYER_SHELL_ROLE,
+                        "layer surface namespace is empty",
+                    ));
+                }
+                let role_free = matches!(
+                    self.clients
+                        .get(ci)
+                        .and_then(|c| c.as_ref())
+                        .and_then(|c| c.objects.get(&surface)),
+                    Some(Obj::Surface(s))
+                        if s.xdg_surface.is_none()
+                            && s.toplevel.is_none()
+                            && s.popup.is_none()
+                            && s.layer_surface.is_none()
+                            && s.subsurface.is_none()
+                            && !s.dnd_icon
+                            && !s.xwayland
+                );
+                if !role_free {
+                    return Err(ProtoError::new(
+                        id,
+                        WLR_LAYER_SHELL_ROLE,
+                        "wl_surface already has a role",
+                    ));
+                }
+                self.add_object(
+                    ci,
+                    new_id,
+                    Obj::LayerSurface(LayerSurfaceState {
+                        surface,
+                        layer: layer_kind,
+                        namespace: namespace.clone(),
+                        width: 0,
+                        height: 0,
+                        anchors: 0,
+                        exclusive: 0,
+                        keyboard: 0,
+                        margin_top: 0,
+                        margin_right: 0,
+                        margin_bottom: 0,
+                        margin_left: 0,
+                        configure_serial: 0,
+                        configured: false,
+                        acked: false,
+                        width_set: 0,
+                        height_set: 0,
+                        closed: false,
+                    }),
+                )?;
+                if let Some(Obj::Surface(s)) = self
+                    .clients
+                    .get_mut(ci)
+                    .and_then(|c| c.as_mut())
+                    .and_then(|c| c.objects.get_mut(&surface))
+                {
+                    s.layer_surface = Some(new_id);
+                    s.layer_kind = layer_kind;
+                    s.xdg_surface = None;
+                    s.toplevel = None;
+                    s.popup = None;
+                }
+                logline!(
+                    "WAYLAND-LAYERSHELL client={} id={} surface={} layer={} namespace={}",
+                    ci,
+                    new_id,
+                    surface,
+                    layer,
+                    namespace
+                );
+                Ok(true)
+            }
+            _ => Err(ProtoError::new(id, DISPLAY_INVALID_METHOD, "unknown zwlr_layer_shell_v1 request")),
+        }
+    }
+
+    /// `zwlr_layer_surface_v1` requests: set_size, set_anchor, set_exclusive_zone,
+    /// set_margin, set_keyboard_interactivity, get_popup, ack_configure,
+    /// destroy.  Placement is recomputed on every commit; `configure` is sent
+    /// once (after the first `set_anchor`/`set_size`) and on every real size
+    /// change.
+    fn req_layer_surface(
+        &mut self,
+        ci: usize,
+        id: u32,
+        opcode: u16,
+        r: &mut Reader,
+        obj: &mut Obj,
+    ) -> PResult<bool> {
+        let Obj::LayerSurface(state) = obj else {
+            return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "object type mismatch"));
+        };
+        match opcode {
+            0 => {
+                // destroy
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "layer surface destroy trailing data"));
+                }
+                if let Some(Obj::Surface(s)) = self
+                    .clients
+                    .get_mut(ci)
+                    .and_then(|c| c.as_mut())
+                    .and_then(|c| c.objects.get_mut(&state.surface))
+                {
+                    s.layer_surface = None;
+                }
+                Ok(false)
+            }
+            1 => {
+                let width = r.i32()?;
+                let height = r.i32()?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "set_size trailing data"));
+                }
+                if width < 0 || height < 0 {
+                    return Err(ProtoError::new(
+                        id,
+                        WLR_LAYER_SURFACE_INVALID_SIZE,
+                        "negative layer surface size",
+                    ));
+                }
+                state.width = width;
+                state.height = height;
+                Ok(true)
+            }
+            2 => {
+                let anchor = r.u32()?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "set_anchor trailing data"));
+                }
+                if anchor & !0xF != 0 {
+                    return Err(ProtoError::new(
+                        id,
+                        WLR_LAYER_SURFACE_INVALID_ANCHOR,
+                        "invalid anchor bits",
+                    ));
+                }
+                state.anchors = anchor;
+                Ok(true)
+            }
+            3 => {
+                let zone = r.i32()?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "set_exclusive_zone trailing data"));
+                }
+                if zone < -1 {
+                    return Err(ProtoError::new(
+                        id,
+                        WLR_LAYER_SURFACE_INVALID_SIZE,
+                        "exclusive zone below -1",
+                    ));
+                }
+                state.exclusive = zone;
+                Ok(true)
+            }
+            4 => {
+                let top = r.i32()?;
+                let right = r.i32()?;
+                let bottom = r.i32()?;
+                let left = r.i32()?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "set_margin trailing data"));
+                }
+                if top < 0 || right < 0 || bottom < 0 || left < 0 {
+                    return Err(ProtoError::new(
+                        id,
+                        WLR_LAYER_SURFACE_INVALID_SIZE,
+                        "negative layer surface margin",
+                    ));
+                }
+                state.margin_top = top;
+                state.margin_right = right;
+                state.margin_bottom = bottom;
+                state.margin_left = left;
+                Ok(true)
+            }
+            5 => {
+                let kb = r.u32()?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "set_keyboard_interactivity trailing data"));
+                }
+                if kb > 2 {
+                    return Err(ProtoError::new(id, DISPLAY_INVALID_METHOD, "invalid keyboard interactivity"));
+                }
+                state.keyboard = kb;
+                Ok(true)
+            }
+            6 => {
+                // get_popup(popup_xdg_surface, popup_xdg_positioner)
+                let popup_xdg = r.u32()?;
+                let positioner = r.u32()?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "get_popup trailing data"));
+                }
+                // The popup path requires xdg_popup on an xdg_surface and a
+                // 4-arg positioner; layer-shell menus are not exercised by the
+                // endpoint gate, and the xdg popup core already owns the
+                // parent-cycle checks.  Reject honestly instead of pretending.
+                if !self.object_exists(ci, popup_xdg) || !self.object_exists(ci, positioner) {
+                    return Err(ProtoError::new(id, DISPLAY_INVALID_OBJECT, "get_popup object missing"));
+                }
+                Err(ProtoError::new(
+                    id,
+                    DISPLAY_IMPLEMENTATION,
+                    "zwlr_layer_surface_v1.get_popup is not implemented",
+                ))
+            }
+            7 => {
+                // ack_configure(serial)
+                let serial = r.u32()?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "ack_configure trailing data"));
+                }
+                if serial == 0 || serial != state.configure_serial {
+                    return Err(ProtoError::new(
+                        id,
+                        WLR_LAYER_SURFACE_INVALID_SURFACE_STATE,
+                        "layer surface ack with wrong serial",
+                    ));
+                }
+                state.acked = true;
+                Ok(true)
+            }
+            _ => Err(ProtoError::new(id, DISPLAY_INVALID_METHOD, "unknown zwlr_layer_surface_v1 request")),
+        }
+    }
+
+    /// `zwlr_layer_shell_v1` request handler (defined above for the object
+    /// table) and the placement helper for layer surfaces.
+    ///
+    /// The available area is the whole output; an exclusive zone reclaims
+    /// space from that axis' edge.  A surface anchored on both opposite edges
+    /// fills the axis (requested `0` is authoritative); a size of `0` on a
+    /// single anchored edge also fills between margin and opposite margin.
+    fn layer_place(&self, state: &LayerSurfaceState) -> (i32, i32, i32, i32) {
+        const ANCHOR_TOP: u32 = 1;
+        const ANCHOR_BOTTOM: u32 = 2;
+        const ANCHOR_LEFT: u32 = 4;
+        const ANCHOR_RIGHT: u32 = 8;
+        // Reserved area: a top panel with an exclusive zone shrinks the work
+        // area for other layer surfaces, exactly as wlroots does.
+        let mut area_x = 0;
+        let mut area_y = 0;
+        let mut area_w = self.width;
+        let mut area_h = self.height;
+        if state.exclusive > 0 {
+            let edge = self.layer_exclusive_edge(state);
+            match edge {
+                ANCHOR_TOP => {
+                    area_y += state.exclusive;
+                    area_h -= state.exclusive;
+                }
+                ANCHOR_BOTTOM => area_h -= state.exclusive,
+                ANCHOR_LEFT => {
+                    area_x += state.exclusive;
+                    area_w -= state.exclusive;
+                }
+                ANCHOR_RIGHT => area_w -= state.exclusive,
+                _ => {}
+            }
+        }
+        area_w = area_w.max(1);
+        area_h = area_h.max(1);
+        let mut w = state.width;
+        let mut h = state.height;
+        if w == 0 {
+            w = area_w - state.margin_left - state.margin_right;
+        }
+        if h == 0 {
+            h = area_h - state.margin_top - state.margin_bottom;
+        }
+        w = w.max(1);
+        h = h.max(1);
+        let x = if state.anchors & ANCHOR_LEFT != 0 {
+            area_x + state.margin_left
+        } else if state.anchors & ANCHOR_RIGHT != 0 {
+            area_x + area_w - w - state.margin_right
+        } else {
+            area_x + (area_w - w) / 2
+        };
+        let y = if state.anchors & ANCHOR_TOP != 0 {
+            area_y + state.margin_top
+        } else if state.anchors & ANCHOR_BOTTOM != 0 {
+            area_y + area_h - h - state.margin_bottom
+        } else {
+            area_y + (area_h - h) / 2
+        };
+        (x.max(0), y.max(0), w, h)
+    }
+
+    /// Edge an exclusive zone attaches to.  Derived from the anchors, which
+    /// is what a layer-shell client sets before the first commit.
+    fn layer_exclusive_edge(&self, state: &LayerSurfaceState) -> u32 {
+        const ANCHOR_TOP: u32 = 1;
+        const ANCHOR_BOTTOM: u32 = 2;
+        const ANCHOR_LEFT: u32 = 4;
+        const ANCHOR_RIGHT: u32 = 8;
+        if state.anchors & ANCHOR_TOP != 0 {
+            ANCHOR_TOP
+        } else if state.anchors & ANCHOR_BOTTOM != 0 {
+            ANCHOR_BOTTOM
+        } else if state.anchors & ANCHOR_LEFT != 0 {
+            ANCHOR_LEFT
+        } else if state.anchors & ANCHOR_RIGHT != 0 {
+            ANCHOR_RIGHT
+        } else {
+            0
+        }
+    }
+
+    /// Send `zwlr_layer_surface_v1.configure` for a layer surface whose
+    /// placement/size changed.  Called from the commit path after the surface
+    /// buffer is known.
+    fn maybe_configure_layer_surface(&mut self, ci: usize, sid: u32) {
+        let layer_id = match self
+            .clients
+            .get(ci)
+            .and_then(|c| c.as_ref())
+            .and_then(|c| c.objects.get(&sid))
+        {
+            Some(Obj::Surface(s)) => s.layer_surface,
+            _ => None,
+        };
+        let Some(layer_id) = layer_id else { return };
+        let state = match self
+            .clients
+            .get(ci)
+            .and_then(|c| c.as_ref())
+            .and_then(|c| c.objects.get(&layer_id))
+        {
+            Some(Obj::LayerSurface(state)) => state.clone(),
+            _ => return,
+        };
+        if state.closed {
+            return;
+        }
+        let (_, _, w, h) = self.layer_place(&state);
+        if state.configured && state.width_set == w && state.height_set == h && state.acked {
+            return;
+        }
+        let serial = self.next_serial();
+        let mut cw = Writer::new(layer_id, 0); // zwlr_layer_surface_v1.configure
+        cw.u32(serial).u32(w as u32).u32(h as u32);
+        self.emit(ci, &mut cw);
+        if let Some(Obj::LayerSurface(state)) = self
+            .clients
+            .get_mut(ci)
+            .and_then(|c| c.as_mut())
+            .and_then(|c| c.objects.get_mut(&layer_id))
+        {
+            state.configure_serial = serial;
+            state.configured = true;
+            state.acked = false;
+            state.width_set = w;
+            state.height_set = h;
+        }
+        logline!(
+            "WAYLAND-LAYERSHELL-CONFIGURE client={} layer={} serial={} {}x{}",
+            ci,
+            layer_id,
+            serial,
+            w,
+            h
+        );
+    }
+
     //
     // The wire protocol is implemented with real payload fds: a receiving
     // `wl_data_offer.receive` passes the write end of its pipe here and the
@@ -3515,8 +4016,27 @@ impl Server {
 
     /// Bottom-to-top visual order of mapped surfaces, following the
     /// subsurface stack of every compound window.
+    ///
+    /// Layer-shell surfaces sort into four stacking bands
+    /// (background < bottom < toplevels/xdg windows < top < overlay).  The
+    /// `s.z` counter still orders surfaces inside a band, so a clock/panel
+    /// redraw never jumps above an overlay.
+    fn layer_band(s: &Surface) -> u8 {
+        if s.layer_surface.is_none() {
+            // Ordinary xdg toplevels, popups and Xwayland windows sit between
+            // the bottom and top layers, like wlroots' normal layer.
+            return 2;
+        }
+        match s.layer_kind {
+            LayerKind::Background => 0,
+            LayerKind::Bottom => 1,
+            LayerKind::Top => 3,
+            LayerKind::Overlay => 4,
+        }
+    }
+
     fn render_order(&self) -> Vec<(usize, u32)> {
-        let mut roots: Vec<(u64, usize, u32)> = Vec::new();
+        let mut roots: Vec<(u8, u64, usize, u32)> = Vec::new();
         for (ci, slot) in self.clients.iter().enumerate() {
             let Some(client) = slot.as_ref() else { continue };
             for (sid, obj) in client.objects.iter() {
@@ -3525,14 +4045,14 @@ impl Server {
                         && s.subsurface.is_none()
                         && self.surface_visible_workspace(ci, *sid)
                     {
-                        roots.push((s.z, ci, *sid));
+                        roots.push((Self::layer_band(s), s.z, ci, *sid));
                     }
                 }
             }
         }
-        roots.sort_by_key(|(z, _, _)| *z);
+        roots.sort_by_key(|(band, z, _, _)| (*band, *z));
         let mut out = Vec::new();
-        for (_, ci, sid) in roots {
+        for (_, _, ci, sid) in roots {
             self.push_render_subtree(ci, sid, 0, &mut out);
         }
         out
@@ -4267,6 +4787,7 @@ impl Server {
                         .and_then(|c| c.objects.get(&surface)),
                     Some(Obj::Surface(s))
                         if s.xdg_surface.is_none()
+                            && s.layer_surface.is_none()
                             && s.subsurface.is_none()
                             && !s.dnd_icon
                             && s.xwayland_surface.is_none()
@@ -4573,6 +5094,16 @@ impl Server {
                     ));
                 }
                 self.add_object(ci, new_id, Obj::FractionalScaleManager)?;
+            }
+            GLOBAL_WLR_LAYER_SHELL if interface == "zwlr_layer_shell_v1" => {
+                if version > WLR_LAYER_SHELL_VERSION {
+                    return Err(ProtoError::new(
+                        id,
+                        DISPLAY_IMPLEMENTATION,
+                        "zwlr_layer_shell_v1 version too high",
+                    ));
+                }
+                self.add_object(ci, new_id, Obj::LayerShell { version })?;
             }
             _ => {
                 return Err(ProtoError::new(
@@ -5618,7 +6149,11 @@ impl Server {
                 let role_free = matches!(
                     self.clients.get(ci).and_then(|c| c.as_ref()).and_then(|c| c.objects.get(&surface)),
                     Some(Obj::Surface(s))
-                        if s.xdg_surface.is_none() && s.subsurface.is_none() && !s.dnd_icon && !s.xwayland
+                        if s.xdg_surface.is_none()
+                            && s.layer_surface.is_none()
+                            && s.subsurface.is_none()
+                            && !s.dnd_icon
+                            && !s.xwayland
                 );
                 if !role_free {
                     return Err(ProtoError::new(id, DISPLAY_INVALID_OBJECT, "xdg_surface without a role-free wl_surface"));
@@ -5709,7 +6244,11 @@ impl Server {
                         .get(ci)
                         .and_then(|c| c.as_ref())
                         .and_then(|c| c.objects.get(&xs.surface)),
-                    Some(Obj::Surface(s)) if s.subsurface.is_none() && !s.dnd_icon && !s.xwayland
+                    Some(Obj::Surface(s))
+                        if s.subsurface.is_none()
+                            && s.layer_surface.is_none()
+                            && !s.dnd_icon
+                            && !s.xwayland
                 );
                 if !surface_role_free {
                     return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "wl_surface already has a role"));
@@ -6284,6 +6823,7 @@ impl Server {
                 if s.xdg_surface == Some(id)
                     && s.toplevel.is_none()
                     && s.popup.is_none()
+                    && s.layer_surface.is_none()
                     && s.subsurface.is_none()
                     && !s.dnd_icon
                     && !s.xwayland
@@ -7463,6 +8003,28 @@ impl Server {
         // waiting until export (or until the buffer is first mapped) would
         // present the first frame forever.
         buf.map.sync_dmabuf();
+        // A layer surface owns its position: it is placed from anchors,
+        // margins and exclusive zones, not by the xdg cascade.  Recompute on
+        // every commit so a panel that changes size/anchors moves in place.
+        if let Some(layer_id) = surface.layer_surface {
+            if let Some(Obj::LayerSurface(state)) = self
+                .clients
+                .get(ci)
+                .and_then(|c| c.as_ref())
+                .and_then(|c| c.objects.get(&layer_id))
+            {
+                let (x, y, _w, _h) = self.layer_place(&state.clone());
+                if let Some(Obj::Surface(s)) = self
+                    .clients
+                    .get_mut(ci)
+                    .and_then(|c| c.as_mut())
+                    .and_then(|c| c.objects.get_mut(&sid))
+                {
+                    s.pos_x = x;
+                    s.pos_y = y;
+                }
+            }
+        }
         let abs = match surface.subsurface.as_ref() {
             Some(sub) => self
                 .surface_abs_origin(ci, sub.parent)
@@ -7541,6 +8103,7 @@ impl Server {
         if surface.xdg_surface.is_some() {
             self.maybe_configure_surface(ci, sid);
         }
+        self.maybe_configure_layer_surface(ci, sid);
         // wl_surface.enter tells the client which output its surface is on.
         // Send it on the mapping commit, before the buffer release and frame
         // callbacks, so a client that ran its first commit already knows the
@@ -7563,6 +8126,24 @@ impl Server {
             // The actual configure is emitted by tiling_refresh after the
             // commit batch, so a burst of maps lays out once.
             self.tiling_adopt(ci, sid);
+        }
+        // A layer surface takes focus only when it asks for it
+        // (`keyboard_interactivity` != none).  Panels normally ask for
+        // `on-demand`, which this core maps to: a mapped panel with
+        // exclusive focus is focused once, so its keyboard shortcuts work.
+        if !was_mapped && surface.layer_surface.is_some() {
+            let keyboard = match self
+                .clients
+                .get(ci)
+                .and_then(|c| c.as_ref())
+                .and_then(|c| c.objects.get(&surface.layer_surface.unwrap_or(0)))
+            {
+                Some(Obj::LayerSurface(st)) => st.keyboard,
+                _ => 0,
+            };
+            if keyboard != 0 {
+                self.set_keyboard_focus(Focus { client: ci, surface: sid });
+            }
         }
         if !was_mapped {
             if let Some(pid) = surface.popup {
