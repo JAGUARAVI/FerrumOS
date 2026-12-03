@@ -167,6 +167,10 @@ const SYS_MMAP_INFO: u64 = 108;
 /// is one datagram to the address the caller named, and the kernel owns
 /// every header byte).  See docs/SYSCALL_ABI.md.
 const SYS_PING: u64 = 109;
+/// Grouped-commit filesystem transaction: `op` 0 = begin, 1 = end/publish.
+/// Native-only.  Used by `pkg` to turn a package install into one durable
+/// FerrumFS2 superblock publication instead of one per file operation.
+const SYS_FS_TXN: u64 = 110;
 
 const CRED_GET: u64 = 0;
 const CRED_SET: u64 = 1;
@@ -804,6 +808,7 @@ unsafe fn dispatch_raw(
             SYS_NETCTL => sys_netctl(a, b),
             SYS_HOSTNAME => sys_hostname(a, b),
             SYS_PING => sys_ping(a, b),
+            SYS_FS_TXN => sys_fs_txn(a),
             SYS_SIGACTION => {
                 let pml4 = (*sched::current()).pml4;
                 crate::native_sig::sigaction(a, b, c, pml4)
@@ -5158,6 +5163,33 @@ unsafe fn sys_ping(req_ptr: u64, resp_ptr: u64) -> i64 {
         return EFAULT;
     }
     resp.err as i64
+}
+
+/// `SYS_FS_TXN` (110): begin or finish a grouped-commit file transaction.
+///
+/// `op` 0 starts a batch on the writable FerrumFS2 mount and returns 0; `op`
+/// 1 publishes it durably and returns 0.  A caller that sees an error keeps
+/// its old unbatched behavior (for a root on memfs there is no batch to
+/// start).  The transaction is owned by the calling task: an exit or kill
+/// publishes whatever was written so the mount never stays permanently in
+/// group-commit mode.
+unsafe fn sys_fs_txn(op: u64) -> i64 {
+    let cur = sched::current();
+    if cur.is_null() || (*cur).abi != 0 || (*cur).thread != 0 {
+        return EINVAL;
+    }
+    let pid = (*cur).id;
+    match op {
+        0 => match crate::mount::ffs2_batch_begin(pid) {
+            Ok(()) => 0,
+            Err(_) => EINVAL,
+        },
+        1 => match crate::mount::ffs2_batch_end(pid) {
+            Ok(()) => 0,
+            Err(_) => EINVAL,
+        },
+        _ => EINVAL,
+    }
 }
 
 

@@ -47,8 +47,11 @@ pub const SYS_CHDIR: usize = 106;
 pub const SYS_GETCWD: usize = 107;
 /// Kernel-mediated ICMP/ICMPv6 echo probe (`SYS_PING`, 109).  Ring-3 has no
 /// raw ICMP socket; this is one bounded probe through the kernel's own echo
-/// client.  108 is `mmap_info`, so 109 is the first free slot.
+/// client.  108 is `mmap_info` and 110 is the filesystem transaction.
 pub const SYS_PING: usize = 109;
+/// Grouped-commit filesystem transaction (`op` 0 begin, 1 end/publish).
+/// Native-only; `pkg` uses it to install one package as one FFS2 transaction.
+pub const SYS_FS_TXN: usize = 110;
 
 // errno values (negative returns)
 pub const EINVAL: isize = -1;
@@ -3033,9 +3036,26 @@ pub fn hostname_set(name: &[u8]) -> isize {
 }
 
 // ---------------------------------------------------------------------------
+// Grouped-commit filesystem transaction (SYS_FS_TXN 110)
+// ---------------------------------------------------------------------------
+
+/// Begin a grouped-commit transaction on the writable FFS2 mount.  Returns 0
+/// on success or a negative errno when the mount has no FFS2 batch (for
+/// example a memfs test root); callers keep working unbatched in that case.
+pub fn fs_txn_begin() -> isize {
+    unsafe { syscall1(SYS_FS_TXN, 0) }
+}
+
+/// Publish and end the transaction started by [`fs_txn_begin`].  Returns 0
+/// on success or a negative errno; the caller should treat failure as an I/O
+/// error on the mount.
+pub fn fs_txn_end() -> isize {
+    unsafe { syscall1(SYS_FS_TXN, 1) }
+}
+
+// ---------------------------------------------------------------------------
 // Ping probe (SYS_PING 109)
 // ---------------------------------------------------------------------------
-//
 // The kernel already owns a complete, tested ICMP/ICMPv6 echo client (route
 // selection, ARP/NDP, payload tagging, reassembly length checks, timeouts and
 // a typed failure reason).  Ring-3 has no raw ICMP socket, so `ping` is one

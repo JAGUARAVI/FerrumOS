@@ -3239,6 +3239,10 @@ unsafe fn abandon_native_group(tgid: u32, gen: u32, except: *mut Task, code: i32
     if wake != 0 {
         wake_parent(wake);
     }
+    // The group leader may have been marked a zombie here without running
+    // `task_exit`.  If it owned a grouped-commit filesystem transaction,
+    // publish it now so the mount never stays in group-commit mode.
+    crate::mount::ffs2_batch_release(tgid);
     n
 }
 
@@ -3248,6 +3252,13 @@ pub unsafe fn task_exit(code: i32) -> ! {
     // input path suppressed for the rest of the session.
     if (*t).thread == 0 {
         release_gui_for((*t).tgid);
+    }
+    // A native task that exits inside a grouped-commit filesystem transaction
+    // still publishes what it wrote.  The package database is updated last, so
+    // the visible result is a clean pre-install state (plus recoverable staged
+    // files), never a mount stuck in group-commit mode.
+    if (*t).abi == 0 && (*t).thread == 0 {
+        crate::mount::ffs2_batch_release((*t).id);
     }
     // A native process exit terminates its whole thread group.  This runs
     // before the leader's own descriptor-table reference is dropped so the
@@ -3412,6 +3423,11 @@ unsafe fn reap_dead_threads() {
 pub fn kill_current(code: i32) -> ! {
     unsafe {
         let t = current();
+        // A fatal signal can end the process without `task_exit`; publish any
+        // grouped-commit filesystem transaction this leader owns.
+        if (*t).abi == 0 && (*t).thread == 0 {
+            crate::mount::ffs2_batch_release((*t).id);
+        }
         if (*t).abi == 0 && ((*t).thread != 0 || group_has_threads((*t).tgid)) {
             abandon_native_group((*t).tgid, (*t).group_gen, t, code, (*t).exit_sig);
         }
@@ -3473,6 +3489,7 @@ fn kill_inner(pid: u32, code: i32, sig: u8) -> bool {
         let t = &mut TASKS[pid as usize] as *mut Task;
         let parent;
         let mut hook: Option<(u32, u32, u8)> = None;
+        let mut release_batch = 0u32;
         // Native signal/exit semantics: killing a group leader terminates the
         // whole thread group; a TID targets that one thread.  Linux tasks keep
         // their existing single-slot path (the Linux dispatcher owns group
@@ -3498,6 +3515,9 @@ fn kill_inner(pid: u32, code: i32, sig: u8) -> bool {
             if (*t).session != 0 {
                 hook = Some(((*t).tgid, (*t).session, (*t).thread));
             }
+            if (*t).abi == 0 && (*t).thread == 0 {
+                release_batch = (*t).id;
+            }
             remove_from_queues_locked(t);
             (*t).state = TASK_ZOMBIE;
             (*t).exit_code = code;
@@ -3508,6 +3528,13 @@ fn kill_inner(pid: u32, code: i32, sig: u8) -> bool {
         }
         if let Some((tgid, sid, thread)) = hook {
             crate::linux::on_task_exit(tgid, sid, thread);
+        }
+        if release_batch != 0 {
+            // A killed package installer must not leave the mount in
+            // group-commit mode.  This publishes the staged writes; the
+            // installed database is updated last, so the visible state stays
+            // the previous package set.
+            crate::mount::ffs2_batch_release(release_batch);
         }
         if (*t).abi == 0 && (*t).thread != 0 {
             wake_join_waiter((*t).id);

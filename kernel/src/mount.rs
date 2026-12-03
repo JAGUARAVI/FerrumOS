@@ -509,6 +509,11 @@ impl Mount {
 static MOUNT_LOCK: IrqSpinLock = IrqSpinLock::new();
 /// Never returns 0, which marks an unused `Mount` slot.
 static NEXT_GENERATION: AtomicU32 = AtomicU32::new(1);
+/// Native task that owns the active grouped-commit transaction (0 = none).
+/// The package installer is the only user; keeping the owner explicit lets
+/// the scheduler end the transaction if that task exits or is killed before
+/// its guard runs.
+static BATCH_OWNER: AtomicU32 = AtomicU32::new(0);
 /// Heap-backed mount table (8 entries x ~264 bytes).  Keeping it out of
 /// `.bss` preserves space below the kernel's 4 MiB ceiling.
 static mut MOUNTS_PTR: *mut Mount = core::ptr::null_mut();
@@ -1572,7 +1577,13 @@ pub fn remove(mount: u8) -> Result<(), Error> {
             if m.rw {
                 match &mut m.fs {
                     FsImpl::Fat(fs) => fs.sync().map_err(Error::from)?,
-                    FsImpl::Ffs2(fs) => fs.sync()?,
+                    FsImpl::Ffs2(fs) => {
+                        if fs.batch_active() {
+                            fs.finish_batch()?;
+                            BATCH_OWNER.store(0, Ordering::Release);
+                        }
+                        fs.sync()?
+                    },
                     FsImpl::Ext(fs) => fs.unmount().map_err(Error::from)?,
                     FsImpl::Exfat(fs) => fs.sync().map_err(Error::from)?,
                     FsImpl::Nt(_) => {}
@@ -1590,6 +1601,73 @@ pub fn remove(mount: u8) -> Result<(), Error> {
         mnt_at![mount as usize] = Mount::empty();
         Ok(())
     }
+}
+
+/// Start one grouped-commit transaction on the writable FerrumFS2 mount.
+///
+/// The package manager brackets its install transaction with this call so
+/// hundreds of file/directory mutations produce one durable superblock
+/// publication instead of one per operation.  Only one native task may own a
+/// batch, and only one writable FerrumFS2 volume is selected (the data
+/// partition on this system).  Non-FFS2 roots simply report that no batch is
+/// available; callers must keep working unbatched.
+pub fn ffs2_batch_begin(pid: u32) -> Result<(), Error> {
+    let _g = MOUNT_LOCK.lock();
+    if BATCH_OWNER.load(Ordering::Acquire) != 0 {
+        return Err(Error::Busy);
+    }
+    unsafe {
+        for i in 1..MAX_MOUNTS {
+            let Some(m) = mnt_get(i) else { continue };
+            if !m.used || !m.rw || !m.fs_writable || m.kind != FsKind::FerrumFs2 {
+                continue;
+            }
+            if let FsImpl::Ffs2(fs) = &mut m.fs {
+                fs.batch_begin()?;
+                BATCH_OWNER.store(pid, Ordering::Release);
+                return Ok(());
+            }
+        }
+    }
+    Err(Error::Invalid)
+}
+
+/// Finish the calling task's grouped-commit transaction with a durable
+/// superblock publish.  Returns `Invalid` when `pid` does not own the batch.
+pub fn ffs2_batch_end(pid: u32) -> Result<(), Error> {
+    let _g = MOUNT_LOCK.lock();
+    if BATCH_OWNER.load(Ordering::Acquire) != pid {
+        return Err(Error::Invalid);
+    }
+    unsafe {
+        for i in 1..MAX_MOUNTS {
+            let Some(m) = mnt_get(i) else { continue };
+            if !m.used {
+                continue;
+            }
+            if let FsImpl::Ffs2(fs) = &mut m.fs {
+                if fs.batch_active() {
+                    let r = fs.finish_batch();
+                    BATCH_OWNER.store(0, Ordering::Release);
+                    return r;
+                }
+            }
+        }
+    }
+    BATCH_OWNER.store(0, Ordering::Release);
+    Ok(())
+}
+
+/// Scheduler hook: a task that exits or is killed inside a batch still
+/// publishes what it wrote.  The package database is updated last, so the
+/// visible result remains a clean pre-install state plus staged files; the
+/// next install's cleanup removes those.
+pub fn ffs2_batch_release(pid: u32) {
+    let _ = ffs2_batch_end(pid);
+}
+
+pub fn ffs2_batch_owner() -> u32 {
+    BATCH_OWNER.load(Ordering::Acquire)
 }
 
 /// Encoded `st_dev` for a mount: memfs/devtmpfs are 0:0, block-backed mounts
