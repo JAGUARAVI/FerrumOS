@@ -17,6 +17,13 @@ pub const MAX_NICS: usize = 2;
 /// range 1..=4094 (0 is priority-tag-only, 4095 is reserved).
 pub const MAX_VLANS: usize = 8;
 pub const MAX_IFACES: usize = MAX_NICS + MAX_VLANS;
+/// `lo` is virtual: it owns 127.0.0.1/8 and has no slot in the NIC/VLAN
+/// table.  `net.rs` special-cases 127/8 in bind/connect/routing (the same
+/// place it already special-cased loopback), and the interface snapshot
+/// synthesizes the `lo` row so `ifconfig`/`net ifaces` show it.
+pub const LOOPBACK_IPV4: u32 = 0x7f00_0001;
+/// Mask for the whole 127/8 loopback block.
+pub const LOOPBACK_MASK: u32 = 0xff00_0000;
 
 pub const VLAN_MIN: u16 = 1;
 pub const VLAN_MAX: u16 = 4094;

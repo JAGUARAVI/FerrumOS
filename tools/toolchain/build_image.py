@@ -1026,8 +1026,21 @@ def main(argv):
     if not a.reuse_stage:
         check_versions()
     stamp = os.path.join(STAGE, "tc", "manifest.json")
+    # The stamp must be the dependency set, not just this file: a builder edit
+    # is one input, but the staged sources (tests/toolchain/*) and the SDK
+    # archives change too, and a stale stage silently shipped an old tree once.
+    watched = [__file__]
+    for extra in ("tests/toolchain", "tools/ferrum-sdk/lib",
+                  "tools/ferrum-sdk/tcc"):
+        d = os.path.join(ROOT, extra)
+        if os.path.isdir(d):
+            for dp, _dirs, files in os.walk(d):
+                for name in files:
+                    watched.append(os.path.join(dp, name))
+    newest = max((os.path.getmtime(p) for p in watched
+                  if os.path.exists(p)), default=0)
     stale_stage = (os.path.exists(stamp) and
-                   os.path.getmtime(__file__) > os.path.getmtime(stamp))
+                   newest > os.path.getmtime(stamp))
     if not a.reuse_stage and (a.rebuild or not os.path.exists(stamp)
                               or stale_stage):
         if stale_stage:
