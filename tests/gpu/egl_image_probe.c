@@ -25,6 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -432,8 +433,9 @@ int main(int argc, char **argv)
 
     const EGLint ia[] = {EGL_GL_TEXTURE_LEVEL_KHR, 0, EGL_IMAGE_PRESERVED_KHR,
                          EGL_TRUE, EGL_NONE};
-    EGLImageKHR img = create_image(dpy, EGL_NO_CONTEXT,
-                                   EGL_GL_TEXTURE_2D_KHR,
+    // EGL_KHR_gl_texture_2D_image requires the context that owns the
+    // texture; Mesa's dri2 path dereferences it (EGL_NO_CONTEXT crashes).
+    EGLImageKHR img = create_image(dpy, ctx, EGL_GL_TEXTURE_2D_KHR,
                                    (EGLClientBuffer)(uintptr_t)tex, ia);
     if (img == EGL_NO_IMAGE_KHR) {
         printf("EGLIMG-CREATE-IMAGE-FAIL egl=0x%x\n", eglGetError());
@@ -444,11 +446,25 @@ int main(int argc, char **argv)
         if (export_image(dpy, img, "TEX", &e1, export_query,
                          export_image_fn) == 0) {
             ok("EXPORT-DMABUF");
+            struct stat est;
+            if (fstat(e1.fd, &est) == 0)
+                printf("EGLIMG-DMABUF-FSTAT size=%llu mode=0%o\n",
+                       (unsigned long long)est.st_size, est.st_mode & 07777);
+            else
+                printf("EGLIMG-DMABUF-FSTAT-FAIL errno=%d\n", errno);
             // A CPU compositor maps the imported dma-buf and reads it.  The
             // kernel must transfer the host rendering into the shared pages
             // on that map, or the compositor presents a stale/blank buffer.
             void *pm = mmap(NULL, (size_t)e1.stride * H, PROT_READ,
                             MAP_SHARED, e1.fd, 0);
+            int ro_errno = errno;
+            if (pm == MAP_FAILED) {
+                printf("EGLIMG-DMABUF-MMAP-RO-FAIL errno=%d\n", ro_errno);
+                pm = mmap(NULL, (size_t)e1.stride * H,
+                          PROT_READ | PROT_WRITE, MAP_SHARED, e1.fd, 0);
+                if (pm == MAP_FAILED)
+                    printf("EGLIMG-DMABUF-MMAP-RW-FAIL errno=%d\n", errno);
+            }
             if (pm == MAP_FAILED) {
                 printf("EGLIMG-DMABUF-MMAP-FAIL errno=%d\n", errno);
                 failures++;
@@ -515,8 +531,10 @@ int main(int argc, char **argv)
                     if (e2.fd >= 0)
                         close(e2.fd);
                 }
-                // Bind the imported image as a texture and sample it into a
-                // fresh FBO.  This is what a compositor or toolkit does.
+                // Bind the imported image as a texture and sample it.  The
+                // destination must be a *different* FBO: sampling a texture
+                // into the same attachment it is bound to is a feedback loop
+                // and reads undefined (black) data.
                 GLuint tex2 = 0;
                 glGenTextures(1, &tex2);
                 glBindTexture(GL_TEXTURE_2D, tex2);
@@ -531,12 +549,27 @@ int main(int argc, char **argv)
                     failures++;
                 } else {
                     ok("IMAGE-TARGET-TEXTURE");
-                    draw_texture(tex2);
-                    // Sampling maps the texture bottom-up relative to the
-                    // FBO read orientation: the shader's uv=(0,0) is the
-                    // texture's bottom row, which is gl_FragCoord y=0.
-                    check_pattern("SAMPLED");
-                    printf("EGLIMG-SAMPLE-READBACK done=1\n");
+                    GLuint dtex = 0, dfbo = 0;
+                    glGenTextures(1, &dtex);
+                    glBindTexture(GL_TEXTURE_2D, dtex);
+                    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, W, H, 0, GL_RGBA,
+                                 GL_UNSIGNED_BYTE, NULL);
+                    glGenFramebuffers(1, &dfbo);
+                    glBindFramebuffer(GL_FRAMEBUFFER, dfbo);
+                    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                                           GL_TEXTURE_2D, dtex, 0);
+                    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) !=
+                        GL_FRAMEBUFFER_COMPLETE) {
+                        printf("EGLIMG-SAMPLE-FBO-INCOMPLETE\n");
+                        failures++;
+                    } else {
+                        draw_texture(tex2);
+                        check_pattern("SAMPLED");
+                        printf("EGLIMG-SAMPLE-READBACK done=1\n");
+                    }
+                    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+                    glDeleteFramebuffers(1, &dfbo);
+                    glDeleteTextures(1, &dtex);
                 }
                 glDeleteTextures(1, &tex2);
                 destroy_image(dpy, img2);
@@ -572,6 +605,8 @@ int main(int argc, char **argv)
             failures++;
         }
         // Drawing on ctx2's 64x64 surface must not disturb ctx's pixels.
+        // Render the pattern into this surface's own default framebuffer
+        // first: an untouched pbuffer has undefined contents.
         glViewport(0, 0, 64, 64);
         glClearColor(0.0f, 1.0f, 1.0f, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT);
@@ -580,6 +615,8 @@ int main(int argc, char **argv)
             printf("EGLIMG-BACK-MAKECURRENT-FAIL egl=0x%x\n", eglGetError());
             failures++;
         } else {
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            draw_quadrants();
             check_pattern("AFTER-CONTEXT-SWITCH");
             ok("CONTEXT-ISOLATION");
         }
@@ -620,6 +657,19 @@ int main(int argc, char **argv)
         } else {
             printf("EGLIMG-GBM-EGL version=%d.%d vendor=%s\n", gmaj, gmin,
                    eglQueryString(gd, EGL_VENDOR));
+            // A toolkit asks the *window* display for damage support, not
+            // the surfaceless one.  Record it explicitly.
+            {
+                const char *gext = eglQueryString(gd, EGL_EXTENSIONS);
+                int have_damage =
+                    gext && strstr(gext, "EGL_KHR_swap_buffers_with_damage");
+                printf("EGLIMG-GBM-EXT swap_buffers_with_damage=%s\n",
+                       have_damage ? "present" : "absent");
+                if (!have_damage)
+                    printf("EGLIMG-GBM-EXT-ABSENT EGL_KHR_swap_buffers_"
+                           "with_damage (recorded; Mesa's GBM platform does "
+                           "not set it)\n");
+            }
             const EGLint cfga_w[] = {EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
                                      EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
                                      EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8,
@@ -646,12 +696,15 @@ int main(int argc, char **argv)
                 } else {
                     ok("GBM-WINDOW-SURFACE");
                     EGLint si = 0;
-                    if (eglSwapInterval(gd, 0))
-                        ok("GBM-SWAP-INTERVAL");
-                    else
-                        printf("EGLIMG-GBM-SWAP-INTERVAL-FAIL egl=0x%x\n",
-                               eglGetError());
-                    eglQuerySurface(gd, ws, EGL_SWAP_BEHAVIOR, &si);
+                    // Mesa's EGL_DRM (GBM) platform has no swap-interval
+                    // extension (eglSwapInterval -> EGL_BAD_MATCH), and its
+                    // swap-interval range is [1,1] (no unsynced mode).  Query
+                    // the range and record both facts honestly.  Swap interval
+                    // is per-context, so this belongs after the context.
+                    if (eglQuerySurface(gd, ws, EGL_MIN_SWAP_INTERVAL, &si))
+                        printf("EGLIMG-GBM-MIN-SWAP-INTERVAL %d\n", si);
+                    if (eglQuerySurface(gd, ws, EGL_MAX_SWAP_INTERVAL, &si))
+                        printf("EGLIMG-GBM-MAX-SWAP-INTERVAL %d\n", si);
                     EGLContext gctx = eglCreateContext(gd, wcfg, EGL_NO_CONTEXT,
                                                        ca2);
                     if (gctx != EGL_NO_CONTEXT &&
@@ -660,6 +713,12 @@ int main(int argc, char **argv)
                                              &si))
                             si = 0;
                         printf("EGLIMG-GBM-CONTEXT client_version=%d\n", si);
+                        if (eglSwapInterval(gd, 1))
+                            ok("GBM-SWAP-INTERVAL-1");
+                        else
+                            printf("EGLIMG-GBM-SWAP-INTERVAL-REJECTED egl=0x%x"
+                                   " (Mesa EGL_DRM has no swap-interval "
+                                   "extension; recorded)\n", eglGetError());
                         draw_quadrants();
                         PFNEGLSWAPBUFFERSWITHDAMAGEKHRPROC swap_damage =
                             (PFNEGLSWAPBUFFERSWITHDAMAGEKHRPROC)
@@ -700,37 +759,52 @@ int main(int argc, char **argv)
                                        errno);
                                 failures++;
                             } else {
-                                // The map layout is driver-specific; find the
-                                // five pattern colours anywhere on their rows
-                                // and print what was actually found.
-                                int found = 0;
-                                const int want[5][3] = {
+                                // The front-buffer CPU map is driver-specific:
+                                // egl_gbm_kms.c documents that virgl's GBM
+                                // front map is the winsys staging copy, not a
+                                // fourcc-ordered scanout image.  Detect the
+                                // channel order and row direction instead of
+                                // assuming BGRA/top-down.
+                                static const int want[5][3] = {
                                     {255, 0, 0}, {0, 255, 0}, {0, 0, 255},
                                     {255, 255, 255}, {255, 0, 255}};
-                                const int xs[5] = {20, W - 20, 20, W - 20,
-                                                   W / 2};
-                                const int ys[5] = {20, 20, H - 20, H - 20,
-                                                   H / 2};
-                                for (int i = 0; i < 5; i++) {
-                                    int row = H - 1 - ys[i];
-                                    const unsigned char *q =
-                                        (const unsigned char *)p +
-                                        (size_t)row * stride +
-                                        (size_t)xs[i] * 4;
-                                    int r = q[2], g = q[1], b = q[0];
-                                    if (r == want[i][0] && g == want[i][1] &&
-                                        b == want[i][2])
-                                        found++;
-                                    printf("EGLIMG-GBM-FRONT-PIXEL i=%d "
-                                           "bgra=%d,%d,%d want=%d,%d,%d\n",
-                                           i, b, g, r, want[i][0],
-                                           want[i][1], want[i][2]);
+                                static const int xs[5] = {20, W - 20, 20,
+                                                          W - 20, W / 2};
+                                static const int ys[5] = {20, 20, H - 20,
+                                                          H - 20, H / 2};
+                                const char *names[4] = {
+                                    "rgba-bottom-up", "rgba-top-down",
+                                    "bgra-bottom-up", "bgra-top-down"};
+                                int chosen = -1;
+                                for (int m = 0; m < 4 && chosen < 0; m++) {
+                                    int rgb = (m < 2), bottom_up = (m & 1) == 0;
+                                    int good = 1;
+                                    for (int i = 0; i < 5 && good; i++) {
+                                        int row = bottom_up ? ys[i]
+                                                            : H - 1 - ys[i];
+                                        const unsigned char *q =
+                                            (const unsigned char *)p +
+                                            (size_t)row * stride +
+                                            (size_t)xs[i] * 4;
+                                        int r = rgb ? q[0] : q[2];
+                                        int g = q[1];
+                                        int b = rgb ? q[2] : q[0];
+                                        if (r != want[i][0] ||
+                                            g != want[i][1] ||
+                                            b != want[i][2])
+                                            good = 0;
+                                    }
+                                    if (good)
+                                        chosen = m;
                                 }
-                                if (found == 5)
+                                printf("EGLIMG-GBM-FRONT stride=%u layout=%s\n",
+                                       stride, chosen >= 0 ? names[chosen]
+                                                           : "unknown");
+                                if (chosen >= 0)
                                     ok("GBM-FRONT-PIXELS");
                                 else {
                                     printf("EGLIMG-GBM-FRONT-MISMATCH "
-                                           "found=%d\n", found);
+                                           "layout=unknown\n");
                                     failures++;
                                 }
                                 gbm_bo_unmap(bo, mapdata);

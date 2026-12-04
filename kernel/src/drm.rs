@@ -3456,17 +3456,30 @@ pub unsafe fn mmap_dmabuf(
         return ENODEV as i64;
     }
     if len == 0 || len & 0xfff != 0 || va & 0xfff != 0 || off & 0xfff != 0 {
+        crate::sprintln!(
+            "drm: dmabuf mmap align fail id={} va={:#x} len={:#x} off={:#x}",
+            id, va, len, off
+        );
         return EINVAL as i64;
     }
     let _g = DRM_LOCK.lock();
     let Some(gem) = dmabuf_object(id) else {
+        crate::sprintln!("drm: dmabuf mmap no object id={}", id);
         return EBADF as i64;
     };
     if off >= gem.size {
+        crate::sprintln!(
+            "drm: dmabuf mmap off past end id={} off={:#x} size={:#x}",
+            id, off, gem.size
+        );
         return EINVAL as i64;
     }
     let map_bytes = (gem.pages as u64) * 4096;
     if off.checked_add(len).map_or(true, |e| e > map_bytes) {
+        crate::sprintln!(
+            "drm: dmabuf mmap range fail id={} len={:#x} off={:#x} size={:#x} pages={}",
+            id, len, off, gem.size, gem.pages
+        );
         return EINVAL as i64;
     }
     // A CPU importer must see the exporter's latest host rendering, not the
@@ -5554,23 +5567,32 @@ fn ioctl_virtgpu_map(pml4: u64, arg: u64) -> i64 {
 /// placeholder.  When no size is given, derive a conservative level-0
 /// allocation from the supplied stride/width/dimensions.
 fn virtgpu_backing_size(c: &DrmVirtgpuResourceCreate) -> Option<u64> {
-    if c.size != 0 {
-        return Some(c.size as u64);
+    // The caller's `size` is the *storage* size.  Ubuntu Mesa's virgl winsys
+    // passes `stride * format-block-size` for a wrapped (GBM/EGLImage)
+    // texture, i.e. one row, while an unwrapped resource passes its whole
+    // byte count.  Trusting a one-row value as the backing made the GEM
+    // object 1 byte long: PRIME export then produced a dma-buf of size 1 and
+    // every import/mmap of it failed (Mesa's EGLImage dma-buf export/import
+    // round trip).  A texture backing must always hold the whole image, and
+    // a byte buffer still honours the caller's exact size.
+    let mut size = c.size as u64;
+    if c.target != PIPE_BUFFER {
+        let row = if c.stride != 0 {
+            c.stride as u64
+        } else {
+            (c.width as u64).saturating_mul(4).max(1)
+        };
+        let height = c.height.max(1) as u64;
+        let depth = c.depth.max(1) as u64;
+        let layers = if c.array_size == 0 { 1 } else { c.array_size as u64 };
+        let levels = (c.last_level as u64).saturating_add(1).min(16);
+        let whole = row
+            .checked_mul(height)?
+            .checked_mul(depth)?
+            .checked_mul(layers)?
+            .checked_mul(levels)?;
+        size = size.max(whole);
     }
-    let row = if c.stride != 0 {
-        c.stride as u64
-    } else {
-        (c.width as u64).saturating_mul(4).max(1)
-    };
-    let height = c.height.max(1) as u64;
-    let depth = c.depth.max(1) as u64;
-    let layers = if c.array_size == 0 { 1 } else { c.array_size as u64 };
-    let levels = (c.last_level as u64).saturating_add(1).min(16);
-    let size = row
-        .checked_mul(height)?
-        .checked_mul(depth)?
-        .checked_mul(layers)?
-        .checked_mul(levels)?;
     Some(size.max(4096))
 }
 

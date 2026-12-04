@@ -780,13 +780,14 @@ def run_egl_image_gate(args, caps: dict) -> None:
             fail("boot log has no virtio-gpu lines:\n" + text[-3000:])
         print("  booted; /disk mounted over virtio-blk")
         s.serial.send("linux-dyn /disk/bin/egl_image_probe --gbm")
-        out = s.serial.read_until_any([b"EGLIMG-PASS", b"EGLIMG-FAIL",
+        out = s.serial.read_until_any([b"EGLIMG-PASS\n", b"EGLIMG-FAIL\n",
                                        PROMPT], 1800)
         if PROMPT not in out:
             out += s.serial.read_until_any([PROMPT], 30)
         transcript.append(out)
         clean = ANSI.sub(b"", out).decode("utf-8", "replace")
-        if "EGLIMG-PASS" not in clean and "EGLIMG-FAIL" not in clean:
+        if "EGLIMG-DONE failures=0" not in clean and \
+                "EGLIMG-PASS" not in clean:
             fail("egl_image_probe produced no result marker; tail:\n" +
                  clean[-12000:])
         checks = [
@@ -832,7 +833,17 @@ def run_egl_image_gate(args, caps: dict) -> None:
              "EGLIMG-SAMPLE-READBACK done=1" in clean),
             ("after-context-switch",
              "EGLIMG-PIXEL AFTER-CONTEXT-SWITCH x=128 y=128" in clean),
-            ("result", "EGLIMG-PASS" in clean),
+            ("gbm-egl", "EGLIMG-GBM-EGL version=" in clean),
+            ("gbm-window", "EGLIMG-GBM-WINDOW-SURFACE OK" in clean),
+            ("gbm-swap-interval",
+             ("EGLIMG-GBM-SWAP-INTERVAL-1 OK" in clean or
+              "EGLIMG-GBM-SWAP-INTERVAL-REJECTED" in clean)),
+            ("gbm-swap-interval-range",
+             "EGLIMG-GBM-MAX-SWAP-INTERVAL" in clean),
+            ("gbm-swap", "EGLIMG-GBM-SWAP OK" in clean),
+            ("gbm-front-pixels", "EGLIMG-GBM-FRONT-PIXELS OK" in clean),
+            ("result", "EGLIMG-PASS" in clean and
+             "EGLIMG-DONE failures=0" in clean),
         ]
         missing = [name for name, ok in checks if not ok]
         if missing:
