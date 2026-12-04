@@ -23,10 +23,12 @@ use ffs2_core::free_space::FreeExtent;
 use ffs2_core::inode::{Inode, INODE_RECORD_SIZE};
 use ffs2_core::key::{
     cmp_keys, decode_checksum_key, decode_directory_key, decode_extent_key, decode_free_key,
-    decode_inode_key, decode_refcount_key, decode_xattr_key, make_directory_key,
-    make_extent_key, make_inode_key, make_xattr_key, TREE_CHECKSUM, TREE_DIRECTORY, TREE_EXTENT,
-    TREE_FREE, TREE_INODE, TREE_REFCOUNT, TREE_ROOT, TREE_SNAPSHOT, TREE_XATTR,
+    decode_inode_key, decode_quota_key, decode_refcount_key, decode_xattr_key,
+    make_directory_key, make_extent_key, make_inode_key, make_quota_key, make_xattr_key,
+    TREE_CHECKSUM, TREE_DIRECTORY, TREE_EXTENT, TREE_FREE, TREE_INODE, TREE_QUOTA,
+    TREE_REFCOUNT, TREE_ROOT, TREE_SNAPSHOT, TREE_XATTR,
 };
+use ffs2_core::quota::{QuotaRecord, QuotaSubject, QUOTA_RECORD_SIZE};
 use ffs2_core::xattr::{decode_record, XATTR_RECORD_MAX};
 use ffs2_core::refcount::Refcount;
 use ffs2_core::snapshot::{
@@ -42,7 +44,7 @@ use super::ref_runs::RefcountRuns;
 use super::tree::{self, Change, Item, TreeOps};
 use super::{
     metadata_reserve, WError, WResult, MAX_CHECKSUM_BLOCKS, MAX_DIRENTS, MAX_EXTENTS,
-    MAX_FREE_RANGES, MAX_INODES, MAX_REFCOUNT_BLOCKS, MAX_TREE_NODES, MAX_XATTRS,
+    MAX_FREE_RANGES, MAX_INODES, MAX_QUOTAS, MAX_REFCOUNT_BLOCKS, MAX_TREE_NODES, MAX_XATTRS,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -100,6 +102,8 @@ pub struct Writer {
     pub dirs: BTreeMap<DirKey, DirEntry>,
     /// On-disk xattr value records, keyed exactly like tree 4.
     pub xattrs: BTreeMap<XattrKey, Vec<u8>>,
+    /// Decoded tree-10 quota records, keyed exactly like tree 10.
+    pub quotas: BTreeMap<QuotaSubject, QuotaRecord>,
     /// Blocks allocatable by the current transaction.
     pub free: FreeSpaceMap,
     /// Blocks freed by this transaction; not allocatable until commit lands.
@@ -119,6 +123,7 @@ pub struct Writer {
     pub dirty_extents: BTreeSet<(u64, u64)>,
     pub dirty_dirs: BTreeSet<DirKey>,
     pub dirty_xattrs: BTreeSet<XattrKey>,
+    pub dirty_quotas: BTreeSet<QuotaSubject>,
     /// Tree 8 root (present once a snapshot exists) and its decoded records.
     pub snapshot: Option<TreeRoot>,
     pub snapshots: BTreeMap<u64, SnapshotRecord>,
@@ -281,6 +286,31 @@ impl Writer {
             })?;
         }
 
+        let mut quotas: BTreeMap<QuotaSubject, QuotaRecord> = BTreeMap::new();
+        if let Some(quota_root) = roots.quota {
+            btree::iterate(dev, TREE_QUOTA, &quota_root, seed, &mut |key, value| {
+                let (quota_type, id) = decode_quota_key(key)?;
+                let subject = QuotaSubject::new(
+                    ffs2_core::quota::QuotaType::from_u8(quota_type)
+                        .ok_or(ffs2_core::Error::Corrupt("quota type"))?,
+                    id,
+                );
+                if value.len() != QUOTA_RECORD_SIZE {
+                    return Err(ffs2_core::Error::Corrupt("quota value size"));
+                }
+                let mut arr = [0u8; QUOTA_RECORD_SIZE];
+                arr.copy_from_slice(value);
+                let record = QuotaRecord::decode(&arr)?;
+                if quotas.insert(subject, record).is_some() {
+                    return Err(ffs2_core::Error::DuplicateKey);
+                }
+                if quotas.len() > MAX_QUOTAS {
+                    return Err(ffs2_core::Error::NoSpace);
+                }
+                Ok(())
+            })?;
+        }
+
         let mut free_extents: Vec<FreeExtent> = Vec::new();
         btree::iterate(dev, TREE_FREE, &roots.free, seed, &mut |key, value| {
             let _ = decode_free_key(key)?;
@@ -428,6 +458,27 @@ impl Writer {
             }
             tree_blocks.insert(TREE_XATTR, blocks);
         }
+        if let Some(quota_root) = roots.quota {
+            let mut blocks = Vec::new();
+            tree::collect_node_blocks(
+                dev,
+                TREE_QUOTA,
+                &quota_root,
+                seed,
+                backup_start,
+                sb.generation,
+                &mut blocks,
+            )?;
+            if blocks.len() > MAX_TREE_NODES {
+                return Err(WError::Unsupported);
+            }
+            for b in &blocks {
+                if !all_nodes.insert(*b) {
+                    return Err(WError::Corrupt);
+                }
+            }
+            tree_blocks.insert(TREE_QUOTA, blocks);
+        }
 
         // Tree 8 is optional.  Load its records and every block the snapshot
         // graph pins before validating the refcount/checksum accounting.
@@ -508,6 +559,7 @@ impl Writer {
             extents,
             dirs,
             xattrs,
+            quotas,
             free,
             pending_free: FreeSpaceMap::new(),
             refs,
@@ -520,6 +572,7 @@ impl Writer {
             dirty_extents: BTreeSet::new(),
             dirty_dirs: BTreeSet::new(),
             dirty_xattrs: BTreeSet::new(),
+            dirty_quotas: BTreeSet::new(),
             snapshot: roots.snapshot,
             snapshots,
             dirty_snapshots: BTreeSet::new(),
@@ -535,6 +588,9 @@ impl Writer {
             needs_publish: false,
         };
         w.validate_semantics(backup_start)?;
+        // Heal persisted quota usage against the authoritative inode tree.
+        // This only marks records dirty; the first commit persists them.
+        w.refresh_quota_usage()?;
         Ok(w)
     }
 
@@ -744,6 +800,7 @@ impl Writer {
             + self.dirty_extents.len()
             + self.dirty_dirs.len()
             + self.dirty_xattrs.len()
+            + self.dirty_quotas.len()
             + self.dirty_snapshots.len()
             + self.dirty_checksums.len()
     }
@@ -1067,6 +1124,278 @@ impl Writer {
             .collect()
     }
 
+    pub fn quota_changes(&self) -> WResult<Vec<Change>> {
+        let mut out = Vec::new();
+        for subject in &self.dirty_quotas {
+            let mut key = [0u8; ffs2_core::key::MAX_KEY_LEN];
+            let n = make_quota_key(subject.quota_type.as_u8(), subject.id, &mut key)?;
+            match self.quotas.get(subject) {
+                Some(record) => {
+                    let mut val = [0u8; QUOTA_RECORD_SIZE];
+                    record.encode(&mut val)?;
+                    out.push(Change::Put(key[..n].to_vec(), val.to_vec()));
+                }
+                None => out.push(Change::Del(key[..n].to_vec())),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Complete tree-10 item set in key order, used to build the tree the
+    /// first time a quota record is written.
+    pub fn quota_items(&self) -> WResult<Vec<Item>> {
+        let mut items: Vec<Item> = Vec::new();
+        for (subject, record) in &self.quotas {
+            let mut key = [0u8; ffs2_core::key::MAX_KEY_LEN];
+            let n = make_quota_key(subject.quota_type.as_u8(), subject.id, &mut key)?;
+            let mut val = [0u8; QUOTA_RECORD_SIZE];
+            record.encode(&mut val)?;
+            items.push((key[..n].to_vec(), val.to_vec()));
+        }
+        items.sort_unstable_by(|a, b| cmp_keys(TREE_QUOTA, &a.0, &b.0));
+        Ok(items)
+    }
+
+    /// Recompute the persisted `used_*` fields from the inode tree.  Called by
+    /// the first commit that touches a quota record and by `fsquota sync` so
+    /// the stored counters never drift from the extents that actually exist.
+    pub fn refresh_quota_usage(&mut self) -> WResult<usize> {
+        let mut changed = 0usize;
+        let kinds = [
+            ffs2_core::quota::QuotaType::User,
+            ffs2_core::quota::QuotaType::Group,
+            ffs2_core::quota::QuotaType::Project,
+        ];
+        let block_size = ffs2_core::block::BLOCK_SIZE as u64;
+        for kind in kinds {
+            let mut usage: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
+            for inode in self.inodes.values() {
+                let id = QuotaSubject::of_inode(inode, kind).id;
+                let ent = usage.entry(id).or_insert((0, 0));
+                ent.0 = ent.0.saturating_add(inode.blocks);
+                ent.1 = ent.1.saturating_add(1);
+            }
+            let subjects: Vec<QuotaSubject> = self
+                .quotas
+                .keys()
+                .copied()
+                .filter(|s| s.quota_type == kind)
+                .collect();
+            for subject in subjects {
+                let (blocks, inodes) = usage.get(&subject.id).copied().unwrap_or((0, 0));
+                let bytes = blocks.saturating_mul(block_size);
+                let record = self.quotas.get_mut(&subject).ok_or(WError::Corrupt)?;
+                if record.used_bytes != bytes || record.used_inodes != inodes {
+                    record.used_bytes = bytes;
+                    record.used_inodes = inodes;
+                    self.dirty_quotas.insert(subject);
+                    changed += 1;
+                }
+            }
+        }
+        Ok(changed)
+    }
+
+    pub fn quota_set(
+        &mut self,
+        subject: QuotaSubject,
+        soft_bytes: u64,
+        hard_bytes: u64,
+        soft_inodes: u64,
+        hard_inodes: u64,
+    ) -> WResult<()> {
+        if hard_bytes != 0 && soft_bytes > hard_bytes {
+            return Err(WError::Invalid);
+        }
+        if hard_inodes != 0 && soft_inodes > hard_inodes {
+            return Err(WError::Invalid);
+        }
+        let mut record = self.quotas.get(&subject).copied().unwrap_or_default();
+        record.soft_bytes = soft_bytes;
+        record.hard_bytes = hard_bytes;
+        record.soft_inodes = soft_inodes;
+        record.hard_inodes = hard_inodes;
+        record.validate().map_err(|_| WError::Invalid)?;
+        self.quotas.insert(subject, record);
+        self.dirty_quotas.insert(subject);
+        Ok(())
+    }
+
+    pub fn quota_get(&self, subject: QuotaSubject) -> Option<QuotaRecord> {
+        self.quotas.get(&subject).copied()
+    }
+
+    pub fn quota_remove(&mut self, subject: QuotaSubject) -> bool {
+        let present = self.quotas.remove(&subject).is_some();
+        if present {
+            self.dirty_quotas.insert(subject);
+        }
+        present
+    }
+
+    pub fn quota_list<F: FnMut(QuotaSubject, QuotaRecord)>(&self, mut f: F) -> usize {
+        let mut n = 0;
+        for (subject, record) in &self.quotas {
+            f(*subject, *record);
+            n += 1;
+        }
+        n
+    }
+
+    /// Check that charging `blocks` more 4 KiB blocks to `uid`/`gid` stays
+    /// inside every configured hard limit.  A class without a record is not
+    /// accounted.  Soft limits are reported by `fsquota` but not enforced
+    /// until a grace-deadline implementation lands; the hard limit is the
+    /// enforceable ceiling.
+    pub fn quota_check_blocks(&self, uid: u32, gid: u32, blocks: u64) -> WResult<()> {
+        if self.quotas.is_empty() || blocks == 0 {
+            return Ok(());
+        }
+        let block_size = ffs2_core::block::BLOCK_SIZE as u64;
+        for subject in [
+            QuotaSubject::user(uid),
+            QuotaSubject::group(gid),
+        ] {
+            if let Some(record) = self.quotas.get(&subject) {
+                if record.hard_bytes != 0 {
+                    let projected = record
+                        .used_bytes
+                        .saturating_add(blocks.saturating_mul(block_size));
+                    if projected > record.hard_bytes {
+                        return Err(WError::Quota);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Check that one more inode charged to `uid`/`gid` stays inside every
+    /// configured inode hard limit.
+    pub fn quota_check_inode(&self, uid: u32, gid: u32) -> WResult<()> {
+        if self.quotas.is_empty() {
+            return Ok(());
+        }
+        for subject in [
+            QuotaSubject::user(uid),
+            QuotaSubject::group(gid),
+        ] {
+            if let Some(record) = self.quotas.get(&subject) {
+                if record.hard_inodes != 0 && record.used_inodes.saturating_add(1) > record.hard_inodes
+                {
+                    return Err(WError::Quota);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Apply an inode/block charge delta to the persisted records.  `delta`
+    /// may be negative for a release.  Only subjects with a record are
+    /// touched; a release can never take usage below zero.
+    pub fn quota_apply(
+        &mut self,
+        uid: u32,
+        gid: u32,
+        block_delta: i64,
+        inode_delta: i64,
+    ) {
+        if self.quotas.is_empty() {
+            return;
+        }
+        let block_size = ffs2_core::block::BLOCK_SIZE as u64;
+        let byte_delta = block_delta.saturating_mul(block_size as i64);
+        for subject in [
+            QuotaSubject::user(uid),
+            QuotaSubject::group(gid),
+        ] {
+            let Some(record) = self.quotas.get_mut(&subject) else {
+                continue;
+            };
+            if byte_delta >= 0 {
+                record.used_bytes = record.used_bytes.saturating_add(byte_delta as u64);
+            } else {
+                record.used_bytes = record
+                    .used_bytes
+                    .saturating_sub(byte_delta.unsigned_abs());
+            }
+            if inode_delta >= 0 {
+                record.used_inodes = record.used_inodes.saturating_add(inode_delta as u64);
+            } else {
+                record.used_inodes = record
+                    .used_inodes
+                    .saturating_sub(inode_delta.unsigned_abs());
+            }
+            self.dirty_quotas.insert(subject);
+        }
+    }
+
+    /// Adjust the quota charge of `ino` after its allocation changed from
+    /// `old_blocks` to the current `inode.blocks`, charging the inode's own
+    /// uid/gid.  The block delta is signed so growth and shrink share a path.
+    pub fn quota_adjust_blocks(&mut self, ino: u64, old_blocks: u64) -> WResult<()> {
+        if self.quotas.is_empty() {
+            return Ok(());
+        }
+        let inode = *self.inodes.get(&ino).ok_or(WError::Corrupt)?;
+        let new_blocks = inode.blocks;
+        if new_blocks > old_blocks {
+            self.quota_check_blocks(inode.uid, inode.gid, new_blocks - old_blocks)?;
+        }
+        let delta = new_blocks as i64 - old_blocks as i64;
+        if delta != 0 {
+            self.quota_apply(inode.uid, inode.gid, delta, 0);
+        }
+        Ok(())
+    }
+
+    /// Charge a newly created inode (one inode, zero blocks).
+    pub fn quota_charge_inode(&mut self, uid: u32, gid: u32) -> WResult<()> {
+        self.quota_check_inode(uid, gid)?;
+        self.quota_apply(uid, gid, 0, 1);
+        Ok(())
+    }
+
+    /// Release an inode and its blocks (last unlink / rmdir).
+    pub fn quota_release_inode(&mut self, inode: &Inode) {
+        self.quota_apply(inode.uid, inode.gid, -(inode.blocks as i64), -1);
+    }
+
+    /// Move a chowned inode's charge from its old to its new uid/gid.
+    pub fn quota_rehome(&mut self, old: &Inode, new: &Inode) {
+        if self.quotas.is_empty() {
+            return;
+        }
+        self.quota_apply(old.uid, old.gid, -(old.blocks as i64), -1);
+        self.quota_apply(new.uid, new.gid, new.blocks as i64, 1);
+    }
+
+    /// The effective (soft, hard) limits a charge against `subject` must obey,
+    /// or `None` when no quota record exists (no accounting for that class).
+    pub fn quota_limits(
+        &self,
+        subject: QuotaSubject,
+    ) -> Option<(u64, u64, u64, u64)> {
+        self.quotas
+            .get(&subject)
+            .map(|r| (r.soft_bytes, r.hard_bytes, r.soft_inodes, r.hard_inodes))
+    }
+
+    /// Usage of one quota class across all inodes: `(blocks, inodes)` for the
+    /// subject id, in 4 KiB blocks.  The persisted record is only a cache; the
+    /// inode tree is authoritative.
+    pub fn quota_usage(&self, kind: ffs2_core::quota::QuotaType, id: u64) -> (u64, u64) {
+        let mut blocks = 0u64;
+        let mut inodes = 0u64;
+        for inode in self.inodes.values() {
+            if QuotaSubject::of_inode(inode, kind).id == id {
+                blocks = blocks.saturating_add(inode.blocks);
+                inodes += 1;
+            }
+        }
+        (blocks, inodes)
+    }
+
     pub fn sort_changes(tree_id: u8, changes: &mut [Change]) {
         // The change set is keyed by a B-tree key, so every key is unique;
         // stability is not required.  `sort_by` (Rust's stable merge sort)
@@ -1082,6 +1411,7 @@ impl Writer {
         self.dirty_extents.clear();
         self.dirty_dirs.clear();
         self.dirty_xattrs.clear();
+        self.dirty_quotas.clear();
         self.dirty_snapshots.clear();
         self.dirty_checksums.clear();
     }

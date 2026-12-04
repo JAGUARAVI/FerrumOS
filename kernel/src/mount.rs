@@ -93,6 +93,8 @@ pub enum Error {
     Perm,
     /// Too many symbolic links in path resolution (ELOOP).
     Loop,
+    /// Quota hard limit exceeded (EDQUOT).
+    Quota,
 }
 
 /// Linux-style negative errno values shared with the native syscall ABI.
@@ -119,6 +121,7 @@ pub fn errno(e: Error) -> i64 {
         Error::Access => -13,
         Error::Perm => -1,
         Error::Loop => -40,
+        Error::Quota => -122,
     }
 }
 
@@ -2203,6 +2206,174 @@ pub fn swap_prepare_file(
             _ => return Err(Error::NotMounted),
         };
         Ok((volume as u8, runs))
+    }
+}
+
+/// Persist one FFS2 quota record.  `kind` is 0 user, 1 group, 2 project (the
+/// on-disk quota type byte).  Only FFS2 has quotas.
+pub fn ffs2_quota_set(
+    mount: u8,
+    kind: u8,
+    id: u64,
+    soft_bytes: u64,
+    hard_bytes: u64,
+    soft_inodes: u64,
+    hard_inodes: u64,
+) -> Result<(), Error> {
+    let quota_type = ffs2_core::quota::QuotaType::from_u8(kind).ok_or(Error::Invalid)?;
+    let subject = ffs2_core::quota::QuotaSubject::new(quota_type, id);
+    let _g = MOUNT_LOCK.lock();
+    unsafe {
+        let m = mnt_get(mount as usize).ok_or(Error::NotMounted)?;
+        if !m.used || m.kind != FsKind::FerrumFs2 {
+            return Err(Error::NotMounted);
+        }
+        if !m.rw {
+            return Err(Error::ReadOnly);
+        }
+        match &mut m.fs {
+            FsImpl::Ffs2(fs) => fs.quota_set(subject, soft_bytes, hard_bytes, soft_inodes, hard_inodes),
+            _ => Err(Error::NotMounted),
+        }
+    }
+}
+
+pub fn ffs2_quota_remove(mount: u8, kind: u8, id: u64) -> Result<(), Error> {
+    let quota_type = ffs2_core::quota::QuotaType::from_u8(kind).ok_or(Error::Invalid)?;
+    let subject = ffs2_core::quota::QuotaSubject::new(quota_type, id);
+    let _g = MOUNT_LOCK.lock();
+    unsafe {
+        let m = mnt_get(mount as usize).ok_or(Error::NotMounted)?;
+        if !m.used || m.kind != FsKind::FerrumFs2 {
+            return Err(Error::NotMounted);
+        }
+        if !m.rw {
+            return Err(Error::ReadOnly);
+        }
+        match &mut m.fs {
+            FsImpl::Ffs2(fs) => fs.quota_remove(subject),
+            _ => Err(Error::NotMounted),
+        }
+    }
+}
+
+/// Recompute every FFS2 quota record's usage from the inode tree.
+pub fn ffs2_quota_sync(mount: u8) -> Result<usize, Error> {
+    let _g = MOUNT_LOCK.lock();
+    unsafe {
+        let m = mnt_get(mount as usize).ok_or(Error::NotMounted)?;
+        if !m.used || m.kind != FsKind::FerrumFs2 {
+            return Err(Error::NotMounted);
+        }
+        if !m.rw {
+            return Err(Error::ReadOnly);
+        }
+        match &mut m.fs {
+            FsImpl::Ffs2(fs) => fs.quota_sync(),
+            _ => Err(Error::NotMounted),
+        }
+    }
+}
+
+/// List FFS2 quota records as `(kind, id, record, used_blocks, used_inodes)`.
+pub fn ffs2_quota_list<F>(mount: u8, mut f: F) -> Result<usize, Error>
+where
+    F: FnMut(u8, u64, ffs2_core::quota::QuotaRecord, u64, u64),
+{
+    let _g = MOUNT_LOCK.lock();
+    unsafe {
+        let m = mnt_get(mount as usize).ok_or(Error::NotMounted)?;
+        if !m.used || m.kind != FsKind::FerrumFs2 {
+            return Err(Error::NotMounted);
+        }
+        let fs = match &m.fs {
+            FsImpl::Ffs2(fs) => fs,
+            _ => return Err(Error::NotMounted),
+        };
+        let mut count = 0usize;
+        fs.quota_list(|subject, record| {
+            let (blocks, inodes) = fs
+                .quota_get(subject)
+                .ok()
+                .flatten()
+                .map(|(_, b, i)| (b, i))
+                .unwrap_or((0, 0));
+            f(subject.quota_type.as_u8(), subject.id, record, blocks, inodes);
+            count += 1;
+        })?;
+        Ok(count)
+    }
+}
+
+/// Live quota usage for one subject `(kind, id)` in 4 KiB blocks and inodes.
+pub fn ffs2_quota_usage(mount: u8, kind: u8, id: u64) -> Result<(u64, u64), Error> {
+    let quota_type = ffs2_core::quota::QuotaType::from_u8(kind).ok_or(Error::Invalid)?;
+    let subject = ffs2_core::quota::QuotaSubject::new(quota_type, id);
+    let _g = MOUNT_LOCK.lock();
+    unsafe {
+        let m = mnt_get(mount as usize).ok_or(Error::NotMounted)?;
+        if !m.used || m.kind != FsKind::FerrumFs2 {
+            return Err(Error::NotMounted);
+        }
+        let fs = match &m.fs {
+            FsImpl::Ffs2(fs) => fs,
+            _ => return Err(Error::NotMounted),
+        };
+        fs.quota_get(subject)
+            .map(|opt| opt.map(|(_, b, i)| (b, i)).unwrap_or((0, 0)))
+    }
+}
+
+/// `fallocate` on FFS2: allocate unwritten extents (mode 0, or KEEP_SIZE when
+/// the range is already inside the file) and grow the size when requested.
+pub fn fallocate_file(mount: u8, id: u64, offset: u64, len: u64, keep_size: bool) -> Result<(), Error> {
+    let _g = MOUNT_LOCK.lock();
+    unsafe {
+        let m = mnt_get(mount as usize).ok_or(Error::NotMounted)?;
+        if !m.used || m.kind == FsKind::Mem {
+            return Err(Error::NotMounted);
+        }
+        if !m.rw {
+            return Err(Error::ReadOnly);
+        }
+        match &mut m.fs {
+            FsImpl::Ffs2(fs) => {
+                if keep_size {
+                    let size = fs.stat(id)?.size;
+                    let end = offset.checked_add(len).ok_or(Error::Invalid)?;
+                    if end > size {
+                        // Preallocate inside the file only; Linux KEEP_SIZE
+                        // beyond EOF needs blocks that exist without a size,
+                        // which the inode cannot express.
+                        return Err(Error::Unsupported);
+                    }
+                }
+                fs.fallocate(id, offset, len)
+            }
+            FsImpl::Ext(_) | FsImpl::Fat(_) | FsImpl::Exfat(_) => Err(Error::Unsupported),
+            FsImpl::Nt(_) => Err(Error::ReadOnly),
+            FsImpl::None => Err(Error::NotMounted),
+        }
+    }
+}
+
+/// `fallocate(PUNCH_HOLE|KEEP_SIZE)`: zero a range and release its blocks.
+pub fn punch_hole_file(mount: u8, id: u64, offset: u64, len: u64) -> Result<(), Error> {
+    let _g = MOUNT_LOCK.lock();
+    unsafe {
+        let m = mnt_get(mount as usize).ok_or(Error::NotMounted)?;
+        if !m.used || m.kind == FsKind::Mem {
+            return Err(Error::NotMounted);
+        }
+        if !m.rw {
+            return Err(Error::ReadOnly);
+        }
+        match &mut m.fs {
+            FsImpl::Ffs2(fs) => fs.punch_hole(id, offset, len),
+            FsImpl::Ext(_) | FsImpl::Fat(_) | FsImpl::Exfat(_) => Err(Error::Unsupported),
+            FsImpl::Nt(_) => Err(Error::ReadOnly),
+            FsImpl::None => Err(Error::NotMounted),
+        }
     }
 }
 

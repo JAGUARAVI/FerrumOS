@@ -90,6 +90,7 @@ pub fn map_werror(e: WError) -> Error {
         WError::Unsupported => Error::Unsupported,
         WError::Corrupt | WError::Io => Error::Io,
         WError::ReadOnly => Error::ReadOnly,
+        WError::Quota => Error::Quota,
     }
 }
 
@@ -494,6 +495,7 @@ impl Fs2 {
             refcount: view.tree_root(7).ok_or(Error::Corrupt)?,
             xattr: view.tree_root(4),
             snapshot: view.tree_root(8),
+            quota: view.tree_root(10),
         };
         let root = view
             .tree_root((SNAPSHOT_TREE_SLOTS - 1) as u8)
@@ -573,6 +575,11 @@ fn ffs2_op_name(op: u8) -> &'static str {
         15 => "snapshot_delete",
         16 => "swap_prepare",
         17 => "sync",
+        18 => "quota_set",
+        19 => "quota_remove",
+        20 => "quota_sync",
+        21 => "fallocate",
+        22 => "punch_hole",
         _ => "unknown",
     }
 }
@@ -701,16 +708,102 @@ fn ffs2_op_name(op: u8) -> &'static str {
 
     /// Replace a regular file's contents at offset 0 (VFS `write_file`).
     pub fn replace_file(&mut self, ino: u64, data: &[u8]) -> Result<(), Error> {
-        self.with_writer(1, |w, dev| w.replace(dev, ino, data))
+        self.with_writer(1, |w, dev| {
+            let old = w.inode(ino)?.blocks;
+            w.replace(dev, ino, data)?;
+            w.quota_adjust_blocks(ino, old)?;
+            Ok(())
+        })
     }
 
     /// Write at an arbitrary offset, preserving bytes outside the range.
     pub fn write_at(&mut self, ino: u64, offset: u64, data: &[u8]) -> Result<(), Error> {
-        self.with_writer(2, |w, dev| w.write(dev, ino, offset, data))
+        self.with_writer(2, |w, dev| {
+            let old = w.inode(ino)?.blocks;
+            w.write(dev, ino, offset, data)?;
+            w.quota_adjust_blocks(ino, old)?;
+            Ok(())
+        })
     }
 
     pub fn truncate(&mut self, ino: u64, size: u64) -> Result<(), Error> {
-        self.with_writer(3, |w, dev| w.truncate(dev, ino, size))
+        self.with_writer(3, |w, dev| {
+            let old = w.inode(ino)?.blocks;
+            w.truncate(dev, ino, size)?;
+            w.quota_adjust_blocks(ino, old)?;
+            Ok(())
+        })
+    }
+
+    /// `fallocate(fd, 0, offset, len)`: allocate unwritten extents and grow the
+    /// file to at least `offset+len`, keeping existing bytes and holes intact.
+    pub fn fallocate(&mut self, ino: u64, offset: u64, len: u64) -> Result<(), Error> {
+        self.with_writer(21, |w, dev| w.fallocate(dev, ino, offset, len))
+    }
+
+    /// `fallocate(fd, PUNCH_HOLE|KEEP_SIZE, offset, len)`: zero the range and
+    /// release the backing blocks; the file size is unchanged.
+    pub fn punch_hole(&mut self, ino: u64, offset: u64, len: u64) -> Result<(), Error> {
+        self.with_writer(22, |w, dev| w.punch_hole(dev, ino, offset, len))
+    }
+
+    /// Persist one quota record.  `subject` is the `(type, id)` pair; limits
+    /// use 0 for unlimited.  Usage is recomputed from the inode tree in the
+    /// same transaction so the stored counters cannot drift.
+    pub fn quota_set(
+        &mut self,
+        subject: ffs2_core::quota::QuotaSubject,
+        soft_bytes: u64,
+        hard_bytes: u64,
+        soft_inodes: u64,
+        hard_inodes: u64,
+    ) -> Result<(), Error> {
+        self.with_writer(18, |w, _dev| {
+            w.quota_set(subject, soft_bytes, hard_bytes, soft_inodes, hard_inodes)?;
+            w.refresh_quota_usage()?;
+            Ok(())
+        })
+    }
+
+    /// Delete one quota record; usage then goes unaccounted for that class.
+    pub fn quota_remove(&mut self, subject: ffs2_core::quota::QuotaSubject) -> Result<(), Error> {
+        self.with_writer(19, |w, _dev| {
+            if !w.quota_get(subject).is_some() {
+                return Err(WError::NotFound);
+            }
+            w.quota_remove(subject);
+            Ok(())
+        })
+    }
+
+    /// Recompute every persisted quota record's `used_*` fields from the
+    /// inode tree and commit any change.
+    pub fn quota_sync(&mut self) -> Result<usize, Error> {
+        self.with_writer(20, |w, _dev| w.refresh_quota_usage())
+    }
+
+    /// Iterate the persisted quota records.  The callback gets the subject and
+    /// the stored record (whose usage fields this mount refreshed at load).
+    pub fn quota_list<F>(&self, mut f: F) -> Result<usize, Error>
+    where
+        F: FnMut(ffs2_core::quota::QuotaSubject, ffs2_core::quota::QuotaRecord),
+    {
+        let w = self.writer.as_ref().ok_or(Error::ReadOnly)?;
+        Ok(w.quota_list(|subject, record| f(subject, record)))
+    }
+
+    /// Read one quota record plus its live usage `(blocks, inodes)` from the
+    /// inode tree.  `None` when no record exists.
+    pub fn quota_get(
+        &self,
+        subject: ffs2_core::quota::QuotaSubject,
+    ) -> Result<Option<(ffs2_core::quota::QuotaRecord, u64, u64)>, Error> {
+        let w = self.writer.as_ref().ok_or(Error::ReadOnly)?;
+        let Some(record) = w.quota_get(subject) else {
+            return Ok(None);
+        };
+        let (blocks, inodes) = w.quota_usage(subject.quota_type, subject.id);
+        Ok(Some((record, blocks, inodes)))
     }
 
     /// Reserve `blocks` 4 KiB data blocks (including the swap header) for a
@@ -840,7 +933,10 @@ fn ffs2_op_name(op: u8) -> &'static str {
     pub fn set_meta(&mut self, ino: u64, mode: u32, uid: u32, gid: u32) -> Result<(), Error> {
         self.with_writer(8, |w, _dev| {
             let acl = acl_access_get(w, ino)?;
+            let before = w.inode(ino)?;
             w.set_meta(ino, mode, uid, gid)?;
+            let after = w.inode(ino)?;
+            w.quota_rehome(&before, &after);
             if let Some(acl) = acl {
                 let updated = acl.with_mode(mode as u16)?;
                 let mut encoded = [0u8; ffs2_core::acl::ACL_XATTR_MAX_SIZE];

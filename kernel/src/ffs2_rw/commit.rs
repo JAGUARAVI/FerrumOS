@@ -17,7 +17,8 @@ use ffs2_core::block::{BlockDevice, BLOCK_SIZE};
 use ffs2_core::checksum::{ChecksumItem, CHECKSUM_BLOCKS};
 use ffs2_core::key::{
     cmp_keys, make_refcount_key, make_root_key, REQUIRED_TREES, TREE_CHECKSUM, TREE_DIRECTORY,
-    TREE_EXTENT, TREE_FREE, TREE_INODE, TREE_REFCOUNT, TREE_ROOT, TREE_SNAPSHOT, TREE_XATTR,
+    TREE_EXTENT, TREE_FREE, TREE_INODE, TREE_QUOTA, TREE_REFCOUNT, TREE_ROOT, TREE_SNAPSHOT,
+    TREE_XATTR,
 };
 use ffs2_core::refcount::Refcount;
 use ffs2_core::root::RootEntry;
@@ -235,6 +236,61 @@ fn commit_with<D: BlockDevice>(
             &mut blocks,
         )?;
         state.tree_blocks.insert(TREE_XATTR, blocks);
+    }
+
+    // 3b. Quota tree (tree 10) is optional and path-copied like xattrs.
+    COMMIT_STEP.store(7, Ordering::Relaxed);
+    let quota_changes = state.quota_changes()?;
+    if state.quotas.is_empty() && state.roots.quota.is_some() {
+        let blocks = state.tree_blocks.remove(&TREE_QUOTA).unwrap_or_default();
+        for b in blocks {
+            state.free_meta(b)?;
+        }
+        state.roots.quota = None;
+        state.dirty_quotas.clear();
+    } else if !quota_changes.is_empty() {
+        let mut sorted = quota_changes;
+        Writer::sort_changes(TREE_QUOTA, &mut sorted);
+        let new_root = match state.roots.quota {
+            Some(root) => {
+                let mut ops = StateOps {
+                    state,
+                    allocated: 0,
+                    new_nodes: Vec::new(),
+                    freed_nodes: Vec::new(),
+                };
+                let new_root = tree::apply_changes(
+                    dev,
+                    TREE_QUOTA,
+                    &root,
+                    &sorted,
+                    generation,
+                    seed,
+                    &mut ops,
+                )?;
+                stats.meta_allocated += ops.allocated;
+                new_root
+            }
+            None => {
+                let items = state.quota_items()?;
+                let nodes = tree::required_nodes(&items)?;
+                let blocks = state.alloc_meta(nodes as u64)?;
+                stats.meta_allocated += nodes as u64;
+                tree::build_tree(dev, TREE_QUOTA, &items, &blocks, generation, seed)?
+            }
+        };
+        state.roots.quota = Some(new_root);
+        let mut blocks = Vec::new();
+        tree::collect_node_blocks(
+            dev,
+            TREE_QUOTA,
+            &new_root,
+            seed,
+            state.backup_start(),
+            generation,
+            &mut blocks,
+        )?;
+        state.tree_blocks.insert(TREE_QUOTA, blocks);
     }
 
     // 4. Snapshot tree (tree 8) is path-copied like the other live trees.
@@ -506,6 +562,17 @@ fn commit_with<D: BlockDevice>(
         RootEntry {
             root: xattr.block,
             generation: xattr.generation,
+        }
+        .encode(&mut value);
+        root_entries.push((key[..kl].to_vec(), value.to_vec()));
+    }
+    if let Some(quota) = state.roots.quota {
+        let mut key = [0u8; ffs2_core::key::MAX_KEY_LEN];
+        let kl = make_root_key(TREE_QUOTA, &mut key)?;
+        let mut value = [0u8; ffs2_core::root::ROOT_VALUE_SIZE];
+        RootEntry {
+            root: quota.block,
+            generation: quota.generation,
         }
         .encode(&mut value);
         root_entries.push((key[..kl].to_vec(), value.to_vec()));
