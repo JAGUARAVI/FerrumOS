@@ -224,6 +224,10 @@ unsafe fn mixer() -> &'static mut Mixer {
 extern "C" fn pump_task() -> ! {
     loop {
         crate::linux::block_ticks(5);
+        // Service the ALSA mmap PCM path first: it commits the client's
+        // published appl_ptr into the same DMA ring the mixer would use, so
+        // the two must never run in one pump iteration.
+        crate::alsa::mmap_service();
         let _g = AUDIO_STATE.lock();
         let m = unsafe { mixer() };
         reap_locked(m);

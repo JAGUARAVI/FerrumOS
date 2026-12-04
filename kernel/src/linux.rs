@@ -4929,6 +4929,10 @@ const VMA_STACK: u8 = 6;
 /// `memfd_secret(2)` mapping.  `node` is the secret-memory object id; pages
 /// come from the direct-map-free pool and are installed with `vmm::SECRET`.
 const VMA_SECRET: u8 = 7;
+/// ALSA mmap PCM mapping.  Every page is present and `SHARED`; the physical
+/// pages belong to the HDA driver (the DMA ring) or the shared status/control
+/// pages, so teardown must only drop the PTEs, never free the frames.
+const VMA_SND_PCM: u8 = 8;
 
 /// `madvise(MADV_RANDOM)`: disable speculative reads for this mapping.
 const VMA_RA_RANDOM: u8 = 1 << 0;
@@ -5200,8 +5204,11 @@ unsafe fn vma_clone(src: u64, dst: u64) -> bool {
         return false;
     }
     nv.extend_from_slice(VMA_SPACES[source].vmas.as_slice());
-    // VM_DONTCOPY: secret-memory mappings never appear in a fork child.
-    nv.retain(|v| v.kind != VMA_SECRET);
+    // VM_DONTCOPY: secret-memory mappings never appear in a fork child.  An
+    // ALSA PCM mapping is likewise bound to one open fd and one client's
+    // shared pointers; copying the VMA into a child would alias the parent's
+    // DMA ring through a second address space with no owner to release it.
+    nv.retain(|v| v.kind != VMA_SECRET && v.kind != VMA_SND_PCM);
     for v in nv.iter_mut() { v.pml4 = dst; }
     // Child page tables share the ring's SHARED leaves; account one mapping
     // reference per page so either process can unmap/exit independently.
@@ -6095,6 +6102,13 @@ unsafe fn fault_in_page(pml4: u64, va: u64, writable: bool) -> bool {
         };
         return install_fault_page(pml4, &v, page, pa);
     }
+    if v.kind == VMA_SND_PCM {
+        // Every page of an ALSA mmap PCM mapping is installed at mmap time and
+        // belongs to the HDA driver; there is no backing store to fault from.
+        // Reaching here means the PTE was zapped while the VMA lived, which is
+        // never valid for this kind.
+        return false;
+    }
     if let Some(e) = vmm::walk(pml4, page) {
         // The kernel copy path hit a read-only COW/page-cache page (for
         // example glibc writing a child_tid word after fork, or read(2) into
@@ -6628,6 +6642,7 @@ fn sys_mmap_inner(r: &LinuxRegs) -> i64 {
         let mut secret = None;
         let mut dmabuf = None;
         let mut drm_dev = None;
+        let mut snd_pcm = None;
         let mut ring_dev = None;
         let mut file_size = 0u64;
         let mut keep_file: Option<OpenRef> = None;
@@ -6675,16 +6690,30 @@ fn sys_mmap_inner(r: &LinuxRegs) -> i64 {
                     let Some(d) = crate::devfs::info(id) else {
                         return ENODEV as i64;
                     };
-                    if (d.role != crate::devfs::ROLE_DRM
-                        && d.role != crate::devfs::ROLE_DRM_RENDER)
-                        || !crate::drm::present()
+                    if d.role == crate::devfs::ROLE_DRM
+                        || d.role == crate::devfs::ROLE_DRM_RENDER
                     {
+                        if !crate::drm::present() {
+                            return ENODEV as i64;
+                        }
+                        if flags & MAP_SHARED == 0 {
+                            return EINVAL as i64;
+                        }
+                        drm_dev = Some(id as u8);
+                    } else if d.role == crate::devfs::ROLE_SND_PCM {
+                        // ALSA mmap PCM: status/control/data pages selected by
+                        // the file offset.  The driver validates access and
+                        // bounds; MAP_SHARED is mandatory.
+                        if !crate::hda::present() {
+                            return ENODEV as i64;
+                        }
+                        if flags & MAP_SHARED == 0 {
+                            return EINVAL as i64;
+                        }
+                        snd_pcm = Some(id);
+                    } else {
                         return ENODEV as i64;
                     }
-                    if flags & MAP_SHARED == 0 {
-                        return EINVAL as i64;
-                    }
-                    drm_dev = Some(id as u8);
                 }
                 FD_IO_URING => {
                     if flags & MAP_SHARED == 0 {
@@ -6760,6 +6789,37 @@ fn sys_mmap_inner(r: &LinuxRegs) -> i64 {
             let r = unsafe { crate::drm::mmap((*t).pml4, id, base, len, off, writable) };
             drop(keep_file);
             return r;
+        }
+        if snd_pcm.is_some() {
+            let res = unsafe {
+                crate::alsa::map_pcm((*t).pml4, len, off, writable, base, fixed)
+            };
+            drop(keep_file);
+            if res < 0 {
+                return res;
+            }
+            let tracked = vma_add(Vma {
+                used: true,
+                readable,
+                writable,
+                exec: false,
+                shared: true,
+                kind: VMA_SND_PCM,
+                pml4: (*t).pml4,
+                start: base,
+                end: base + len,
+                file_off: off,
+                size: len,
+                node: 0,
+                ra_flags: 0,
+                sealed: false,
+                pkey: 0,
+                anon_name: [0; VMA_ANON_NAME_MAX],
+            });
+            if !tracked {
+                return ENOMEM as i64;
+            }
+            return base as i64;
         }
         let end = base + len;
         if no_replace && vma_overlap((*t).pml4, base, end).is_some() {
@@ -10081,6 +10141,8 @@ pub(crate) fn proc_emit_smaps(
             "[anon-shared]"
         } else if v.kind == VMA_URING {
             "[io_uring]"
+        } else if v.kind == VMA_SND_PCM {
+            "[snd-pcm]"
         } else {
             "[anon]"
         };
