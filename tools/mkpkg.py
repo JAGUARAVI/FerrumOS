@@ -111,7 +111,10 @@ FORMATS = {
         "entries": 4096,
         "dirs": 1024,
         "component": MAX_COMPONENT2,
-        "entry_size": 128 * 1024 * 1024,
+        # Same 256 MiB per-entry bound as v1: a real shared library such as
+        # libLLVM.so.20.1 (137 MiB) must fit, and the 512 MiB package total
+        # is the bound that actually matters for install free space.
+        "entry_size": 256 * 1024 * 1024,
         "total_size": 512 * 1024 * 1024,
         "package_file": 512 * 1024 * 1024,
         "label": "v2",

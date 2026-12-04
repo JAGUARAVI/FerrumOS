@@ -103,15 +103,17 @@ resolution and SHA-256/size verification; the per-package sidecar remains a
 host artifact.  `FERRPKG2` exists because v1's 512-entry limit cannot carry a
 real desktop runtime (the GNOME package has 2,665 files), and the 63-byte
 component rule rejects real MIME names.  v1 remains the compiler/toolchain
-format; v2 adds 4,096 entries, 128 MiB/entry, 512 MiB payload and 255-byte
-components.
+format; v2 adds 4,096 entries, 256 MiB/entry (the same per-entry bound as v1,
+because real shared libraries must fit — Ubuntu's `libLLVM.so.20.1` is 137 MiB
+and Mesa's radeonsi/nouveau/llvmpipe drivers link it), 512 MiB total payload
+and 255-byte components.
 
 | Element | v1 (`FERRPKG1`) | v2 (`FERRPKG2`) |
 |---|---|---|
 | Header | magic, `u32 version=1`, `u32 flags=0` | magic, `u32 version=2`, `u32 flags=0` |
 | Entry record | `path`, mode, `u64 size`, CRC-32C, payload | identical |
 | Entries / dirs | 512 / 384 | 4096 / 1024 |
-| Entry / payload / package | 256 MiB / 2 GiB / 2 GiB + 64 MiB | 128 MiB / 512 MiB / 512 MiB |
+| Entry / payload / package | 256 MiB / 2 GiB / 2 GiB + 64 MiB | 256 MiB / 512 MiB / 512 MiB |
 | Path | 200 bytes, 63-byte components | 200 bytes, 255-byte components |
 | Manifest | `FPMANIFEST 1` | `FPMANIFEST 1` plus `format 2` |
 
@@ -803,7 +805,7 @@ limit sees.
 * Secure Boot must be off; images are unsigned;
 * known limits: installed.db is bounded at 128 packages / 2 MiB; v1 packages
   are 512 entries / 256 MiB / 2 GiB / (2 GiB + 64 MiB), and v2 packages are
-  4096 entries / 128 MiB / 512 MiB / 512 MiB with 255-byte components;
+  4096 entries / 256 MiB / 512 MiB / 512 MiB with 255-byte components;
   repositories are local directories only (no HTTPS/signatures); no settings
   daemon, installer or recovery environment. The editor and Settings GUI are
   present; the final
