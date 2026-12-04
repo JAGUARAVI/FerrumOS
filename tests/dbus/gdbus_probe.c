@@ -65,6 +65,14 @@ static const char *remote_name(GError *err) {
 
 static GDBusConnection *open_bus(const char *address, const char *tag) {
     char full[256];
+    if (!address || !address[0]) {
+        const char *env = g_getenv("GDBUS_WATCH_ADDRESS");
+        address = (env && env[0]) ? env : g_getenv("DBUS_SESSION_BUS_ADDRESS");
+        if (!address || !address[0]) {
+            failf("open %s: no bus address", tag);
+            return NULL;
+        }
+    }
     const char *use = address;
     // The native broker takes a filesystem socket path; GDBus takes a D-Bus
     // address.  Accept both spellings so the test can pass the broker CLI
@@ -383,6 +391,259 @@ static void check_receive_policy(GDBusConnection *c, GDBusConnection *session) {
         printf("GDBUS-SIGNAL-CALLED sender=%s member=TestSignal\n", TEST_NAME);
     }
     (void)session;
+}
+
+/* A watched signal captured by a monitor connection. */
+struct signal_watch {
+    gboolean seen;
+    gboolean saw_fd;
+    char body[256];
+    char marker[64];
+};
+
+static struct signal_watch g_watch;
+
+static void on_watched_signal(GDBusConnection *conn, const char *sender,
+                              const char *object_path, const char *iface,
+                              const char *signal, GVariant *params,
+                              gpointer user_data) {
+    (void)conn;
+    (void)sender;
+    (void)object_path;
+    (void)iface;
+    (void)signal;
+    (void)user_data;
+    g_watch.seen = TRUE;
+    if (params) {
+        GVariant *first = g_variant_get_child_value(params, 0);
+        const char *text = NULL;
+        if (g_variant_is_of_type(first, G_VARIANT_TYPE_STRING)) {
+            text = g_variant_get_string(first, NULL);
+            snprintf(g_watch.body, sizeof(g_watch.body), "%s", text ? text : "");
+        }
+        g_variant_unref(first);
+        if (g_variant_n_children(params) >= 2) {
+            GVariant *second = g_variant_get_child_value(params, 1);
+            if (g_variant_is_of_type(second, G_VARIANT_TYPE_HANDLE))
+                g_watch.saw_fd = TRUE;
+            g_variant_unref(second);
+        }
+    }
+}
+
+static void check_fd_reply_and_signal(GDBusConnection *c) {
+    GError *err = NULL;
+    // SCM_RIGHTS in a method reply: FdReply returns a fresh memfd.
+    GVariant *r = call(c, TEST_NAME, TEST_PATH, TEST_IFACE, "FdReply",
+                       g_variant_new("(s)", "reply-fd-payload"),
+                       G_VARIANT_TYPE("(h)"), &err);
+    if (!r) {
+        failf("FdReply name=%s message=%s", remote_name(err),
+              err ? err->message : "?");
+        if (err)
+            g_error_free(err);
+        return;
+    }
+    gint32 h = -1;
+    g_variant_get(r, "(h)", &h);
+    g_variant_unref(r);
+    // A method reply carrying a descriptor must arrive with a GUnixFDList.
+    // GDBus exposes it through the same call_with_unix_fd_list path, so use
+    // that instead of the plain call above.
+    if (h >= 0) {
+        printf("GDBUS-FD-REPLY idx=%d (no list)\n", h);
+        failf("plain call returned a handle without a GUnixFDList");
+    }
+
+    // Use the fd-list API for a real reply.
+    GUnixFDList *out_list = g_unix_fd_list_new();
+    GUnixFDList *in_list = NULL;
+    r = g_dbus_connection_call_with_unix_fd_list_sync(
+        c, TEST_NAME, TEST_PATH, TEST_IFACE, "FdReply",
+        g_variant_new("(s)", "reply-fd-payload"), G_VARIANT_TYPE("(h)"),
+        G_DBUS_CALL_FLAGS_NONE, 120000, out_list, &in_list, NULL, &err);
+    if (!r) {
+        failf("FdReply fd-list name=%s message=%s", remote_name(err),
+              err ? err->message : "?");
+        if (err)
+            g_error_free(err);
+        g_object_unref(out_list);
+        return;
+    }
+    gint32 idx = -1;
+    g_variant_get(r, "(h)", &idx);
+    g_variant_unref(r);
+    int fd = in_list ? g_unix_fd_list_get(in_list, idx, &err) : -1;
+    if (fd < 0) {
+        failf("FdReply inline fd missing name=%s message=%s",
+              remote_name(err), err ? err->message : "?");
+        if (in_list)
+            g_object_unref(in_list);
+        g_object_unref(out_list);
+        return;
+    }
+    char buf[128];
+    lseek(fd, 0, SEEK_SET);
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    if (n < 0)
+        n = 0;
+    buf[n] = 0;
+    printf("GDBUS-FD-REPLY-CONTENT data=%s\n", buf);
+    if (strcmp(buf, "reply-fd-payload") != 0)
+        failf("fd reply payload mismatch: %s", buf);
+    close(fd);
+    if (in_list)
+        g_object_unref(in_list);
+    g_object_unref(out_list);
+
+    // SCM_RIGHTS in a broadcast signal, received by a real match rule on a
+    // second connection.
+    GDBusConnection *watch = open_bus(NULL, "watch");
+    if (!watch) {
+        failf("could not open the signal-watch connection");
+        return;
+    }
+    guint sub = g_dbus_connection_signal_subscribe(
+        watch, TEST_NAME, TEST_IFACE, "FdTestSignal", TEST_PATH, NULL,
+        G_DBUS_SIGNAL_FLAGS_NONE, on_watched_signal, NULL, NULL);
+    g_dbus_connection_flush_sync(watch, NULL, NULL);
+    printf("GDBUS-FD-SIGNAL-SUBSCRIBED\n");
+    r = call(c, TEST_NAME, TEST_PATH, TEST_IFACE, "FdSignal",
+             g_variant_new("(s)", "signal-fd-payload"), NULL, &err);
+    if (!r) {
+        failf("FdSignal name=%s message=%s", remote_name(err),
+              err ? err->message : "?");
+        if (err)
+            g_error_free(err);
+    } else {
+        g_variant_unref(r);
+    }
+    for (int i = 0; i < 100 && !g_watch.seen; i++)
+        g_usleep(50000);
+    g_dbus_connection_signal_unsubscribe(watch, sub);
+    g_object_unref(watch);
+    if (!g_watch.seen)
+        failf("FdTestSignal was not delivered to the match rule");
+    printf("GDBUS-FD-SIGNAL body=%s saw_fd=%u\n", g_watch.body,
+           g_watch.saw_fd ? 1 : 0);
+    if (!g_watch.saw_fd)
+        failf("FdTestSignal arrived without its descriptor");
+}
+
+static void check_match_filters(GDBusConnection *c) {
+    // arg0 and arg1 rules must both gate the same signal.  The service emits
+    // Pinged(string, string); only the matching pair is delivered.
+    request_name_ok(c, "org.ferrum.FilterTarget");
+    GDBusConnection *watch = open_bus(NULL, "filter");
+    if (!watch) {
+        failf("could not open the filter-watch connection");
+        return;
+    }
+    GError *lerr = NULL;
+    GDBusConnection *bus = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, &lerr);
+    (void)bus;
+    if (lerr)
+        g_error_free(lerr);
+    // AddMatch with arg0 + arg1 directly on the raw connection.
+    const char *rule =
+        "type='signal',interface='" TEST_IFACE "',member='Pinged',"
+        "arg0='alpha',arg1='beta'";
+    GVariant *mr = g_dbus_connection_call_sync(
+        watch, "org.freedesktop.DBus", "/org/freedesktop/DBus",
+        "org.freedesktop.DBus", "AddMatch", g_variant_new("(s)", rule),
+        NULL, G_DBUS_CALL_FLAGS_NONE, 30000, NULL, &lerr);
+    if (!mr) {
+        failf("AddMatch(arg0,arg1) name=%s message=%s", remote_name(lerr),
+              lerr ? lerr->message : "?");
+        if (lerr)
+            g_error_free(lerr);
+        g_object_unref(watch);
+        return;
+    }
+    g_variant_unref(mr);
+    g_watch.seen = FALSE;
+    guint sub = g_dbus_connection_signal_subscribe(
+        watch, TEST_NAME, TEST_IFACE, "Pinged", TEST_PATH, NULL,
+        G_DBUS_SIGNAL_FLAGS_NONE, on_watched_signal, NULL, NULL);
+    // Non-matching args: must not arrive.
+    GError *err = NULL;
+    GVariant *r = call(c, TEST_NAME, TEST_PATH, TEST_IFACE, "EmitArgs",
+                       g_variant_new("(ss)", "alpha", "gamma"), NULL, &err);
+    if (r)
+        g_variant_unref(r);
+    else if (err)
+        g_error_free(err);
+    for (int i = 0; i < 40 && !g_watch.seen; i++)
+        g_usleep(50000);
+    if (g_watch.seen)
+        failf("arg1 mismatch was delivered");
+    r = call(c, TEST_NAME, TEST_PATH, TEST_IFACE, "EmitArgs",
+             g_variant_new("(ss)", "alpha", "beta"), NULL, &err);
+    if (!r) {
+        failf("EmitArgs name=%s message=%s", remote_name(err),
+              err ? err->message : "?");
+        if (err)
+            g_error_free(err);
+    } else {
+        g_variant_unref(r);
+    }
+    for (int i = 0; i < 100 && !g_watch.seen; i++)
+        g_usleep(50000);
+    g_dbus_connection_signal_unsubscribe(watch, sub);
+    g_object_unref(watch);
+    if (!g_watch.seen)
+        failf("arg0+arg1 matching signal was not delivered");
+    printf("GDBUS-MATCH-ARGS body=%s\n", g_watch.body);
+}
+
+static void check_monitor(GDBusConnection *c) {
+    // BecomeMonitor on a dedicated connection; a normal call on the test
+    // connection must be visible to it.
+    GDBusConnection *mon = open_bus(NULL, "monitor");
+    if (!mon) {
+        failf("could not open the monitor connection");
+        return;
+    }
+    g_watch.seen = FALSE;
+    guint sub = g_dbus_connection_signal_subscribe(
+        mon, NULL, NULL, NULL, NULL, NULL, G_DBUS_SIGNAL_FLAGS_NONE,
+        on_watched_signal, NULL, NULL);
+    GError *err = NULL;
+    GVariant *r = g_dbus_connection_call_sync(
+        mon, "org.freedesktop.DBus", "/org/freedesktop/DBus",
+        "org.freedesktop.DBus.Monitoring", "BecomeMonitor",
+        g_variant_new("(asu)", NULL, 0), NULL, G_DBUS_CALL_FLAGS_NONE,
+        30000, NULL, &err);
+    if (!r) {
+        failf("BecomeMonitor name=%s message=%s", remote_name(err),
+              err ? err->message : "?");
+        if (err)
+            g_error_free(err);
+        g_dbus_connection_signal_unsubscribe(mon, sub);
+        g_object_unref(mon);
+        return;
+    }
+    g_variant_unref(r);
+    printf("GDBUS-MONITOR-READY\n");
+    // The monitor must see the next method call on the bus.
+    r = call(c, TEST_NAME, TEST_PATH, TEST_IFACE, "Echo",
+             g_variant_new("(s)", "monitor-visible"), G_VARIANT_TYPE("(s)"),
+             &err);
+    if (!r) {
+        failf("monitor probe Echo name=%s message=%s", remote_name(err),
+              err ? err->message : "?");
+        if (err)
+            g_error_free(err);
+    } else {
+        g_variant_unref(r);
+    }
+    for (int i = 0; i < 100 && !g_watch.seen; i++)
+        g_usleep(50000);
+    g_dbus_connection_signal_unsubscribe(mon, sub);
+    g_object_unref(mon);
+    if (!g_watch.seen)
+        failf("BecomeMonitor did not receive the routed method call");
+    printf("GDBUS-MONITOR-SEEN\n");
 }
 
 static void check_network(GDBusConnection *c) {
@@ -1437,6 +1698,9 @@ int main(int argc, char **argv) {
 
     check_policy(system);
     check_autostart(system);
+    check_fd_reply_and_signal(system);
+    check_match_filters(system);
+    check_monitor(system);
     check_receive_policy(system, NULL);
     check_network(system);
     check_settings(system);

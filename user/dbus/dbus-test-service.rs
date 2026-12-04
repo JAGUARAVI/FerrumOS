@@ -77,9 +77,14 @@ impl Svc {
         s.push_str("<method name=\"Calls\"><arg type=\"u\" direction=\"out\"/></method>\n");
         s.push_str("<method name=\"Fail\"/>\n");
         s.push_str("<method name=\"EmitSignal\"><arg type=\"s\" direction=\"in\"/></method>\n");
+        s.push_str("<method name=\"EmitArgs\"><arg type=\"s\" direction=\"in\"/><arg type=\"s\" direction=\"in\"/></method>\n");
         s.push_str("<method name=\"FdEcho\"><arg type=\"h\" direction=\"in\"/><arg type=\"h\" direction=\"out\"/></method>\n");
+        s.push_str("<method name=\"FdReply\"><arg type=\"s\" direction=\"in\"/><arg type=\"h\" direction=\"out\"/></method>\n");
+        s.push_str("<method name=\"FdSignal\"><arg type=\"s\" direction=\"in\"/><arg type=\"h\" direction=\"out\"/></method>\n");
         s.push_str("<method name=\"Exit\"/>\n");
         s.push_str("<signal name=\"TestSignal\"><arg type=\"s\"/></signal>\n");
+        s.push_str("<signal name=\"FdTestSignal\"><arg type=\"s\"/><arg type=\"h\"/></signal>\n");
+        s.push_str("<signal name=\"Pinged\"><arg type=\"s\"/><arg type=\"s\"/></signal>\n");
         s.push_str("<property name=\"Pid\" type=\"u\" access=\"read\"/>\n");
         s.push_str("<property name=\"Calls\" type=\"u\" access=\"read\"/>\n");
         s.push_str("</interface>\n");
@@ -176,6 +181,71 @@ impl Svc {
                     }
                 };
                 let _ = self.conn.reply(msg, "h", &[Value::UnixFd(out)]);
+            }
+            (IFACE, "EmitArgs") => {
+                let (Some(a), Some(b)) = (
+                    vals.first().and_then(Value::as_str),
+                    vals.get(1).and_then(Value::as_str),
+                ) else {
+                    self.reply_error(msg, ERR_INVALID_ARGS, "EmitArgs(ss)");
+                    return;
+                };
+                let _ = self.conn.emit(
+                    PATH,
+                    IFACE,
+                    "Pinged",
+                    "ss",
+                    &[Value::String(a.to_string()), Value::String(b.to_string())],
+                );
+                let _ = self.conn.reply(msg, "", &[]);
+            }
+            (IFACE, "FdReply") => {
+                // Return a descriptor embedded in a method reply: the broker
+                // must carry SCM_RIGHTS from the service back to the caller.
+                let Some(text) = vals.first().and_then(Value::as_str) else {
+                    self.reply_error(msg, ERR_INVALID_ARGS, "FdReply(s)");
+                    return;
+                };
+                if text.len() > 256 {
+                    self.reply_error(msg, ERR_INVALID_ARGS, "FdReply text too long");
+                    return;
+                }
+                let out = match os::memfd(b"dbus-fd-reply", text.as_bytes()) {
+                    Ok(fd) => fd,
+                    Err(_) => {
+                        self.reply_error(msg, ERR_INVALID_ARGS, "cannot create reply fd");
+                        return;
+                    }
+                };
+                let _ = self.conn.reply(msg, "h", &[Value::UnixFd(out)]);
+            }
+            (IFACE, "FdSignal") => {
+                // Broadcast a signal carrying a descriptor.  The broker fans
+                // it out only to connections that negotiated UNIX_FD and
+                // whose match rules accept the signal.
+                let Some(text) = vals.first().and_then(Value::as_str) else {
+                    self.reply_error(msg, ERR_INVALID_ARGS, "FdSignal(s)");
+                    return;
+                };
+                if text.len() > 256 {
+                    self.reply_error(msg, ERR_INVALID_ARGS, "FdSignal text too long");
+                    return;
+                }
+                let out = match os::memfd(b"dbus-fd-signal", text.as_bytes()) {
+                    Ok(fd) => fd,
+                    Err(_) => {
+                        self.reply_error(msg, ERR_INVALID_ARGS, "cannot create signal fd");
+                        return;
+                    }
+                };
+                let _ = self.conn.emit(
+                    PATH,
+                    IFACE,
+                    "FdTestSignal",
+                    "sh",
+                    &[Value::String(text.to_string()), Value::UnixFd(out)],
+                );
+                let _ = self.conn.reply(msg, "", &[]);
             }
             (IFACE, "Exit") => {
                 let _ = self.conn.reply(msg, "", &[]);

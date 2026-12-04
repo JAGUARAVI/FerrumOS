@@ -234,6 +234,7 @@ fn cmd_monitor(address: &[u8], args: &[Vec<u8>]) -> i32 {
     let mut member: Option<String> = None;
     let mut path: Option<String> = None;
     let mut sender: Option<String> = None;
+    let mut become_monitor = false;
     let mut i = 0usize;
     while i < args.len() {
         let a = core::str::from_utf8(&args[i]).unwrap_or("");
@@ -258,6 +259,7 @@ fn cmd_monitor(address: &[u8], args: &[Vec<u8>]) -> i32 {
             "--member" => member = next(&mut i),
             "--path" => path = next(&mut i),
             "--sender" => sender = next(&mut i),
+            "--become-monitor" => become_monitor = true,
             _ => usage(),
         }
         i += 1;
@@ -276,10 +278,43 @@ fn cmd_monitor(address: &[u8], args: &[Vec<u8>]) -> i32 {
         rule.push_str(&alloc::format!(",sender='{}'", v));
     }
     let mut c = open_conn(address, true);
-    if let Err(e) = c.add_match(&rule) {
-        fail("AddMatch", e);
+    if become_monitor {
+        // `BecomeMonitor` replaces match rules with a read-only eavesdrop
+        // view of the whole bus.  The native CLI exposes it so the in-guest
+        // tests cover the broker's Monitoring interface, not just AddMatch.
+        match c.call(
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus.Monitoring",
+            "BecomeMonitor",
+            "asu",
+            &[
+                Value::Array(alloc::vec![Value::String(rule.clone())]),
+                Value::U32(0),
+            ],
+        ) {
+            Ok(m) if m.kind == wire::TYPE_RETURN => {}
+            Ok(m) => {
+                let name: &'static str = match m.error_name.as_deref() {
+                    Some("org.freedesktop.DBus.Error.AccessDenied") => {
+                        "org.freedesktop.DBus.Error.AccessDenied"
+                    }
+                    Some("org.freedesktop.DBus.Error.InvalidArgs") => {
+                        "org.freedesktop.DBus.Error.InvalidArgs"
+                    }
+                    _ => "unexpected BecomeMonitor reply",
+                };
+                fail("BecomeMonitor", ConnError::Wire(name))
+            }
+            Err(e) => fail("BecomeMonitor", e),
+        }
+        println!("DBUS-MONITOR-READY mode=monitor rule={}", rule);
+    } else {
+        if let Err(e) = c.add_match(&rule) {
+            fail("AddMatch", e);
+        }
+        println!("DBUS-MONITOR-READY mode=match rule={}", rule);
     }
-    println!("DBUS-MONITOR-READY rule={}", rule);
     let mut seen: u64 = 0;
     let deadline = os::now_ms().saturating_add(timeout_s.saturating_mul(1000));
     while count == 0 || seen < count {
