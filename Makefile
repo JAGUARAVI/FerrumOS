@@ -164,7 +164,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         test test-bios test-uefi test-selftest check-stack test-stack test-fs test-fs-ahci test-ext4 test-exfat test-ntfs test-4kn test-fat12-16 test-ffs2 test-ffs2-rw test-ffs2-snap test-ffs2-perf test-largefile test-vfs-dynamic ffs2-tools ffs2-image ffs2-inspect test-net test-net-e1000e test-net-msix test-net-rtl8139 test-net-link test-net-vlan test-ipv6 test-linux test-aslr test-settings test-vfs-tools \
         test-evdev test-threads test-gui test-gui-uefi test-browser test-browser-tls test-browser-http2 test-browser-img test-browser-external test-usb \
         test-modules test-swap \
-        test-usb-storage test-usb-hub test-usb3 test-wifi test-net-sockets test-tcp-server test-tcp-m4 test-irq test-smp test-shell test-shelljobs test-svcd test-shell-edit test-userland test-larp test-status test-tui test-flex-opentui test-cwd test-ls-bigdir test-name-max test-nativejs test-dom test-security test-auth test-pkg test-pkg-host test-pkg-repo test-pkg-large-read gui screenshot verify check-docs clean distclean help \ test-pam test-pam-session test-dm test-dm-hyprland test-dm-sddm test-dm-sway test-dm-gnome test-dm-x11 \
+        test-usb-storage test-usb-hub test-usb3 test-wifi test-net-sockets test-tcp-server test-tcp-m4 test-irq test-smp test-shell test-shelljobs test-svcd test-shell-edit test-userland test-larp test-status test-tui test-flex-opentui test-cwd test-ls-bigdir test-name-max test-nativejs test-dom test-security test-auth test-pkg test-pkg-host test-pkg-repo test-pkg-large-read gui screenshot verify check-docs clean distclean help \ test-pam test-pam-session test-dm test-dm-hyprland test-dm-sddm test-dm-sway test-dm-gnome test-dm-x11 test-sddm-full test-gdm-full \
         test-ipv4-frag \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
         sdk sdk-musl sdk-tcc sdk-rust test-sdk test-sdk-guest test-sdk-shipped test-sdk-cc test-sdk-rust-std test-sdk-full-runtime test-sdk-full test-farm kernel-remote \
@@ -347,6 +347,7 @@ $(AUTH_SEED_BIN): tests/auth/seed.rs $(wildcard user/auth/*.rs) \
                   tests/pam/pam.d/common-password tests/pam/pam.d/common-session \
                   tests/pam/pam.d/gdm-password tests/pam/pam.d/sddm \
                   tests/pam/pam.d/polkit-1 tests/pam/pam.d/ferrum-dm-x11 \
+                  tests/pam/pam.d/ferrum-sddm \
                   tests/pam/environment tests/pam/securetty tests/pam/login.defs \
                   tests/pam/motd tests/pam/mail-ferrum tests/pam/lastlog
 	@mkdir -p $(BUILD)
@@ -382,6 +383,7 @@ $(FFS2_IMG): tools/mkffs2.py $(FFS2_TOOLS_STAMP) $(JS_ELF) \
 	    --put-mode $(AUTH_ETC)/etc/pam.d/su /etc/pam.d/su 0644 \
 	    --put-mode $(AUTH_ETC)/etc/pam.d/passwd /etc/pam.d/passwd 0644 \
 	    --put-mode $(AUTH_ETC)/etc/pam.d/ferrum-dm /etc/pam.d/ferrum-dm 0644 \
+	    --put-mode $(AUTH_ETC)/etc/pam.d/ferrum-sddm /etc/pam.d/ferrum-sddm 0644 \
 	    --put-mode $(AUTH_ETC)/etc/pam.d/ferrum-dm-x11 /etc/pam.d/ferrum-dm-x11 0644 \
 	    --put-mode $(AUTH_ETC)/etc/pam.d/pamtest /etc/pam.d/pamtest 0644 \
 	    --put-mode $(AUTH_ETC)/etc/pam.d/pamdeny /etc/pam.d/pamdeny 0644 \
@@ -415,8 +417,13 @@ $(FFS2_IMG): tools/mkffs2.py $(FFS2_TOOLS_STAMP) $(JS_ELF) \
 	    --put $(BUILD)/diskbin/ferrum-session /bin/ferrum-session \
 	    --put $(BUILD)/user/session.elf /bin/session \
 	    --put $(BUILD)/diskbin/dm /bin/dm \
+	    --put $(BUILD)/diskbin/sddm /bin/sddm \
+	    --put $(BUILD)/diskbin/sddm-greeter /bin/sddm-greeter \
 	    --put $(BUILD)/diskbin/dm-auth /bin/dm-auth \
 	    --put $(BUILD)/diskbin/dbusd /bin/dbusd \
+	    --put system/sddm/sddm.conf /etc/sddm.conf \
+	    --put system/sddm/themes/ferrum-breeze/metadata.desktop /usr/share/sddm/themes/ferrum-breeze/metadata.desktop \
+	    --put system/sddm/themes/ferrum-breeze/theme.conf /usr/share/sddm/themes/ferrum-breeze/theme.conf \
 	    --put system/sessions/wayland-sessions/ferrum.desktop /usr/share/wayland-sessions/ferrum.desktop \
 	    --put system/sessions/wayland-sessions/ferrum-gtk.desktop /usr/share/wayland-sessions/ferrum-gtk.desktop \
 	    --put system/sessions/wayland-sessions/sway.desktop /usr/share/wayland-sessions/sway.desktop \
@@ -1446,6 +1453,26 @@ test-dm-sddm: $(BIOS_IMG) $(FFS2_IMG) $(HOSTFS_BIN) $(PAM_STAMP) $(DM_STAMP) \
 	@echo "== SDDM-class greeter: typed PAM login -> installed Sway/GTK session -> logout (BIOS, QMP)"
 	@set -eu; python3 tests/desktop/sddm_test.py
 
+# Packaged SDDM gate: /bin/sddm + /bin/sddm-greeter read /etc/sddm.conf and
+# the `ferrum-breeze` theme, list two real accounts from /etc/passwd, restore
+# the remembered account/session, lock and power off through logind, and the
+# image passes host fsck afterwards.  It is the SDDM-shaped product lane; it
+# is not Qt/QML source compatibility.
+test-sddm-full: $(BIOS_IMG) $(FFS2_IMG) $(HOSTFS_BIN) $(PAM_STAMP) $(DM_STAMP) \
+                $(WAYLAND_NATIVE_ELF) $(WL_DESKTOP_ELF) $(USER_STAMP) \
+                $(BUILD)/de-session-client
+	@echo "== packaged SDDM: two accounts -> remembered session -> logind lock/power -> fsck (BIOS, QMP)"
+	@set -eu; python3 tests/desktop/sddm_full_test.py
+
+# GDM-shaped greeter gate: /bin/gdm + /bin/gdm-greeter, separately packaged
+# from the SDDM and legacy dm lanes, with the GDM-shaped
+# /etc/pam.d/gdm-password stack.
+test-gdm-full: $(BIOS_IMG) $(FFS2_IMG) $(HOSTFS_BIN) $(PAM_STAMP) $(DM_STAMP) \
+               $(WAYLAND_NATIVE_ELF) $(WL_DESKTOP_ELF) $(USER_STAMP) \
+               $(BUILD)/de-session-client
+	@echo "== packaged GDM-shaped greeter: PAM/logind session, remembered account, poweroff (BIOS, QMP)"
+	@set -eu; python3 tests/desktop/gdm_test.py
+
 test-dm-x11: $(BIOS_IMG) $(FFS2_IMG) $(HOSTFS_BIN) $(PAM_STAMP) $(DM_STAMP) \
              $(WAYLAND_NATIVE_ELF) $(WL_DESKTOP_ELF) $(USER_STAMP) \
              $(BUILD)/de-session-client
@@ -2330,6 +2357,8 @@ help:
 	@echo "  make test-dm-sway  DM -> installed Sway/GTK .fpkg -> logout -> poweroff (BIOS, QMP)"
 	@echo "  make test-dm-gnome DM -> installed GNOME 46 .fpkg -> virgl login -> poweroff (BIOS, QMP)"
 	@echo "  make test-dm-sddm  SDDM-class typed login -> Sway/GTK session -> logout (BIOS, QMP)"
+	@echo "  make test-sddm-full packaged SDDM + Breeze theme, two accounts, remembered session (BIOS, QMP)"
+	@echo "  make test-gdm-full  packaged GDM-shaped greeter (separate package) (BIOS, QMP)"
 	@echo "  make test-dm-x11   display-manager X11 session via rootless Xwayland (BIOS, QMP)"
 	@echo "  make test-de-hyprland  Hyprland/Aquamarine nested wl_shm session (.fpkg, QMP)"
 	@echo "  make test-firefox-window      real Firefox about:blank Wayland window (M1)"

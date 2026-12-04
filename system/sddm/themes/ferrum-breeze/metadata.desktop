@@ -1,0 +1,16 @@
+[SddmGreeterTheme]
+Name=Ferrum Breeze
+Description=FerrumOS Breeze-shaped login theme (two-pane account list, credential column, session chooser, power tools)
+Author=FerrumOS
+Version=1.0
+License=MIT
+ConfigFile=theme.conf
+MainScript=main.qml
+Type=ferrum-native
+
+# This is not QML and is not executed by Qt.  `/bin/sddm-greeter` is the
+# theme renderer for `Type=ferrum-native`; the layout it draws is the one
+# described here, with the Ferrum Nocturne palette.  A stock `sddm-greeter`
+# reading this file would find no `main.qml` and refuse it, which is the
+# honest state: FerrumOS ships the SDDM *shape* and its own theme format, not
+# Qt/QML source compatibility.

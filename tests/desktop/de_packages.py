@@ -385,6 +385,69 @@ def package_weston(out: str, stage_root: str) -> str | None:
     return emit(out, stage, "ferrum-weston")
 
 
+def package_sddm(out: str, stage_root: str) -> str:
+    """Package the SDDM display manager and its Breeze-shaped greeter.
+
+    The payload is the real `/bin/sddm` manager, the `/bin/sddm-greeter`
+    theme client, `/etc/sddm.conf`, the `ferrum-breeze` theme directory and
+    `/etc/pam.d/ferrum-sddm`.  It depends on the shared session launcher; the
+    session itself is selected from the descriptors other packages install.
+    """
+    stage = make_stage(stage_root, "ferrum-sddm")
+    add_binary(stage, os.path.join(BUILD, "diskbin/sddm"), "bin/sddm", libs=False)
+    add_binary(stage, os.path.join(BUILD, "diskbin/sddm-greeter"),
+               "bin/sddm-greeter", libs=False)
+    add_binary(stage, os.path.join(BUILD, "diskbin/dm-auth"),
+               "bin/dm-auth", libs=False)
+    copy_into(stage, os.path.join(BUILD, "diskbin/dm-auth"), "bin/dm-auth")
+    copy_into(stage, os.path.join(ROOT, "system/sddm/sddm.conf"), "etc/sddm.conf")
+    for rel in ("metadata.desktop", "theme.conf"):
+        copy_into(stage, os.path.join(ROOT, "system/sddm/themes/ferrum-breeze", rel),
+                  "usr/share/sddm/themes/ferrum-breeze/" + rel)
+    copy_into(stage, os.path.join(ROOT, "tests/pam/pam.d/ferrum-sddm"),
+              "etc/pam.d/ferrum-sddm")
+    # The display-manager boot flag.  Installing SDDM selects it; a machine
+    # can still boot to the serial recovery console by removing the file.
+    flag_dir = os.path.join(stage, "etc/ferrum")
+    os.makedirs(flag_dir, exist_ok=True)
+    with open(os.path.join(flag_dir, "sddm.enabled"), "w", encoding="ascii") as f:
+        f.write("1\n")
+    write_manifest(stage, "ferrum-sddm",
+                   "SDDM-compatible display manager with a packaged Breeze-shaped "
+                   "greeter on the native Wayland compositor (PAM/logind)",
+                   depends=["ferrum-session"])
+    return emit(out, stage, "ferrum-sddm")
+
+
+def package_gdm(out: str, stage_root: str) -> str:
+    """Package the GDM-shaped second greeter (native gdm greeter binary).
+
+    This is the GDM *shape*: the same PAM/logind session stack with GDM's
+    greeter layout (account avatar row, password entry, session menu).  It is
+    not GNOME's Qt-free GDM/gdm-session source and it does not run a Wayland
+    compositor of its own.
+    """
+    stage = make_stage(stage_root, "ferrum-gdm")
+    add_binary(stage, os.path.join(BUILD, "diskbin/gdm"), "bin/gdm", libs=False)
+    add_binary(stage, os.path.join(BUILD, "diskbin/gdm-greeter"),
+               "bin/gdm-greeter", libs=False)
+    add_binary(stage, os.path.join(BUILD, "diskbin/dm-auth"),
+               "bin/dm-auth", libs=False)
+    copy_into(stage, os.path.join(BUILD, "diskbin/dm-auth"), "bin/dm-auth")
+    copy_into(stage, os.path.join(ROOT, "system/gdm/gdm.conf"), "etc/gdm/gdm.conf")
+    copy_into(stage, os.path.join(ROOT, "tests/pam/pam.d/gdm-password"),
+              "etc/pam.d/gdm-password")
+    flag_dir = os.path.join(stage, "etc/ferrum")
+    os.makedirs(flag_dir, exist_ok=True)
+    with open(os.path.join(flag_dir, "gdm.enabled"), "w", encoding="ascii") as f:
+        f.write("1\n")
+    write_manifest(stage, "ferrum-gdm",
+                   "GDM-shaped display manager greeter on the native Wayland "
+                   "compositor (PAM/logind)",
+                   depends=["ferrum-session"])
+    return emit(out, stage, "ferrum-gdm")
+
+
 def package_gtk_session(out: str, stage_root: str) -> str:
     stage = make_stage(stage_root, "ferrum-gtk-session")
     add_binary(stage, os.path.join(BUILD, "de-session-client"), "bin/de-session-client")
@@ -479,6 +542,9 @@ def main() -> int:
     pkgs = []
     pkgs.append(package_session(args.out, args.stage))
     pkgs.append(package_gtk_session(args.out, args.stage))
+    pkgs.append(package_sddm(args.out, args.stage))
+    if os.path.exists(os.path.join(BUILD, "diskbin/gdm")):
+        pkgs.append(package_gdm(args.out, args.stage))
     pkgs.append(package_sway(args.out, args.stage))
     weston = package_weston(args.out, args.stage)
     if weston:
