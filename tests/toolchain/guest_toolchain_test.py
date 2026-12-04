@@ -182,6 +182,14 @@ COMMANDS = [
       "PYMOD-SQLITE file=1 sum=42", "PYMOD-CODERS ",
       "PYMOD-HTTP port=", "PYMOD-OK true", "PYMOD-SOCKET-OK loopback=1"],
      1200),
+    ("static-c-compile",
+     "linux /disk/bin/dash /disk/tc/wrap/clang -std=c11 -O2 -pthread "
+     "-static -o /disk/tc/out/staticc /disk/tc/src/staticc.c -lm",
+     [], 1200),
+    ("static-c-run",
+     "linux /disk/tc/out/staticc",
+     ["STATICC threads=1000 joined=2000 sorted=139 "
+      "buf=static-7-1.41 sqrt=12.0 OK"], 600),
     ("static-cxx-compile",
      "linux /disk/bin/dash /disk/tc/wrap/clang++ -std=c++17 -O2 -pthread "
      "-static -o /disk/tc/out/staticprobe /disk/tc/src/staticprobe.cpp",
@@ -356,7 +364,8 @@ def prepare_images(a):
                  "hello.rs", "cprobe.c", "cxx_threads.cpp", "rust_std.rs",
                  "pyprobe.py", "nodeprobe.js", "pyext.c", "nodeaddon.c",
                  "native_hello.c", "native_tls.c", "native_hello.rs",
-                 "staticprobe.cpp", "pyrepl.py", "nodehttp.js", "repl.sh"):
+                 "staticprobe.cpp", "pyrepl.py", "nodehttp.js", "repl.sh",
+                 "staticc.c"):
         watch.append(os.path.join(HERE, name))
     present = all(os.path.exists(p) for p in (IMAGE, FS_IMG, NODE_IMG))
     stale = not present
@@ -624,7 +633,8 @@ def host_checks(disk_img: str, work: str,
 def run_gate(image: str, work: str, timeout: float, keep: bool,
              toolchain_fs: str | None = None,
              node_fs: str | None = None, mem: int = 4096,
-             artifact_fs: str | None = None, mode: str = "bios") -> bool:
+             artifact_fs: str | None = None, mode: str = "bios",
+             only: set[str] | None = None) -> bool:
     s = Session(image, work, toolchain_fs, node_fs, mem, mode)
     transcript = bytearray()
     timings = []
@@ -701,6 +711,8 @@ def run_gate(image: str, work: str, timeout: float, keep: bool,
                            + "/".join(tried) + f"\n{text[-1200:]}")
 
         for label, cmd, markers, limit in COMMANDS:
+            if only and label not in only:
+                continue
             print(f">>> {label}: {cmd}", flush=True)
             t0 = time.monotonic()
             s.serial.send(cmd)
@@ -756,7 +768,7 @@ def run_gate(image: str, work: str, timeout: float, keep: bool,
                 print(f"  {label:14s} {dt:8.1f} s", flush=True)
         if not keep:
             pass
-    if ok:
+    if ok and not only:
         # Remote KVM runs keep the guest outputs on a small export volume;
         # this hook copies that volume back before the host-side checks.
         fetch = os.environ.get("FERRUM_ARTIFACT_FETCH", "").strip()
@@ -794,6 +806,9 @@ def main(argv: list[str]) -> int:
                     default=os.environ.get("FERRUM_TOOLCHAIN_MODE", "both"),
                     help="firmware target(s); both runs BIOS and UEFI")
     ap.add_argument("--keep", action="store_true")
+    ap.add_argument("--only", default="",
+                    help="comma-separated step labels to run (focused "
+                         "regression); host artifact checks are skipped")
     a = ap.parse_args(argv[1:])
     # The extracted FFS2 partition is ~1.5 GiB; /dev/shm is often smaller.
     work = tempfile.mkdtemp(prefix="ferrum-toolchain-run-",
@@ -804,12 +819,14 @@ def main(argv: list[str]) -> int:
         image, toolchain_fs, node_fs = prepare_images(a)
         if a.no_node_mount:
             node_fs = False
+        only = {x for x in a.only.split(",") if x} or None
         for mode in modes:
             print(f"== toolchain gate: {mode.upper()} ==", flush=True)
             if not run_gate(image, work, a.timeout, a.keep,
                             toolchain_fs, node_fs, a.mem,
                             a.artifact_fs or
-                            os.environ.get("FERRUM_ARTIFACT_FS"), mode):
+                            os.environ.get("FERRUM_ARTIFACT_FS"), mode,
+                            only):
                 passed = False
                 break
     except Fail as exc:
