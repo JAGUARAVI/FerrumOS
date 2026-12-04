@@ -4,7 +4,7 @@
 //! `pam_end`, `pam_authenticate`, `pam_setcred`, `pam_open_session`,
 //! `pam_close_session`, `pam_chauthtok`, items, conversation, `pam_strerror`,
 //! `pam_get_user`).  The module side is native: FerrumOS has no `dlopen`, so
-//! the fourteen module DSOs are DT_NEEDED dependencies of this library and
+//! the twenty-one module DSOs are DT_NEEDED dependencies of this library and
 //! each exports one `FERRUM_PAM_MODULE_*` descriptor.
 //! `/etc/pam.d/<service>` (or the writable `/disk/etc/pam.d/<service>` seed)
 //! selects which descriptor runs and in which control order.  The parser
@@ -15,8 +15,8 @@
 //!   * no `.so` discovery by name at runtime (the module set is fixed and
 //!     loaded with this library);
 //!   * no Linux PAM module ABI (`pam_sm_*`/`dlopen`), `pam_exec`,
-//!     `pam_selinux`, LSM, keyring or `pam_mkhomedir`; unknown module names
-//!     fail closed with PAM_MODULE_UNKNOWN;
+//!     `pam_selinux` or LSM; unknown module names fail closed with
+//!     PAM_MODULE_UNKNOWN;
 //!   * conversation responses are copied but not `free(3)`d: the native ABI
 //!     has no libc allocator contract, so a conversation function must keep
 //!     its response storage alive at least until `pam_end`;
@@ -92,8 +92,13 @@ const MOD_FAILLOCK: u8 = 12;
 const MOD_PWQUALITY: u8 = 13;
 const MOD_KEYINIT: u8 = 14;
 const MOD_GNOME_KEYRING: u8 = 15;
+const MOD_ACCESS: u8 = 16;
+const MOD_TIME: u8 = 17;
+const MOD_GROUP: u8 = 18;
+const MOD_FAILDELAY: u8 = 19;
+const MOD_MKHOMEDIR: u8 = 20;
 const MOD_SUBSTACK: u8 = 0xfe;
-const MOD_COUNT: usize = 16;
+const MOD_COUNT: usize = 21;
 
 // ---------------------------------------------------------------------------
 // fixed-size handle
@@ -217,6 +222,32 @@ impl Str {
     }
 }
 
+const MAX_MODULE_DATA: usize = 16;
+
+#[derive(Clone, Copy)]
+struct ModuleData {
+    name: [u8; 48],
+    name_len: usize,
+    used: bool,
+    data: *mut c_void,
+    cleanup: Option<unsafe extern "C" fn(*mut c_void, *mut c_void, c_int)>,
+}
+
+impl ModuleData {
+    const fn empty() -> Self {
+        ModuleData {
+            name: [0; 48],
+            name_len: 0,
+            used: false,
+            data: core::ptr::null_mut(),
+            cleanup: None,
+        }
+    }
+    fn matches(&self, key: &[u8]) -> bool {
+        self.used && self.name_len == key.len() && &self.name[..self.name_len] == key
+    }
+}
+
 #[derive(Clone, Copy)]
 struct EnvEntry {
     buf: [u8; MAX_ENV_LEN],
@@ -271,6 +302,12 @@ struct Handle {
     /// `pam_ferrum_getenvlist`; entries point into `env` and stay valid until
     /// `pam_end`/the next environment mutation.
     env_ptrs: [*mut c_char; MAX_ENV + 1],
+    /// Module-private data slots.  Linux-PAM stores these per handle and the
+    /// owning module's cleanup runs at `pam_end` (or replacement).
+    module_data: [ModuleData; MAX_MODULE_DATA],
+    /// Set while the stack is running so `pam_get_data`/`pam_set_data` only
+    /// succeed from inside a module entry point, matching Linux-PAM.
+    from_module_chain: bool,
 }
 
 impl Handle {
@@ -296,6 +333,8 @@ impl Handle {
             env: [EnvEntry::empty(); MAX_ENV],
             nenv: 0,
             env_ptrs: [core::ptr::null_mut(); MAX_ENV + 1],
+            module_data: [ModuleData::empty(); MAX_MODULE_DATA],
+            from_module_chain: false,
         }
     }
 }
@@ -556,6 +595,11 @@ fn parse_module(tok: &[u8]) -> Option<u8> {
         b"pwquality" | b"cracklib" => Some(MOD_PWQUALITY),
         b"keyinit" => Some(MOD_KEYINIT),
         b"gnome_keyring" => Some(MOD_GNOME_KEYRING),
+        b"access" => Some(MOD_ACCESS),
+        b"time" => Some(MOD_TIME),
+        b"group" => Some(MOD_GROUP),
+        b"faildelay" => Some(MOD_FAILDELAY),
+        b"mkhomedir" => Some(MOD_MKHOMEDIR),
         _ => None,
     }
 }
@@ -819,6 +863,11 @@ extern "C" {
     static FERRUM_PAM_MODULE_PWQUALITY: PamModule;
     static FERRUM_PAM_MODULE_KEYINIT: PamModule;
     static FERRUM_PAM_MODULE_GNOME_KEYRING: PamModule;
+    static FERRUM_PAM_MODULE_ACCESS: PamModule;
+    static FERRUM_PAM_MODULE_TIME: PamModule;
+    static FERRUM_PAM_MODULE_GROUP: PamModule;
+    static FERRUM_PAM_MODULE_FAILDELAY: PamModule;
+    static FERRUM_PAM_MODULE_MKHOMEDIR: PamModule;
 }
 
 fn module_ptr(id: u8) -> Option<*const PamModule> {
@@ -840,6 +889,11 @@ fn module_ptr(id: u8) -> Option<*const PamModule> {
             MOD_PWQUALITY => core::ptr::addr_of!(FERRUM_PAM_MODULE_PWQUALITY),
             MOD_KEYINIT => core::ptr::addr_of!(FERRUM_PAM_MODULE_KEYINIT),
             MOD_GNOME_KEYRING => core::ptr::addr_of!(FERRUM_PAM_MODULE_GNOME_KEYRING),
+            MOD_ACCESS => core::ptr::addr_of!(FERRUM_PAM_MODULE_ACCESS),
+            MOD_TIME => core::ptr::addr_of!(FERRUM_PAM_MODULE_TIME),
+            MOD_GROUP => core::ptr::addr_of!(FERRUM_PAM_MODULE_GROUP),
+            MOD_FAILDELAY => core::ptr::addr_of!(FERRUM_PAM_MODULE_FAILDELAY),
+            MOD_MKHOMEDIR => core::ptr::addr_of!(FERRUM_PAM_MODULE_MKHOMEDIR),
             _ => return None,
         }
     };
@@ -1034,7 +1088,10 @@ fn run_stack(h: &mut Handle, kind: u8, op: Op, flags: c_int) -> c_int {
     if !h.rules[..h.nrules].iter().any(|r| r.kind == kind) {
         return PAM_SERVICE_ERR;
     }
-    eval_scope(h, kind, op, flags, 0, h.nrules, 0)
+    h.from_module_chain = true;
+    let rc = eval_scope(h, kind, op, flags, 0, h.nrules, 0);
+    h.from_module_chain = false;
+    rc
 }
 
 // ---------------------------------------------------------------------------
@@ -1181,6 +1238,18 @@ pub unsafe extern "C" fn pam_end(pamh: *mut c_void, status: c_int) -> c_int {
     let Some(h) = handle(pamh) else {
         return PAM_SYSTEM_ERR;
     };
+    // Run each module's cleanup in Linux-PAM's reverse-registration order.
+    let mut i = MAX_MODULE_DATA;
+    while i > 0 {
+        i -= 1;
+        let slot = h.module_data[i];
+        if slot.used {
+            if let Some(f) = slot.cleanup {
+                f(pamh, slot.data, status);
+            }
+            h.module_data[i] = ModuleData::empty();
+        }
+    }
     h.used = false;
     h.service.clear();
     h.user.clear();
@@ -1194,6 +1263,7 @@ pub unsafe extern "C" fn pam_end(pamh: *mut c_void, status: c_int) -> c_int {
     h.nrules = 0;
     h.config_err = 0;
     h.nenv = 0;
+    h.from_module_chain = false;
     status
 }
 
@@ -1216,7 +1286,11 @@ pub unsafe extern "C" fn pam_get_item(
         return PAM_SUCCESS;
     }
     if item_type == PAM_FAIL_DELAY {
-        *item = &h.fail_delay as *const c_int as *const c_void;
+        // Linux-PAM exposes the fail delay only to modules; an application
+        // gets PAM_SUCCESS with a NULL item rather than the live value.
+        if h.from_module {
+            *item = &h.fail_delay as *const c_int as *const c_void;
+        }
         return PAM_SUCCESS;
     }
     // The token items are module-private in Linux-PAM.  An application gets
@@ -1392,7 +1466,19 @@ pub unsafe extern "C" fn pam_authenticate(pamh: *mut c_void, flags: c_int) -> c_
             return rc;
         }
     }
-    run_stack(h, KIND_AUTH, Op::Auth, flags)
+    let rc = run_stack(h, KIND_AUTH, Op::Auth, flags);
+    // Linux-PAM honours PAM_FAIL_DELAY after a failed authentication: the
+    // application sleeps before it can retry or report the failure.  The
+    // delay is a bounded microsecond count so a policy file cannot wedge a
+    // login path (pam_faildelay caps it at 5 s).
+    if rc != PAM_SUCCESS && h.fail_delay > 0 {
+        let us = (h.fail_delay as u64).min(5_000_000);
+        // Native sleep is millisecond-granular; round up so a short delay is
+        // not silently dropped.
+        let ms = (us + 999) / 1000;
+        sleep(ms);
+    }
+    rc
 }
 
 #[no_mangle]
@@ -1568,6 +1654,97 @@ pub unsafe extern "C" fn pam_ferrum_getenvlist(pamh: *mut c_void) -> *mut *mut c
     }
     h.env_ptrs[k] = core::ptr::null_mut();
     h.env_ptrs.as_mut_ptr()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pam_get_data(
+    pamh: *mut c_void,
+    module_data_name: *const c_char,
+    data: *mut *const c_void,
+) -> c_int {
+    if data.is_null() {
+        return PAM_SYSTEM_ERR;
+    }
+    *data = core::ptr::null();
+    let Some(h) = handle(pamh) else {
+        return PAM_SYSTEM_ERR;
+    };
+    if module_data_name.is_null() {
+        return PAM_SYSTEM_ERR;
+    }
+    let key = c_slice(module_data_name);
+    for slot in h.module_data.iter() {
+        if slot.matches(key) {
+            *data = slot.data;
+            return PAM_SUCCESS;
+        }
+    }
+    PAM_NO_MODULE_DATA
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pam_set_data(
+    pamh: *mut c_void,
+    module_data_name: *const c_char,
+    data: *mut c_void,
+    cleanup: Option<unsafe extern "C" fn(*mut c_void, *mut c_void, c_int)>,
+) -> c_int {
+    let Some(h) = handle(pamh) else {
+        return PAM_SYSTEM_ERR;
+    };
+    if module_data_name.is_null() || !(h.from_module || h.from_module_chain) {
+        // Linux-PAM only lets a running module attach data.
+        return PAM_SYSTEM_ERR;
+    }
+    let key = c_slice(module_data_name);
+    if key.is_empty() || key.len() >= 48 {
+        return PAM_SYSTEM_ERR;
+    }
+    // Replacing an existing slot runs the previous cleanup with the new data,
+    // which is Linux-PAM's documented behaviour.  The slot is copied out
+    // first: the cleanup may set data again through this same handle.
+    let hp = h as *mut Handle as *mut c_void;
+    let mut free_slot = None;
+    for (i, slot) in h.module_data.iter().enumerate() {
+        if slot.matches(key) {
+            let old = *slot;
+            h.module_data[i].data = data;
+            h.module_data[i].cleanup = cleanup;
+            if let Some(f) = old.cleanup {
+                f(hp, old.data, PAM_SUCCESS);
+            }
+            return PAM_SUCCESS;
+        }
+        if !slot.used && free_slot.is_none() {
+            free_slot = Some(i);
+        }
+    }
+    let Some(i) = free_slot else {
+        return PAM_BUF_ERR;
+    };
+    let slot = &mut h.module_data[i];
+    slot.name = [0; 48];
+    slot.name[..key.len()].copy_from_slice(key);
+    slot.name_len = key.len();
+    slot.used = true;
+    slot.data = data;
+    slot.cleanup = cleanup;
+    PAM_SUCCESS
+}
+
+/// Linux-PAM's `pam_get_user`/`pam_get_authtok` are module-facing helpers but
+/// the library also exports `pam_get_item(PAM_FAIL_DELAY)`; `pam_misc`'s
+/// `pam_misc_setenv` equivalent is `pam_putenv` above.  This symbol exists so
+/// a client that links `-lpam_misc` sees the name; it is the documented
+/// FerrumOS failure for the unsupported `pam_misc_conv` wait loop.
+#[no_mangle]
+pub unsafe extern "C" fn pam_misc_conv(
+    _num_msg: c_int,
+    _msg: *mut *const PamMessage,
+    _resp: *mut *mut PamResponse,
+    _data: *mut c_void,
+) -> c_int {
+    PAM_CONV_ERR
 }
 
 #[no_mangle]

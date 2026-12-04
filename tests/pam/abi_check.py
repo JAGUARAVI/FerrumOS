@@ -36,12 +36,15 @@ REQUIRED_SYMBOLS = [
     "pam_error",
     "pam_info",
     "pam_ferrum_getenvlist",
+    "pam_get_data",
+    "pam_set_data",
 ]
 
 MODULES = [
     "unix", "permit", "deny", "limits", "env", "nologin", "systemd",
     "loginuid", "securetty", "motd", "mail", "umask", "faillock",
-    "pwquality", "keyinit", "gnome_keyring",
+    "pwquality", "keyinit", "gnome_keyring", "access", "time", "group",
+    "faildelay", "mkhomedir",
 ]
 
 def run(args: list[str]) -> str:

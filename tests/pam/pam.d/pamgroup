@@ -1,0 +1,4 @@
+# pamgroup: pam_group supplementary-group grant at session open.
+session required pam_group.so
+session required pam_umask.so umask=0027 silent
+session optional pam_permit.so

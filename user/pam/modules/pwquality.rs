@@ -1,13 +1,27 @@
 //! `pam_pwquality.so`: real password-quality checks before `pam_unix` writes.
 //!
-//! Supported policy: `minlen` (default 8), `maxlen`, `minclass`, the
-//! cracklib-style `ucredit`/`lcredit`/`dcredit`/`ocredit` credit fields
-//! (negative means "require at least N", positive means "at most N"),
-//! `difok` (default 1), `usercheck`, `palindrome`, `maxrepeat`, `enforce_for_root`,
-//! and a small built-in common-password dictionary (`dictcheck`).  On failure
-//! the module clears `PAM_AUTHTOK` and returns `PAM_AUTHTOK_ERR`, so the update
-//! pass cannot continue into a writer with a rejected token.  This is not
-//! cracklib itself and does not claim libcrack/libpwquality ABI parity.
+//! The policy follows GNU libpwquality (the library behind `pam_pwquality`)
+//! where the rule is observable, and each rule here has a real effect:
+//!
+//!   * `minlen` (default 8) and `maxlen`;
+//!   * `minclass` — at least N of lower/upper/digit/other;
+//!   * `ucredit`/`lcredit`/`dcredit`/`ocredit` — negative means "require at
+//!     least N", positive means "at most N" (cracklib's convention);
+//!   * `maxrepeat` — the longest run of one character;
+//!   * `maxclassrepeat` — the longest run of characters in the same class;
+//!   * `difok` (default 1) — the number of *distinct* bytes that must change
+//!     relative to the old password, not a positional diff: reordering the
+//!     old password does not satisfy it unless it changes the multiset;
+//!   * `usercheck` — the password must not contain the account name;
+//!   * `gecoscheck` — the password must not contain a word of the GECOS field;
+//!   * `palindrome`, `monotonic`;
+//!   * `dictcheck` — a bounded common-password list;
+//!   * `enforce_for_root`, so root is checked only when the policy asks.
+//!
+//! On failure the module clears `PAM_AUTHTOK` and returns `PAM_AUTHTOK_ERR`,
+//! so the update pass cannot continue into a writer with a rejected token.
+//! This is not libcrack/libpwquality binary ABI and does not claim its
+//! dictionary size; it is a real implementation of the same rules.
 #![no_std]
 #![no_main]
 
@@ -18,46 +32,54 @@ include!("../module_common.rs");
 
 use crate::types::*;
 
-const COMMON: [&[u8]; 28] = [
+/// Bounded common-password list.  This is a policy sample, not cracklib's
+/// dictionary: an operator who needs the full list must supply a larger one
+/// through the (absent) `dictpath=` support documented in module_common.
+const COMMON: [&[u8]; 44] = [
     b"password", b"passwd", b"123456", b"12345678", b"123456789", b"qwerty",
     b"qwertyuiop", b"abc123", b"letmein", b"monkey", b"dragon", b"111111",
     b"iloveyou", b"admin", b"welcome", b"login", b"master", b"sunshine",
     b"princess", b"football", b"baseball", b"shadow", b"superman", b"michael",
-    b"changeme", b"secret", b"trustno1", b"starwars",
+    b"changeme", b"secret", b"trustno1", b"starwars", b"ferrum", b"ferrumos",
+    b"toor", b"root", b"guest", b"default", b"system", b"linux", b"ubuntu",
+    b"debian", b"passw0rd", b"p@ssw0rd", b"qwerty123", b"1q2w3e4r", b"zaq12wsx",
+    b"asdfgh",
 ];
 
-fn text(s: &[u8]) -> Option<&str> {
-    core::str::from_utf8(s).ok()
+fn class_of(c: u8) -> u8 {
+    if c.is_ascii_lowercase() {
+        0
+    } else if c.is_ascii_uppercase() {
+        1
+    } else if c.is_ascii_digit() {
+        2
+    } else {
+        3
+    }
 }
 
 fn class_count(pw: &[u8]) -> (u32, u32, u32, u32, u32) {
-    let mut upper = 0;
-    let mut lower = 0;
-    let mut digit = 0;
-    let mut other = 0;
+    let mut counts = [0u32; 4];
     for &c in pw {
-        if c.is_ascii_uppercase() {
-            upper += 1;
-        } else if c.is_ascii_lowercase() {
-            lower += 1;
-        } else if c.is_ascii_digit() {
-            digit += 1;
-        } else {
-            other += 1;
-        }
+        counts[class_of(c) as usize] += 1;
     }
-    let classes = (upper > 0) as u32
-        + (lower > 0) as u32
-        + (digit > 0) as u32
-        + (other > 0) as u32;
-    (upper, lower, digit, other, classes)
+    let classes = counts.iter().filter(|&&n| n > 0).count() as u32;
+    (counts[0], counts[1], counts[2], counts[3], classes)
 }
 
-fn max_repeat(pw: &[u8]) -> u32 {
+fn longest_run(pw: &[u8], same_class: bool) -> u32 {
+    if pw.is_empty() {
+        return 0;
+    }
     let mut best = 1u32;
     let mut run = 1u32;
     for i in 1..pw.len() {
-        if pw[i] == pw[i - 1] {
+        let same = if same_class {
+            class_of(pw[i]) == class_of(pw[i - 1])
+        } else {
+            pw[i] == pw[i - 1]
+        };
+        if same {
             run += 1;
             best = best.max(run);
         } else {
@@ -67,8 +89,21 @@ fn max_repeat(pw: &[u8]) -> u32 {
     best
 }
 
-fn same_password(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x == y)
+/// Count bytes of `new` that do not appear in the old password's multiset.
+/// This is the "characters changed" count libpwquality uses for `difok`
+/// rather than a positional comparison, so `abc` -> `cba` scores 0.
+fn distinct_changed(new: &[u8], old: &[u8]) -> usize {
+    let mut consumed = [false; 256];
+    for &c in old {
+        consumed[c as usize] = true;
+    }
+    let mut changed = 0usize;
+    for &c in new {
+        if !consumed[c as usize] {
+            changed += 1;
+        }
+    }
+    changed
 }
 
 fn monotonic(pw: &[u8]) -> bool {
@@ -86,6 +121,10 @@ fn monotonic(pw: &[u8]) -> bool {
         }
     }
     inc || dec
+}
+
+fn palindrome(pw: &[u8]) -> bool {
+    pw.len() >= 4 && pw.iter().zip(pw.iter().rev()).all(|(a, b)| a == b)
 }
 
 fn reject(pamh: *mut c_void, why: &[u8]) -> c_int {
@@ -108,102 +147,10 @@ fn reject(pamh: *mut c_void, why: &[u8]) -> c_int {
     msg[n] = 0;
     unsafe {
         let _ = pam_error(pamh, msg.as_ptr() as *const c_char);
+        // A rejected token must not reach a writer later in the stack.
         let _ = pam_set_item(pamh, PAM_AUTHTOK, core::ptr::null());
     }
     PAM_AUTHTOK_ERR
-}
-
-fn check_policy(
-    pamh: *mut c_void,
-    user: &[u8],
-    pw: &[u8],
-    old: Option<&[u8]>,
-    args: *mut *const c_char,
-) -> c_int {
-    let minlen = arg(args, b"minlen").and_then(parse_u32).unwrap_or(8).min(128) as usize;
-    if pw.len() < minlen {
-        return reject(pamh, b"too short");
-    }
-    if let Some(max) = arg(args, b"maxlen").and_then(parse_u32) {
-        if max > 0 && pw.len() > max as usize {
-            return reject(pamh, b"too long");
-        }
-    }
-    if pw.iter().any(|&c| c < 0x20 || c == 0x7f) {
-        return reject(pamh, b"control character");
-    }
-    let Some(pw_text) = text(pw) else {
-        return reject(pamh, b"not valid UTF-8");
-    };
-    let _ = pw_text;
-    let (upper, lower, digit, other, classes) = class_count(pw);
-    let minclass = arg(args, b"minclass").and_then(parse_u32).unwrap_or(0);
-    if minclass > 0 && classes < minclass.min(4) {
-        return reject(pamh, b"not enough character classes");
-    }
-    for (key, count) in [
-        (&b"ucredit"[..], upper),
-        (&b"lcredit"[..], lower),
-        (&b"dcredit"[..], digit),
-        (&b"ocredit"[..], other),
-    ] {
-        if let Some(v) = arg(args, key).and_then(|s| parse_i32(s)) {
-            if v < 0 && count < (-v) as u32 {
-                return reject(pamh, b"credit requirement not met");
-            }
-            if v > 0 && count > v as u32 {
-                return reject(pamh, b"too many characters of one class");
-            }
-        }
-    }
-    if let Some(old) = old {
-        let difok = arg(args, b"difok").and_then(parse_u32).unwrap_or(1) as usize;
-        if difok > 0 {
-            let mut changed = 0usize;
-            let n = pw.len().max(old.len());
-            for i in 0..n {
-                if pw.get(i) != old.get(i) {
-                    changed += 1;
-                }
-            }
-            if changed < difok || same_password(pw, old) {
-                return reject(pamh, b"too similar to the old password");
-            }
-        }
-    }
-    if !has_arg(args, b"nousercheck") && !user.is_empty() {
-        let mut lp = [0u8; 256];
-        let mut lu = [0u8; 128];
-        let lp_n = lower_into(pw, &mut lp);
-        let lu_n = lower_into(user, &mut lu);
-        if lu_n > 0 && contains(&lp[..lp_n], &lu[..lu_n]) {
-            return reject(pamh, b"contains the user name");
-        }
-    }
-    if has_arg(args, b"palindrome") || !has_arg(args, b"nopalindrome") {
-        let bytes = pw_text.as_bytes();
-        if bytes.len() >= 4 && bytes.iter().zip(bytes.iter().rev()).all(|(a, b)| a == b) {
-            return reject(pamh, b"palindrome");
-        }
-    }
-    if has_arg(args, b"monotonic") && monotonic(pw) {
-        return reject(pamh, b"monotonic sequence");
-    }
-    if let Some(max) = arg(args, b"maxrepeat").and_then(parse_u32) {
-        if max > 0 && max_repeat(pw) > max {
-            return reject(pamh, b"too many repeated characters");
-        }
-    }
-    if !has_arg(args, b"nodictcheck") {
-        let mut lp = [0u8; 256];
-        let lp_n = lower_into(pw, &mut lp);
-        for word in COMMON {
-            if contains(&lp[..lp_n], word) {
-                return reject(pamh, b"based on a dictionary word");
-            }
-        }
-    }
-    PAM_SUCCESS
 }
 
 fn lower_into(src: &[u8], out: &mut [u8]) -> usize {
@@ -216,17 +163,12 @@ fn lower_into(src: &[u8], out: &mut [u8]) -> usize {
 
 fn contains(hay: &[u8], needle: &[u8]) -> bool {
     if needle.is_empty() {
-        return true;
+        return false;
     }
     if needle.len() > hay.len() {
         return false;
     }
-    for i in 0..=hay.len() - needle.len() {
-        if &hay[i..i + needle.len()] == needle {
-            return true;
-        }
-    }
-    false
+    hay.windows(needle.len()).any(|w| w == needle)
 }
 
 fn parse_i32(s: &[u8]) -> Option<i32> {
@@ -237,6 +179,147 @@ fn parse_i32(s: &[u8]) -> Option<i32> {
     };
     let v = parse_u32(digits)? as i32;
     Some(if neg { -v } else { v })
+}
+
+/// The account's GECOS field, split into words of at least 3 characters.
+unsafe fn gecos_words(user: &[u8], out: &mut [[u8; 32]; 8]) -> usize {
+    let mut buf = [0u8; 8192];
+    for path in [&b"/disk/etc/passwd"[..], &b"/etc/passwd"[..]] {
+        let fd = open(path, O_RDONLY);
+        if fd < 0 {
+            continue;
+        }
+        let mut n = 0usize;
+        while n < buf.len() {
+            let r = read(fd as usize, &mut buf[n..]);
+            if r <= 0 {
+                break;
+            }
+            n += r as usize;
+        }
+        close(fd as usize);
+        for line in buf[..n].split(|&c| c == b'\n') {
+            let mut f = line.split(|&c| c == b':');
+            if !eq(f.next().unwrap_or(b""), user) {
+                continue;
+            }
+            let _ = f.next();
+            let _ = f.next();
+            let _ = f.next();
+            let gecos = f.next().unwrap_or(b"");
+            let mut count = 0usize;
+            for word in gecos.split(|&c| c == b' ' || c == b',' || c == b'\t') {
+                if word.len() < 3 || count >= out.len() || word.len() > out[0].len() {
+                    continue;
+                }
+                let mut lowered = [0u8; 32];
+                let m = lower_into(word, &mut lowered);
+                let mut packed = [0u8; 32];
+                packed[..m].copy_from_slice(&lowered[..m]);
+                out[count] = packed;
+                count += 1;
+            }
+            return count;
+        }
+    }
+    0
+}
+
+fn check_policy(
+    pamh: *mut c_void,
+    user: &[u8],
+    pw: &[u8],
+    old: Option<&[u8]>,
+    args: *mut *const c_char,
+) -> c_int {
+    let minlen = arg(args, b"minlen").and_then(parse_u32).unwrap_or(8).min(512) as usize;
+    if pw.len() < minlen {
+        return reject(pamh, b"too short");
+    }
+    if let Some(max) = arg(args, b"maxlen").and_then(parse_u32) {
+        if max > 0 && pw.len() > max as usize {
+            return reject(pamh, b"too long");
+        }
+    }
+    if pw.iter().any(|&c| c < 0x20 || c == 0x7f) {
+        return reject(pamh, b"control character");
+    }
+    if core::str::from_utf8(pw).is_err() {
+        return reject(pamh, b"not valid UTF-8");
+    }
+    let (upper, lower, digit, other, classes) = class_count(pw);
+    let minclass = arg(args, b"minclass").and_then(parse_u32).unwrap_or(0);
+    if minclass > 0 && classes < minclass.min(4) {
+        return reject(pamh, b"not enough character classes");
+    }
+    for (key, count) in [
+        (&b"ucredit"[..], upper),
+        (&b"lcredit"[..], lower),
+        (&b"dcredit"[..], digit),
+        (&b"ocredit"[..], other),
+    ] {
+        if let Some(v) = arg(args, key).and_then(parse_i32) {
+            if v < 0 && count < (-v) as u32 {
+                return reject(pamh, b"credit requirement not met");
+            }
+            if v > 0 && count > v as u32 {
+                return reject(pamh, b"too many characters of one class");
+            }
+        }
+    }
+    if let Some(max) = arg(args, b"maxrepeat").and_then(parse_u32) {
+        if max > 0 && longest_run(pw, false) > max {
+            return reject(pamh, b"too many repeated characters");
+        }
+    }
+    if let Some(max) = arg(args, b"maxclassrepeat").and_then(parse_u32) {
+        if max > 0 && longest_run(pw, true) > max {
+            return reject(pamh, b"too many characters of one class in a row");
+        }
+    }
+    if let Some(old) = old {
+        let difok = arg(args, b"difok").and_then(parse_u32).unwrap_or(1) as usize;
+        if difok > 0 && distinct_changed(pw, old) < difok {
+            return reject(pamh, b"too similar to the old password");
+        }
+    }
+    if !has_arg(args, b"nousercheck") && !user.is_empty() {
+        let mut lp = [0u8; 256];
+        let mut lu = [0u8; 128];
+        let lp_n = lower_into(pw, &mut lp);
+        let lu_n = lower_into(user, &mut lu);
+        if lu_n >= 3 && contains(&lp[..lp_n], &lu[..lu_n]) {
+            return reject(pamh, b"contains the user name");
+        }
+    }
+    if !has_arg(args, b"nogeoscheck") {
+        let mut words = [[0u8; 32]; 8];
+        let n = unsafe { gecos_words(user, &mut words) };
+        let mut lp = [0u8; 256];
+        let lp_n = lower_into(pw, &mut lp);
+        for w in &words[..n] {
+            let len = w.iter().position(|&c| c == 0).unwrap_or(w.len());
+            if len >= 3 && contains(&lp[..lp_n], &w[..len]) {
+                return reject(pamh, b"contains a GECOS word");
+            }
+        }
+    }
+    if !has_arg(args, b"nopalindrome") && palindrome(pw) {
+        return reject(pamh, b"palindrome");
+    }
+    if has_arg(args, b"monotonic") && monotonic(pw) {
+        return reject(pamh, b"monotonic sequence");
+    }
+    if !has_arg(args, b"nodictcheck") {
+        let mut lp = [0u8; 256];
+        let lp_n = lower_into(pw, &mut lp);
+        for word in COMMON {
+            if contains(&lp[..lp_n], word) {
+                return reject(pamh, b"based on a dictionary word");
+            }
+        }
+    }
+    PAM_SUCCESS
 }
 
 unsafe extern "C" fn chauthtok(

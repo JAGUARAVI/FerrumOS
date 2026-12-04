@@ -175,9 +175,59 @@ unsafe extern "C" fn open_session(
         let _ = apply(pamh, user, &path[..conf.len()]);
         if eq(conf, b"/etc/security/limits.conf") {
             let _ = apply(pamh, user, b"/disk/etc/security/limits.conf");
+            // Linux-PAM reads `/etc/security/limits.d/*.conf` in lexical order
+            // after the main file, so a drop-in can override a default.
+            apply_limits_dir(pamh, user, b"/disk/etc/security/limits.d");
+            apply_limits_dir(pamh, user, b"/etc/security/limits.d");
         }
     }
     PAM_SUCCESS
+}
+
+/// Read up to [`MAX_LIMITS_D_FILES`] `*.conf` files in lexical order.  The
+/// directory itself is not followed recursively and symlinks are skipped.
+unsafe fn apply_limits_dir(pamh: *mut c_void, user: &[u8], dir: &[u8]) {
+    const MAX_LIMITS_D_FILES: usize = 12;
+    let mut entries = [Dirent::zeroed(); MAX_LIMITS_D_FILES];
+    let n = readdir(dir, &mut entries);
+    if n <= 0 {
+        return;
+    }
+    let n = (n as usize).min(entries.len());
+    let mut names: [[u8; 256]; MAX_LIMITS_D_FILES] = [[0; 256]; MAX_LIMITS_D_FILES];
+    let mut lens = [0usize; MAX_LIMITS_D_FILES];
+    let mut count = 0usize;
+    for e in &entries[..n] {
+        if e.name[0] == 0 || e.name[0] == b'.' || e.kind == 2 {
+            continue;
+        }
+        let mut len = 0usize;
+        while len < 255 && e.name[len] != 0 {
+            len += 1;
+        }
+        if len < 6 || &e.name[len - 5..len] != b".conf" || count >= lens.len() {
+            continue;
+        }
+        let mut at = count;
+        while at > 0 && names[at - 1][..lens[at - 1]] > e.name[..len] {
+            names[at] = names[at - 1];
+            lens[at] = lens[at - 1];
+            at -= 1;
+        }
+        names[at] = e.name;
+        lens[at] = len;
+        count += 1;
+    }
+    for i in 0..count {
+        let mut path = [0u8; 192];
+        if dir.len() + 1 + lens[i] >= path.len() {
+            continue;
+        }
+        path[..dir.len()].copy_from_slice(dir);
+        path[dir.len()] = b'/';
+        path[dir.len() + 1..dir.len() + 1 + lens[i]].copy_from_slice(&names[i][..lens[i]]);
+        apply(pamh, user, &path[..dir.len() + 1 + lens[i]]);
+    }
 }
 
 unsafe extern "C" fn ok(

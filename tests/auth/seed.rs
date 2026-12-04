@@ -33,8 +33,19 @@ const LAST_CHANGE: u32 = 20_000; // fixed fixture date; max=99999 has no expiry
 const PASSWD: &str = "root:x:0:0:root:/root:/bin/sh\n\
 ferrum:x:1000:1000:FerrumOS user:/home/ferrum:/bin/sh\n\
 expired:x:1001:1001:Expired test account:/home/expired:/bin/sh\n\
-pwexpired:x:1002:1002:Password-expired test account:/home/pwexpired:/bin/sh\n";
-const GROUP: &str = "root:x:0:\nferrum:x:1000:\nexpired:x:1001:\npwexpired:x:1002:\n";
+pwexpired:x:1002:1002:Password-expired test account:/home/pwexpired:/bin/sh\n\
+blocked:x:1003:1003:Blocked test account:/home/blocked:/bin/sh\n\
+newuser:x:1004:1004:Never logged in before:/home/newuser:/bin/sh\n";
+const GROUP: &str = "root:x:0:\n\
+ferrum:x:1000:ferrum\n\
+expired:x:1001:\n\
+pwexpired:x:1002:\n\
+blocked:x:1003:\n\
+newuser:x:1004:\n\
+wheel:x:10:ferrum,root\n\
+floppy:x:25:\n\
+audio:x:29:ferrum\n\
+admins:x:1005:ferrum\n";
 const HOSTNAME: &str = "ferrum\n";
 
 struct Hash {
@@ -96,15 +107,21 @@ fn main() {
     let user = make_hash(b"ferrum-user-salt");
     let expired = make_hash(b"ferrum-expired-salt");
     let pwexpired = make_hash(b"ferrum-pwexpired-salt");
+    let blocked = make_hash(b"ferrum-blocked-salt");
+    let newuser = make_hash(b"ferrum-newuser-salt");
     let shadow = format!(
         "root:{}:{LAST_CHANGE}:0:99999:7:::\n\
 ferrum:{}:{LAST_CHANGE}:0:99999:7:::\n\
 expired:{}:{LAST_CHANGE}:0:99999:7::20005:\n\
-pwexpired:{}:{LAST_CHANGE}:0:1:7:::\n",
+pwexpired:{}:{LAST_CHANGE}:0:1:7:::\n\
+blocked:{}:{LAST_CHANGE}:0:99999:7:::\n\
+newuser:{}:{LAST_CHANGE}:0:99999:7:::\n",
         std::str::from_utf8(&root.text[..root.len]).unwrap(),
         std::str::from_utf8(&user.text[..user.len]).unwrap(),
         std::str::from_utf8(&expired.text[..expired.len]).unwrap(),
         std::str::from_utf8(&pwexpired.text[..pwexpired.len]).unwrap(),
+        std::str::from_utf8(&blocked.text[..blocked.len]).unwrap(),
+        std::str::from_utf8(&newuser.text[..newuser.len]).unwrap(),
     );
     let files: [(&str, &[u8], u32); 3] = [
         ("passwd", PASSWD.as_bytes(), 0o644),
@@ -118,7 +135,7 @@ pwexpired:{}:{LAST_CHANGE}:0:1:7:::\n",
             process::exit(1);
         }
     }
-    let pam: [(&str, &str); 22] = [
+    let pam: [(&str, &str); 27] = [
         ("login", include_str!("../pam/pam.d/login")),
         ("su", include_str!("../pam/pam.d/su")),
         ("passwd", include_str!("../pam/pam.d/passwd")),
@@ -141,9 +158,17 @@ pwexpired:{}:{LAST_CHANGE}:0:1:7:::\n",
         ("gdm-password", include_str!("../pam/pam.d/gdm-password")),
         ("sddm", include_str!("../pam/pam.d/sddm")),
         ("polkit-1", include_str!("../pam/pam.d/polkit-1")),
+        ("pamaccess", include_str!("../pam/pam.d/pamaccess")),
+        ("pamtime", include_str!("../pam/pam.d/pamtime")),
+        ("pamgroup", include_str!("../pam/pam.d/pamgroup")),
+        ("pamhomedir", include_str!("../pam/pam.d/pamhomedir")),
+        ("pamknown", include_str!("../pam/pam.d/pamknown")),
     ];
-    // pamnologin is kept separate because the list above is at its bound.
-    let pamnologin = include_str!("../pam/pam.d/pamnologin");
+    // These are kept separate because the list above is at its bound.
+    let pam_extra: [(&str, &str); 2] = [
+        ("pamnologin", include_str!("../pam/pam.d/pamnologin")),
+        ("pamdelay", include_str!("../pam/pam.d/pamdelay")),
+    ];
     for (name, data) in pam {
         let p = etc.join("pam.d").join(name);
         if let Err(e) = write_mode(&p, data.as_bytes(), 0o644) {
@@ -151,9 +176,9 @@ pwexpired:{}:{LAST_CHANGE}:0:1:7:::\n",
             process::exit(1);
         }
     }
-    {
-        let p = etc.join("pam.d").join("pamnologin");
-        if let Err(e) = write_mode(&p, pamnologin.as_bytes(), 0o644) {
+    for (name, data) in pam_extra {
+        let p = etc.join("pam.d").join(name);
+        if let Err(e) = write_mode(&p, data.as_bytes(), 0o644) {
             eprintln!("auth-seed: {}: {e}", p.display());
             process::exit(1);
         }
@@ -166,12 +191,40 @@ pwexpired:{}:{LAST_CHANGE}:0:1:7:::\n",
     for (path, data) in [
         (security.join("limits.conf"), include_str!("../pam/limits.conf")),
         (security.join("securetty"), include_str!("../pam/securetty")),
+        (security.join("access.conf"), include_str!("../pam/access.conf")),
+        (security.join("time.conf"), include_str!("../pam/time.conf")),
+        (security.join("group.conf"), include_str!("../pam/group.conf")),
         (etc.join("login.defs"), include_str!("../pam/login.defs")),
         (etc.join("environment"), include_str!("../pam/environment")),
         (etc.join("motd"), include_str!("../pam/motd")),
     ] {
         if let Err(e) = write_mode(&path, data.as_bytes(), 0o644) {
             eprintln!("auth-seed: {}: {e}", path.display());
+            process::exit(1);
+        }
+    }
+    let limits_d = security.join("limits.d");
+    if let Err(e) = fs::create_dir_all(&limits_d) {
+        eprintln!("auth-seed: {}: {e}", limits_d.display());
+        process::exit(1);
+    }
+    {
+        let p = limits_d.join("10-nofile.conf");
+        if let Err(e) = write_mode(&p, include_str!("../pam/limits.d-nofile.conf").as_bytes(), 0o644) {
+            eprintln!("auth-seed: {}: {e}", p.display());
+            process::exit(1);
+        }
+    }
+    // A skeleton directory proves pam_mkhomedir copies real files.
+    let skel = etc.join("skel");
+    if let Err(e) = fs::create_dir_all(&skel) {
+        eprintln!("auth-seed: {}: {e}", skel.display());
+        process::exit(1);
+    }
+    {
+        let p = skel.join(".profile");
+        if let Err(e) = write_mode(&p, b"# FerrumOS skeleton profile\nexport FERRUM_SKEL=1\n", 0o644) {
+            eprintln!("auth-seed: {}: {e}", p.display());
             process::exit(1);
         }
     }

@@ -225,6 +225,107 @@ static void print_env(pam_handle_t *pamh, const char *key) {
     out("\n");
 }
 
+/* `print_item` uses khdo for the service; the helper is defined above. */
+static void print_tty(pam_handle_t *pamh) {
+    const void *p = 0;
+    int rc = pam_get_item(pamh, PAM_TTY, &p);
+    out("PAMTEST-ITEM tty rc=");
+    out_int(rc);
+    out(" value=");
+    if (p) out((const char *)p); else out("(null)");
+    out("\n");
+}
+
+/* Account-only assertion: pam_acct_mgmt without authentication.  Used by the
+ * pam_access/pam_time/pam_nologin negative cases where the module under test
+ * is an account-phase policy and a password would only add noise. */
+static int do_acct(pam_handle_t *pamh) {
+    int rc = pam_acct_mgmt(pamh, 0);
+    out("PAMTEST-ACCT rc=");
+    out_int(rc);
+    out(" str=");
+    out(pam_strerror(pamh, rc));
+    out("\n");
+    return rc == PAM_SUCCESS ? 0 : 1;
+}
+
+/* Native credential view (160-byte ABI v1): enough to print the uid and the
+ * supplementary groups a session module actually installed. */
+struct native_cred {
+    unsigned int version;
+    unsigned int size;
+    unsigned int uid;
+    unsigned int euid;
+    unsigned int suid;
+    unsigned int fsuid;
+    unsigned int gid;
+    unsigned int egid;
+    unsigned int sgid;
+    unsigned int fsgid;
+    unsigned int umask;
+    unsigned int ngroups;
+    unsigned int flags;
+    unsigned int groups[16];
+    unsigned long audit_id;
+    unsigned int principal_id;
+    unsigned int authority[4];
+    unsigned int revoke_epoch;
+    unsigned int reserved;
+};
+
+/* Native `SYS_CRED` GET: the pointer travels in the second register, as
+ * userlib::cred_get does. */
+static long sys_cred_get_ptr(struct native_cred *c) {
+    c->version = 1;
+    c->size = sizeof(*c);
+    return syscall2(98, 0, (long)c);
+}
+
+static void print_groups(void) {
+    struct native_cred c;
+    if (sys_cred_get_ptr(&c) != 0 || c.size != sizeof(c)) {
+        out("PAMTEST-GROUPS error\n");
+        return;
+    }
+    out("PAMTEST-GROUPS uid=");
+    out_int(c.uid);
+    out(" count=");
+    out_int(c.ngroups);
+    out(" list=");
+    for (unsigned int i = 0; i < c.ngroups && i < 16; i++) {
+        if (i) out(",");
+        out_int(c.groups[i]);
+    }
+    out("\n");
+}
+
+/* Session-only assertion for pam_group/pam_mkhomedir: the caller is already
+ * root (the guest shell), so no password is involved and the module effects
+ * are visible in the same process.  It prints the supplementary groups from
+ * the native credential ABI and the resulting home directory state. */
+static int do_session_modules(pam_handle_t *pamh, const char *expect_mode) {
+    int rc = pam_open_session(pamh, 0);
+    out("PAMTEST-SESSION-OPEN rc=");
+    out_int(rc);
+    out("\n");
+    if (rc != PAM_SUCCESS) return 1;
+    print_env(pamh, "PAM_GROUP_ADDED");
+    print_env(pamh, "PAM_MKHOMEDIR");
+    print_env(pamh, "PAM_UMASK");
+    umask_probe();
+    print_groups();
+    /* The home directory state is reported by a probe path the test knows. */
+    if (eq(expect_mode, "group")) {
+        long fd = sys_open("/tmp/pam-group-probe", O_WRONLY_F | O_CREAT_F);
+        if (fd >= 0) sys_close(fd);
+    }
+    rc = pam_close_session(pamh, 0);
+    out("PAMTEST-SESSION-CLOSE rc=");
+    out_int(rc);
+    out("\n");
+    return rc == PAM_SUCCESS ? 0 : 1;
+}
+
 static void print_item(pam_handle_t *pamh, int item, const char *name) {
     const void *p = 0;
     int rc = pam_get_item(pamh, item, &p);
@@ -456,7 +557,7 @@ static int do_abi(pam_handle_t *pamh) {
 
 int pam_main(long argc, char **argv) {
     if (argc < 4) {
-        out("usage: pamtest auth|bad|abi|acct|session|session-hold|chauthtok SERVICE USER [PASSWORD...]\n");
+        out("usage: pamtest auth|bad|abi|acct|acct-rhost|session|session-hold|session-modules|chauthtok SERVICE USER [ARGS...]\n");
         return 2;
     }
     const char *mode = argv[1];
@@ -467,6 +568,10 @@ int pam_main(long argc, char **argv) {
         g_old = argv[4];
         g_new = argv[5];
         g_pass = argv[4];
+    } else if (eq(mode, "session-modules")) {
+        /* SERVICE USER [TTY]; no password, the caller is the privileged
+         * guest shell and the module effects happen in this process. */
+        if (argc > 4) g_tty = argv[4];
     } else if (argc > 4) {
         g_pass = argv[4];
         if (argc > 5) g_tty = argv[5];
@@ -505,13 +610,16 @@ int pam_main(long argc, char **argv) {
     } else if (eq(mode, "abi")) {
         code = do_abi(pamh);
     } else if (eq(mode, "acct")) {
-        rc = pam_acct_mgmt(pamh, 0);
-        out("PAMTEST-ACCT rc=");
-        out_int(rc);
-        out(" str=");
-        out(pam_strerror(pamh, rc));
-        out("\n");
-        code = rc == PAM_SUCCESS ? 0 : 1;
+        code = do_acct(pamh);
+    } else if (eq(mode, "acct-rhost")) {
+        /* SERVICE USER RHOST TTY: set both origin items, then account-only. */
+        if (argc < 6) { out("pamtest: acct-rhost needs RHOST TTY\n"); return 2; }
+        pam_set_item(pamh, PAM_RHOST, argv[4]);
+        pam_set_item(pamh, PAM_TTY, argv[5]);
+        print_tty(pamh);
+        code = do_acct(pamh);
+    } else if (eq(mode, "session-modules")) {
+        code = do_session_modules(pamh, "group");
     } else {
         out("pamtest: unknown mode\n");
         code = 2;

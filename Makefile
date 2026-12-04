@@ -111,7 +111,11 @@ PAM_LIBS      := $(BUILD)/pam/libpam.so.0 $(BUILD)/pam/libpam_unix.so \
                  $(BUILD)/pam/libpam_motd.so $(BUILD)/pam/libpam_mail.so \
                  $(BUILD)/pam/libpam_umask.so $(BUILD)/pam/libpam_faillock.so \
                  $(BUILD)/pam/libpam_pwquality.so $(BUILD)/pam/libpam_keyinit.so \
-                 $(BUILD)/pam/libpam_gnome_keyring.so $(BUILD)/pam/pamtest
+                 $(BUILD)/pam/libpam_gnome_keyring.so \
+                 $(BUILD)/pam/libpam_access.so $(BUILD)/pam/libpam_time.so \
+                 $(BUILD)/pam/libpam_group.so $(BUILD)/pam/libpam_faildelay.so \
+                 $(BUILD)/pam/libpam_mkhomedir.so \
+                 $(BUILD)/pam/pamtest
 DM_STAMP      := $(BUILD)/.dm-stamp
 DM_ELFS       := $(BUILD)/diskbin/greeter $(BUILD)/diskbin/ferrum-session \
                  $(BUILD)/diskbin/dm-auth $(BUILD)/diskbin/dm
@@ -130,6 +134,12 @@ AUTH_ETC_FILES := $(AUTH_ETC)/etc/passwd $(AUTH_ETC)/etc/group \
                   $(AUTH_ETC)/etc/security/limits.conf \
                   $(AUTH_ETC)/etc/security/securetty $(AUTH_ETC)/etc/login.defs \
                   $(AUTH_ETC)/etc/environment $(AUTH_ETC)/etc/motd \
+                  $(AUTH_ETC)/etc/security/access.conf \
+                  $(AUTH_ETC)/etc/security/time.conf \
+                  $(AUTH_ETC)/etc/security/group.conf \
+                  $(AUTH_ETC)/etc/pam.d/pamaccess $(AUTH_ETC)/etc/pam.d/pamtime \
+                  $(AUTH_ETC)/etc/pam.d/pamgroup $(AUTH_ETC)/etc/pam.d/pamhomedir \
+                  $(AUTH_ETC)/etc/pam.d/pamdelay $(AUTH_ETC)/etc/pam.d/pamknown \
                   $(AUTH_ETC)/var/mail/ferrum $(AUTH_ETC)/var/log/lastlog
 
 # Use KVM only when the device node is actually usable.  `-cpu host` is
@@ -164,7 +174,8 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         test test-bios test-uefi test-selftest check-stack test-stack test-fs test-fs-ahci test-ext4 test-exfat test-ntfs test-4kn test-fat12-16 test-ffs2 test-ffs2-rw test-ffs2-snap test-ffs2-perf test-largefile test-vfs-dynamic ffs2-tools ffs2-image ffs2-inspect test-net test-net-e1000e test-net-msix test-net-rtl8139 test-net-link test-net-vlan test-ipv6 test-linux test-aslr test-settings test-vfs-tools \
         test-evdev test-threads test-gui test-gui-uefi test-browser test-browser-tls test-browser-http2 test-browser-img test-browser-external test-usb \
         test-modules test-swap \
-        test-usb-storage test-usb-hub test-usb3 test-wifi test-net-sockets test-tcp-server test-tcp-m4 test-irq test-smp test-shell test-shelljobs test-svcd test-shell-edit test-userland test-larp test-status test-tui test-flex-opentui test-cwd test-ls-bigdir test-name-max test-nativejs test-dom test-security test-auth test-pkg test-pkg-host test-pkg-repo test-pkg-large-read gui screenshot verify check-docs clean distclean help \ test-pam test-pam-session test-dm test-dm-hyprland test-dm-sddm test-dm-sway test-dm-gnome test-dm-x11 \
+        test-usb-storage test-usb-hub test-usb3 test-wifi test-net-sockets test-tcp-server test-tcp-m4 test-irq test-smp test-shell test-shelljobs test-svcd test-shell-edit test-userland test-larp test-status test-tui test-flex-opentui test-cwd test-ls-bigdir test-name-max test-nativejs test-dom test-security test-auth test-pkg test-pkg-host test-pkg-repo test-pkg-large-read gui screenshot verify check-docs clean distclean help \ test-pam test-pam-session test-pam-maturity \
+        test-dm test-dm-hyprland test-dm-sddm test-dm-sway test-dm-gnome test-dm-x11 \
         test-ipv4-frag \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
         sdk sdk-musl sdk-tcc sdk-rust test-sdk test-sdk-guest test-sdk-shipped test-sdk-cc test-sdk-rust-std test-sdk-full-runtime test-sdk-full test-farm kernel-remote \
@@ -401,6 +412,17 @@ $(FFS2_IMG): tools/mkffs2.py $(FFS2_TOOLS_STAMP) $(JS_ELF) \
 	    --put-mode $(AUTH_ETC)/etc/pam.d/gdm-password /etc/pam.d/gdm-password 0644 \
 	    --put-mode $(AUTH_ETC)/etc/pam.d/sddm /etc/pam.d/sddm 0644 \
 	    --put-mode $(AUTH_ETC)/etc/pam.d/polkit-1 /etc/pam.d/polkit-1 0644 \
+	    --put-mode $(AUTH_ETC)/etc/pam.d/pamaccess /etc/pam.d/pamaccess 0644 \
+	    --put-mode $(AUTH_ETC)/etc/pam.d/pamtime /etc/pam.d/pamtime 0644 \
+	    --put-mode $(AUTH_ETC)/etc/pam.d/pamgroup /etc/pam.d/pamgroup 0644 \
+	    --put-mode $(AUTH_ETC)/etc/pam.d/pamhomedir /etc/pam.d/pamhomedir 0644 \
+	    --put-mode $(AUTH_ETC)/etc/pam.d/pamdelay /etc/pam.d/pamdelay 0644 \
+	    --put-mode $(AUTH_ETC)/etc/pam.d/pamknown /etc/pam.d/pamknown 0644 \
+	    --put-mode $(AUTH_ETC)/etc/security/access.conf /etc/security/access.conf 0644 \
+	    --put-mode $(AUTH_ETC)/etc/security/time.conf /etc/security/time.conf 0644 \
+	    --put-mode $(AUTH_ETC)/etc/security/group.conf /etc/security/group.conf 0644 \
+	    --put-mode $(AUTH_ETC)/etc/security/limits.d/10-nofile.conf /etc/security/limits.d/10-nofile.conf 0644 \
+	    --put-mode $(AUTH_ETC)/etc/skel/.profile /etc/skel/.profile 0644 \
 	    --put-mode $(AUTH_ETC)/etc/security/limits.conf /etc/security/limits.conf 0644 \
 	    --put-mode $(AUTH_ETC)/etc/security/securetty /etc/securetty 0644 \
 	    --put-mode $(AUTH_ETC)/etc/login.defs /etc/login.defs 0644 \
@@ -439,6 +461,11 @@ $(FFS2_IMG): tools/mkffs2.py $(FFS2_TOOLS_STAMP) $(JS_ELF) \
 	    --put $(BUILD)/pam/libpam_pwquality.so /lib/libpam_pwquality.so \
 	    --put $(BUILD)/pam/libpam_keyinit.so /lib/libpam_keyinit.so \
 	    --put $(BUILD)/pam/libpam_gnome_keyring.so /lib/libpam_gnome_keyring.so \
+	    --put $(BUILD)/pam/libpam_access.so /lib/libpam_access.so \
+	    --put $(BUILD)/pam/libpam_time.so /lib/libpam_time.so \
+	    --put $(BUILD)/pam/libpam_group.so /lib/libpam_group.so \
+	    --put $(BUILD)/pam/libpam_faildelay.so /lib/libpam_faildelay.so \
+	    --put $(BUILD)/pam/libpam_mkhomedir.so /lib/libpam_mkhomedir.so \
 	    --put $(BUILD)/pam/pamtest /bin/pamtest \
 	    $(foreach f,$(SYSTEM_FONT_FILES),--put $(f) /fonts/$(notdir $(f))) \
 	    $(foreach f,$(SYSTEM_FONT_LICENSES),--put $(f) /fonts/licenses/$(notdir $(f)))
@@ -1340,6 +1367,14 @@ test-pam: $(BIOS_IMG) $(HOSTFS_BIN) $(PAM_STAMP)
 test-pam-session: $(BIOS_IMG) $(UEFI_IMG) $(HOSTFS_BIN) $(PAM_STAMP) $(DM_STAMP)
 	@echo "== PAM ABI + real C client + real DM + logind + password change (BIOS + UEFI)"
 	@set -eu; python3 tests/pam/pam_session_test.py
+
+# Module-policy gate: pam_access/pam_time/pam_group/pam_mkhomedir/pam_faildelay
+# and pam_unix remember=N, through the real dynamically linked C client and
+# the real kernel credential ABI.  One boot per firmware target (no DM), so it
+# complements test-pam-session without duplicating its cost.
+test-pam-maturity: $(BIOS_IMG) $(UEFI_IMG) $(HOSTFS_BIN) $(PAM_STAMP) $(DM_STAMP)
+	@echo "== PAM module policy: access/time/group/mkhomedir/faillock/remember (BIOS + UEFI)"
+	@set -eu; python3 tests/pam/pam_maturity_test.py --mode both
 
 test-dm: $(BIOS_IMG) $(HOSTFS_BIN) $(PAM_STAMP) $(DM_STAMP)
 	@echo "== graphical display manager: boot greeter -> PAM -> desktop -> loginctl -> logout (BIOS, QMP)"
