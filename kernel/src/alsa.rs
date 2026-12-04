@@ -66,6 +66,7 @@ const ST_DRAINING: u32 = 5;
 const ST_PAUSED: u32 = 6;
 
 // PCM format/access constants.
+const ACCESS_MMAP_INTERLEAVED: u32 = 0;
 const ACCESS_RW_INTERLEAVED: u32 = 3;
 const FORMAT_S16_LE: u32 = 2;
 const SUBFORMAT_STD: u32 = 0;
@@ -166,7 +167,25 @@ const CTL_ELEM_ACCESS_READ: u32 = 1;
 const CTL_ELEM_ACCESS_WRITE: u32 = 2;
 const VOLUME_MAX: i64 = 100;
 
-const PCM_INFO_FLAGS: u32 = 0x0000_0100 | 0x0001_0000; // INTERLEAVED | BLOCK_TRANSFER
+/// `SNDRV_PCM_INFO_MMAP` and `..._MMAP_VALID`: the playback substream now
+/// publishes a real mmap ring, so libasound selects the mmap access path when
+/// a client asks for `SND_PCM_ACCESS_MMAP_INTERLEAVED`.
+const PCM_INFO_MMAP: u32 = 1 << 1;
+const PCM_INFO_MMAP_VALID: u32 = 1 << 2;
+
+// `mmap(2)` offsets defined by the ALSA UAPI (sound/asound.h).  The data ring
+// starts at 0; the status/control pages live at synthetic offsets above the
+// 32-bit boundary.  There is no SNDRV_PCM_IOCTL_MMAP ioctl in Linux: the
+// pages are reached with a plain mmap of the PCM node.
+const PCM_MMAP_OFFSET_STATUS_OLD: u64 = 0x8000_0000;
+const PCM_MMAP_OFFSET_CONTROL_OLD: u64 = 0x8100_0000;
+const PCM_MMAP_OFFSET_STATUS_NEW: u64 = 0x8200_0000;
+const PCM_MMAP_OFFSET_CONTROL_NEW: u64 = 0x8300_0000;
+/// One page holds each fixed-format page.  The ring mapping is the only
+/// variable-length one.
+const PCM_MMAP_PAGE: u64 = 4096;
+
+const PCM_INFO_FLAGS: u32 = 0x0000_0100 | 0x0001_0000 | PCM_INFO_MMAP | PCM_INFO_MMAP_VALID;
 
 #[derive(Clone, Copy)]
 struct Pcm {
@@ -186,6 +205,18 @@ struct Pcm {
     silence_size: u64,
     avail_max: u64,
     xruns: u64,
+    /// mmap PCM: the client owns `appl_ptr` in the shared control page and the
+    /// kernel consumes `0..appl_ptr` frames from the DMA ring.  `mmap_armed`
+    /// is only set after the driver itself installed the ring mapping, so an
+    /// ordinary RW client can never be driven by a stale shared pointer.
+    mmap_armed: bool,
+    /// Negotiated hw access: `ACCESS_RW_INTERLEAVED` or
+    /// `ACCESS_MMAP_INTERLEAVED`.  A client may not mix them on one runtime,
+    /// exactly like a Linux hw PCM.
+    access: u32,
+    /// Kernel's last known application pointer, in frames since the last
+    /// prepare (never wrapped in practice; the boundary is 2^62 frames).
+    appl_ptr: u64,
 }
 
 impl Pcm {
@@ -207,6 +238,9 @@ impl Pcm {
             silence_size: 0,
             avail_max: 0,
             xruns: 0,
+            mmap_armed: false,
+            access: ACCESS_RW_INTERLEAVED,
+            appl_ptr: 0,
         }
     }
 }
@@ -217,6 +251,118 @@ static mut PCM: Pcm = Pcm::empty();
 #[inline]
 unsafe fn pcm() -> &'static mut Pcm {
     &mut *addr_of_mut!(PCM)
+}
+
+// ---------------------------------------------------------------------------
+// mmap PCM shared pages
+// ---------------------------------------------------------------------------
+//
+// The ALSA UAPI has no "map this PCM" ioctl: a client does a plain `mmap(2)`
+// of the PCM device at a synthetic status/control offset, and the driver maps
+// the DMA ring at offset 0.  The status page is read-only and the control page
+// is read/write, both shared with the kernel.  We keep one page of each for the
+// life of the module and map it into every mmap client; because the playback
+// substream is exclusive only one client can own the pointers at a time.
+//
+// Layouts (sound/asound.h): with `__SND_STRUCT_TIME64` (64-bit userspace) the
+// status page is
+//     u32 state; u32 pad1;
+//     u64 hw_ptr;
+//     i64 tstamp.sec; i64 tstamp.nsec;
+//     u32 suspended_state; u32 pad3;
+//     i64 audio_tstamp.sec; i64 audio_tstamp.nsec;
+// and the control page is two u64s (`appl_ptr`, `avail_min`).  The 32-bit
+// `_OLD` variants differ only in the two timespecs (two i32s each), which is
+// why we serve the `_OLD` and `_NEW` offsets from the same page and write the
+// appropriate timespec width into it.
+
+/// Status page, `_NEW`/64-bit layout (the one a 64-bit client maps at
+/// 0x8200_0000).  `_OLD` maps the same page and reads the smaller timespecs
+/// from the same offsets, so the first fields must be identical.
+#[repr(C)]
+struct MmapStatus {
+    state: u32,
+    pad1: u32,
+    hw_ptr: u64,
+    tstamp_sec: i64,
+    tstamp_nsec: i64,
+    suspended_state: u32,
+    pad3: u32,
+    audio_sec: i64,
+    audio_nsec: i64,
+}
+
+#[repr(C)]
+struct MmapControl {
+    appl_ptr: u64,
+    avail_min: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<MmapStatus>() <= PCM_MMAP_PAGE as usize);
+const _: () = assert!(core::mem::size_of::<MmapControl>() <= PCM_MMAP_PAGE as usize);
+
+struct MmapPages {
+    status_pa: u64,
+    control_pa: u64,
+}
+
+static MMAP_LOCK: IrqSpinLock = IrqSpinLock::new();
+static mut MMAP_PAGES: MmapPages = MmapPages {
+    status_pa: 0,
+    control_pa: 0,
+};
+
+unsafe fn mmap_status() -> &'static mut MmapStatus {
+    &mut *((*addr_of_mut!(MMAP_PAGES)).status_pa as *mut MmapStatus)
+}
+
+unsafe fn mmap_control() -> &'static mut MmapControl {
+    &mut *((*addr_of_mut!(MMAP_PAGES)).control_pa as *mut MmapControl)
+}
+
+/// Allocate the two shared pages once, at first mmap.  A failure leaves mmap
+/// support off and the client falls back to RW transfers.
+fn mmap_ensure() -> bool {
+    if unsafe { (*addr_of_mut!(MMAP_PAGES)).status_pa != 0 } {
+        return true;
+    }
+    let _g = MMAP_LOCK.lock();
+    unsafe {
+        if (*addr_of_mut!(MMAP_PAGES)).status_pa != 0 {
+            return true;
+        }
+        let Some(status) = crate::pmm::alloc_zeroed_page() else {
+            return false;
+        };
+        let Some(control) = crate::pmm::alloc_zeroed_page() else {
+            crate::pmm::free_page(status);
+            return false;
+        };
+        (*addr_of_mut!(MMAP_PAGES)).status_pa = status;
+        (*addr_of_mut!(MMAP_PAGES)).control_pa = control;
+        true
+    }
+}
+
+/// True once a playback mmap client armed the shared pointers.
+pub fn pcm_mmap_valid() -> bool {
+    unsafe { pcm().mmap_armed }
+}
+
+/// Release the shared pages at shutdown.
+pub fn mmap_shutdown() {
+    let _g = MMAP_LOCK.lock();
+    unsafe {
+        let pages = &mut *addr_of_mut!(MMAP_PAGES);
+        if pages.status_pa != 0 {
+            crate::pmm::free_page(pages.status_pa);
+        }
+        if pages.control_pa != 0 {
+            crate::pmm::free_page(pages.control_pa);
+        }
+        pages.status_pa = 0;
+        pages.control_pa = 0;
+    }
 }
 
 /// Monitor-capture substream state.  The byte FIFO is allocated lazily on the
@@ -462,6 +608,7 @@ pub fn pcm_release() {
             } else {
                 pcm().open = false;
                 pcm().state = ST_OPEN;
+                pcm().mmap_armed = false;
                 hda::alsa_release();
                 true
             }
@@ -472,6 +619,148 @@ pub fn pcm_release() {
     }
 }
 
+/// `mmap(2)` of a PCM node.  The ALSA UAPI defines three mapping shapes on the
+/// same fd, selected by the file offset:
+///
+///   * `0x0000_0000..buffer_bytes` — the DMA ring itself, mapped shared and
+///     zero-copy.  A mmap-interleaved client writes samples here and advances
+///     `appl_ptr` (in the control page) to publish them.
+///   * `0x8000_0000` / `0x8200_0000` — the read-only status page (old 32-bit
+///     timespec / new 64-bit timespec; we always fill the 64-bit layout and the
+///     old mapping reads the same leading fields).
+///   * `0x8100_0000` / `0x8300_0000` — the read/write control page
+///     (`appl_ptr`, `avail_min`).
+///
+/// The first mmap of the ring arms the mmap path and records the negotiated
+/// access; a client that negotiated RW access is rejected with `ENOTTY`
+/// exactly as Linux would (the hw plugin only mmaps when it asked for mmap
+/// access).  Returns the mapped address or a negative errno.
+pub unsafe fn map_pcm(
+    pml4: u64,
+    len: u64,
+    off: u64,
+    writable: bool,
+    va: u64,
+    fixed: bool,
+) -> i64 {
+    if !hda::present() {
+        return ENODEV;
+    }
+    if len == 0 || len & 0xfff != 0 || va & 0xfff != 0 {
+        return EINVAL;
+    }
+    let (open, access, buffer_frames, armed) = {
+        let _g = PCM_LOCK.lock();
+        let p = pcm();
+        (p.open, p.access, p.buffer_frames, p.mmap_armed)
+    };
+    if !open {
+        return EBADFD;
+    }
+    // Data ring: the client must have negotiated mmap access and the mapping
+    // must not exceed the programmed buffer.
+    if off < PCM_MMAP_OFFSET_STATUS_OLD as u64 {
+        if access != ACCESS_MMAP_INTERLEAVED {
+            return ENOTTY;
+        }
+        let buffer_bytes = buffer_frames.saturating_mul(4);
+        if off % 4 != 0 || off + len > buffer_bytes {
+            return EINVAL;
+        }
+        if !mmap_ensure() {
+            return -12; // ENOMEM
+        }
+        let ring = hda::alsa_ring_pa();
+        if ring == 0 {
+            return EIO;
+        }
+        let flags = crate::vmm::PRESENT
+            | crate::vmm::USER
+            | crate::vmm::NX
+            | crate::vmm::SHARED
+            | if writable { crate::vmm::WRITE } else { 0 };
+        let pages = (len / 4096) as usize;
+        let mut mapped = 0usize;
+        while mapped < pages {
+            let dest = va + mapped as u64 * 4096;
+            let pa = ring + off + mapped as u64 * 4096;
+            if !crate::vmm::map_page(pml4, dest, pa, flags, || crate::pmm::alloc_zeroed_page()) {
+                let mut undo = 0usize;
+                while undo < mapped {
+                    crate::vmm::unmap_page(pml4, va + undo as u64 * 4096);
+                    undo += 1;
+                }
+                return -12;
+            }
+            mapped += 1;
+        }
+        crate::vmm::flush_tlb();
+        let _g = PCM_LOCK.lock();
+        let p = pcm();
+        if p.open {
+            p.mmap_armed = true;
+            p.appl_ptr = 0;
+        }
+        if (*addr_of_mut!(MMAP_PAGES)).control_pa != 0 {
+            let c = mmap_control();
+            c.appl_ptr = 0;
+            c.avail_min = p.avail_min.max(1);
+        }
+        return va as i64;
+    }
+    // Status/control page.  Both the old and new offsets are accepted on
+    // either access type; libasound maps them before it has chosen a transfer
+    // mode.  The mapping must cover exactly one page.
+    if len != PCM_MMAP_PAGE {
+        return EINVAL;
+    }
+    let is_status = off == PCM_MMAP_OFFSET_STATUS_OLD || off == PCM_MMAP_OFFSET_STATUS_NEW;
+    let is_control = off == PCM_MMAP_OFFSET_CONTROL_OLD || off == PCM_MMAP_OFFSET_CONTROL_NEW;
+    if !is_status && !is_control {
+        return EINVAL;
+    }
+    if !mmap_ensure() {
+        return -12;
+    }
+    let pa = if is_status {
+        (*addr_of_mut!(MMAP_PAGES)).status_pa
+    } else {
+        (*addr_of_mut!(MMAP_PAGES)).control_pa
+    };
+    if pa == 0 {
+        return -12;
+    }
+    let flags = crate::vmm::PRESENT
+        | crate::vmm::USER
+        | crate::vmm::NX
+        | crate::vmm::SHARED
+        | if writable { crate::vmm::WRITE } else { 0 };
+    if !crate::vmm::map_page(pml4, va, pa, flags, || crate::pmm::alloc_zeroed_page()) {
+        return -12;
+    }
+    crate::vmm::flush_tlb();
+    if is_status {
+        // Fill the page before the client reads it.
+        let _g = PCM_LOCK.lock();
+        let p = pcm();
+        let (_, hw, _) = {
+            let (write_b, played_b) = hda::alsa_position();
+            (write_b / 4, played_b / 4, 0)
+        };
+        mmap_publish_status(p.state, hw, p.boundary, crate::pit::uptime_ms());
+    } else {
+        let _g = PCM_LOCK.lock();
+        let p = pcm();
+        if (*addr_of_mut!(MMAP_PAGES)).control_pa != 0 {
+            let c = mmap_control();
+            c.appl_ptr = p.appl_ptr;
+            c.avail_min = p.avail_min.max(1);
+        }
+    }
+    let _ = fixed;
+    let _ = armed;
+    0
+}
 /// Poll readiness: playback wakes on space; XRUN is reported readable so
 /// `snd_pcm_wait` can return the error instead of sleeping forever.
 pub fn pcm_writable() -> bool {
@@ -490,6 +779,14 @@ pub fn pcm_writable() -> bool {
         if p.state == ST_XRUN {
             return true;
         }
+        if p.mmap_armed {
+            // mmap clients poll on the *free* space they may publish, which is
+            // the same avail value; they cannot use a kernel write.
+            let (write_bytes, played_bytes) = hda::alsa_position();
+            let queued = write_bytes.saturating_sub(played_bytes) / 4;
+            let free = p.buffer_frames.saturating_sub(queued);
+            return free >= p.avail_min.max(1);
+        }
         avail >= p.avail_min.max(1)
     }
 }
@@ -499,8 +796,123 @@ pub fn pcm_readable() -> bool {
     unsafe { pcm().open && pcm().state == ST_XRUN }
 }
 
+// ---------------------------------------------------------------------------
+// mmap PCM pointer sync
+// ---------------------------------------------------------------------------
+
+/// Publish the kernel's `state`/`hw_ptr` and wall-clock timestamp into the
+/// shared status page.  `hw_ptr` is the DMA read position in frames modulo the
+/// boundary; `audio_tstamp` mirrors `tstamp` (the ALSA "default" audio
+/// timestamp source means exactly that).  Caller holds `PCM_LOCK`.
+unsafe fn mmap_publish_status(state: u32, hw: u64, boundary: u64, ms: u64) {
+    if (*addr_of_mut!(MMAP_PAGES)).status_pa == 0 {
+        return;
+    }
+    let s = mmap_status();
+    s.state = state;
+    s.pad1 = 0;
+    s.hw_ptr = if boundary != 0 { hw % boundary } else { hw };
+    s.tstamp_sec = (ms / 1000) as i64;
+    s.tstamp_nsec = ((ms % 1000) * 1_000_000) as i64;
+    s.suspended_state = 0;
+    s.pad3 = 0;
+    s.audio_sec = s.tstamp_sec;
+    s.audio_nsec = s.tstamp_nsec;
+    core::sync::atomic::fence(Ordering::Release);
+}
+
+/// Fold the application's shared `appl_ptr` into the DMA producer: apply the
+/// bounded master copy gain in place to the newly published span
+/// (`[pushed, pushed + n)`), tap it for the monitor-capture FIFO and advance
+/// the DMA `write_total` so the BDL can play it.  `n` is bounded by the free
+/// ring space, so a client that publishes a whole buffer still gets a truthful
+/// commit count.  Returns the frames committed.  Caller holds `PCM_LOCK`.
+///
+/// The mapped ring is the real DMA ring, so this is zero-copy: the only kernel
+/// touch of the samples is the gain (and the optional monitor tap), which the
+/// RW path also applies.
+unsafe fn mmap_commit(p: &mut Pcm) -> u64 {
+    if !p.mmap_armed || (*addr_of_mut!(MMAP_PAGES)).control_pa == 0 {
+        return 0;
+    }
+    if p.state != ST_PREPARED && p.state != ST_RUNNING {
+        return 0;
+    }
+    let c = mmap_control();
+    core::sync::atomic::fence(Ordering::Acquire);
+    p.avail_min = c.avail_min.max(1);
+    let ring = p.buffer_frames;
+    if ring == 0 {
+        return 0;
+    }
+    // `appl_ptr` is absolute frames here.  A client that wrapped at the
+    // boundary would be reading a 2^62-frame stream (many years at 48 kHz), so
+    // treat the value as absolute and clamp a wild pointer to one ring.
+    let client = c.appl_ptr;
+    let (write_bytes, _) = hda::alsa_position();
+    let pushed = write_bytes / 4;
+    if client <= pushed {
+        return 0;
+    }
+    let mut want = client - pushed;
+    if want > ring {
+        // The client cannot legitimately be more than one buffer ahead; clamp
+        // and log once so a broken client cannot wedge the ring.
+        want = ring;
+    }
+    if want == 0 {
+        return 0;
+    }
+    let free = hda::alsa_free_frames();
+    let n = want.min(free);
+    if n == 0 {
+        return 0;
+    }
+    let (vol_l, vol_r) = hda::master_volume();
+    let tap = capture_active();
+    if vol_l != 100 || vol_r != 100 || tap {
+        hda::alsa_gain_span(pushed, n as usize, vol_l, vol_r, tap);
+    }
+    if !hda::alsa_commit(n as usize) {
+        return 0;
+    }
+    // `p.appl_ptr` mirrors the client's pointer as last observed; the shared
+    // control page remains the authority for what the client has published.
+    p.appl_ptr = client.max(pushed + n);
+    if p.state == ST_PREPARED {
+        // The data is already in the ring and `alsa_commit` started the BDL.
+        p.state = ST_RUNNING;
+    }
+    n
+}
+
+/// Periodic mmap service: commit any pending application pointer and refresh
+/// the shared status page.  Called from the audio pump task so a client that
+/// uses only `mmap` + a sleep (no `poll`/ioctl per period) still reaches the
+/// DMA engine.  This is the period-IRQ substitute for a polled controller.
+pub fn mmap_service() {
+    let _g = PCM_LOCK.lock();
+    unsafe {
+        let p = pcm();
+        if !p.open || !p.mmap_armed {
+            return;
+        }
+        let _ = update_hw(p);
+    }
+}
+
 /// Fold the HDA LPIB into the ALSA pointers.  Caller holds `PCM_LOCK`.
+///
+/// RW path: the producer is the kernel's DMA `write_total`, so `appl_ptr` is
+/// just that position.  mmap path: the producer is the client's shared
+/// `appl_ptr`; the kernel commits the published span here and reports the
+/// client's pointer as `appl`.  On the mmap path the status page is refreshed
+/// on every query, which is what makes a mmap client's `hw_ptr` live without a
+/// separate HWSYNC.
 unsafe fn update_hw(p: &mut Pcm) -> (u64, u64, u64, u64) {
+    if p.mmap_armed {
+        let _ = mmap_commit(p);
+    }
     let (write_bytes, played_bytes) = hda::alsa_position();
     let appl = write_bytes / 4;
     let hw_raw = played_bytes / 4;
@@ -522,6 +934,9 @@ unsafe fn update_hw(p: &mut Pcm) -> (u64, u64, u64, u64) {
     let avail = p.buffer_frames.saturating_sub(delay);
     if avail > p.avail_max {
         p.avail_max = avail;
+    }
+    if p.mmap_armed {
+        mmap_publish_status(p.state, hw, p.boundary, crate::pit::uptime_ms());
     }
     (appl, hw, delay, avail)
 }
@@ -567,12 +982,15 @@ fn pcm_hw_interval(b: &mut [u8], idx: usize, min: u32, max: u32) {
 
 fn pcm_refine(b: &mut [u8], capture: bool) -> i64 {
     let rmask = u32_at(b, 512);
-    // Access / format / subformat masks.
-    let supported = [
-        1u32 << ACCESS_RW_INTERLEAVED,
-        1u32 << FORMAT_S16_LE,
-        1u32 << SUBFORMAT_STD,
-    ];
+    // Access / format / subformat masks.  Playback advertises RW *and* mmap
+    // interleaved; capture stays RW only (the monitor FIFO has no DMA ring to
+    // map, and a fake mmap there would be a lie).
+    let access_sup = if capture {
+        1u32 << ACCESS_RW_INTERLEAVED
+    } else {
+        (1u32 << ACCESS_RW_INTERLEAVED) | (1u32 << ACCESS_MMAP_INTERLEAVED)
+    };
+    let supported = [access_sup, 1u32 << FORMAT_S16_LE, 1u32 << SUBFORMAT_STD];
     for (k, sup) in supported.iter().enumerate() {
         let off = 4 + k * 32;
         let mut bits0 = u32_at(b, off);
@@ -650,17 +1068,30 @@ fn pcm_refine(b: &mut [u8], capture: bool) -> i64 {
 }
 
 /// Validate and echo one refined `snd_pcm_hw_params` request, returning the
-/// chosen buffer size in frames.  Shared by playback and capture so their UAPI
-/// interval semantics cannot drift apart.
-fn pcm_choose_buffer(b: &mut [u8], capture: bool) -> Result<u32, i64> {
-    // The refined request must still contain the single supported access,
-    // format, subformat, channel count, rate and period size.
-    if u32_at(b, 4) & (1 << ACCESS_RW_INTERLEAVED) == 0
+/// chosen buffer size in frames and the negotiated access.  Shared by playback
+/// and capture so their UAPI interval semantics cannot drift apart.
+fn pcm_choose_buffer(b: &mut [u8], capture: bool) -> Result<(u32, u32), i64> {
+    // The refined request must still contain a supported access, format and
+    // subformat.  Playback additionally accepts mmap-interleaved.
+    let access_mask = u32_at(b, 4);
+    let access_sup = if capture {
+        1u32 << ACCESS_RW_INTERLEAVED
+    } else {
+        (1u32 << ACCESS_RW_INTERLEAVED) | (1u32 << ACCESS_MMAP_INTERLEAVED)
+    };
+    if access_mask & access_sup == 0
         || u32_at(b, 4 + 32) & (1 << FORMAT_S16_LE) == 0
         || u32_at(b, 4 + 64) & (1 << SUBFORMAT_STD) == 0
     {
         return Err(EINVAL);
     }
+    // Prefer the access the caller asked for; hw_params is a request, not a
+    // negotiation, so a mask containing only one of the two picks that one.
+    let access = if access_mask & (1 << ACCESS_MMAP_INTERLEAVED) != 0 {
+        ACCESS_MMAP_INTERLEAVED
+    } else {
+        ACCESS_RW_INTERLEAVED
+    };
     let ch_min = u32_at(b, 260 + 2 * 12);
     let ch_max = u32_at(b, 260 + 2 * 12 + 4);
     let rate_min = u32_at(b, 260 + 3 * 12);
@@ -698,7 +1129,7 @@ fn pcm_choose_buffer(b: &mut [u8], capture: bool) -> Result<u32, i64> {
     // Echo the exact chosen configuration.
     for k in 0..3 {
         let off = 4 + k * 32;
-        let sup = [1u32 << ACCESS_RW_INTERLEAVED, 1u32 << FORMAT_S16_LE, 1u32 << SUBFORMAT_STD][k];
+        let sup = [1u32 << access, 1u32 << FORMAT_S16_LE, 1u32 << SUBFORMAT_STD][k];
         put_u32(b, off, sup);
         for w in 1..8 {
             put_u32(b, off + w * 4, 0);
@@ -731,11 +1162,11 @@ fn pcm_choose_buffer(b: &mut [u8], capture: bool) -> Result<u32, i64> {
     put_u32(b, 528, RATE);
     put_u32(b, 532, 1);
     put_u64(b, 536, 0);
-    Ok(buffer)
+    Ok((buffer, access))
 }
 
 fn pcm_hw_params(b: &mut [u8]) -> i64 {
-    let buffer = match pcm_choose_buffer(b, false) {
+    let (buffer, access) = match pcm_choose_buffer(b, false) {
         Ok(v) => v,
         Err(e) => return e,
     };
@@ -753,6 +1184,15 @@ fn pcm_hw_params(b: &mut [u8]) -> i64 {
         p.format = FORMAT_S16_LE;
         p.avail_max = 0;
         p.boundary = DEFAULT_BOUNDARY;
+        p.access = access;
+        // HW_FREE/HW_PARAMS resets any previous middleware-visible mapping.
+        p.mmap_armed = false;
+        p.appl_ptr = 0;
+        if (*addr_of_mut!(MMAP_PAGES)).control_pa != 0 {
+            let c = mmap_control();
+            c.appl_ptr = 0;
+            c.avail_min = PERIOD_FRAMES;
+        }
     }
     0
 }
@@ -941,7 +1381,7 @@ fn pcm_sync_ptr(pml4: u64, arg: u64) -> i64 {
         return EFAULT;
     };
     let flags = u32_at(&b, 0);
-    let (state, appl, hw, avail_min, boundary) = {
+    let (state, appl, hw, avail_min, boundary, armed) = {
         let _g = PCM_LOCK.lock();
         unsafe {
             let p = pcm();
@@ -949,7 +1389,7 @@ fn pcm_sync_ptr(pml4: u64, arg: u64) -> i64 {
                 return EBADFD;
             }
             let (appl, hw, _delay, _avail) = update_hw(p);
-            (p.state, appl, hw, p.avail_min, p.boundary)
+            (p.state, appl, hw, p.avail_min, p.boundary, p.mmap_armed)
         }
     };
     let boundary = if boundary == 0 { DEFAULT_BOUNDARY } else { boundary };
@@ -969,7 +1409,105 @@ fn pcm_sync_ptr(pml4: u64, arg: u64) -> i64 {
     if flags & 4 != 0 {
         put_u64(&mut b, 80, avail_min);
     }
+    // Keep the shared mmap pages coherent with the ioctl view: the client's
+    // pointer for APPL, the DMA read position and timestamp for STATUS.
+    if armed {
+        unsafe {
+            let _g = PCM_LOCK.lock();
+            mmap_publish_status(state, hw, boundary, ms);
+            if (*addr_of_mut!(MMAP_PAGES)).control_pa != 0 && flags & 2 != 0 {
+                let c = mmap_control();
+                c.appl_ptr = appl;
+            }
+        }
+    }
     unsafe { write_user(pml4, arg, &b) }
+}
+
+/// `SNDRV_PCM_IOCTL_REWIND`: move the application pointer back by up to `n`
+/// frames so the client can overwrite samples the DMA engine has not consumed
+/// yet.  Only valid on the mmap path (the RW path has no client-visible
+/// pointer); the RW answer is `ENOTTY`, matching the "no rewind on RW" model.
+/// Returns the number of frames actually rewound.
+/// `SNDRV_PCM_IOCTL_REWIND`: move the application pointer back by up to `n`
+/// frames so the client can overwrite samples the DMA engine has not consumed
+/// yet.  Works on both access modes: RW clients own the producer through the
+/// kernel, mmap clients through the shared control page, and in both cases the
+/// only safe window is `write_total - played_total`.  Returns the frames
+/// actually rewound.  The rewound ring tail is zeroed so the DMA cannot replay
+/// stale samples if it reaches the new producer before the client refills.
+fn pcm_rewind(n: u64) -> i64 {
+    let _g = PCM_LOCK.lock();
+    unsafe {
+        let p = pcm();
+        if !p.open {
+            return EBADFD;
+        }
+        if p.state != ST_PREPARED && p.state != ST_RUNNING && p.state != ST_PAUSED {
+            return EBADFD;
+        }
+        let _ = update_hw(p);
+        let done = hda::alsa_rewind_frames(n.min(i32::MAX as u64) as usize);
+        if done == 0 {
+            return 0;
+        }
+        if p.mmap_armed {
+            p.appl_ptr = p.appl_ptr.saturating_sub(done as u64);
+            if (*addr_of_mut!(MMAP_PAGES)).control_pa != 0 {
+                // The control page is the authority on the mmap path; publish
+                // the rewound pointer so the client's next commit starts there.
+                let c = mmap_control();
+                c.appl_ptr = p.appl_ptr;
+            }
+        }
+        done as i64
+    }
+}
+
+/// `SNDRV_PCM_IOCTL_FORWARD`: advance the application pointer by up to `n`
+/// frames without supplying samples, as if the client had written silence.
+/// Linux documents this as an mmap-mode operation; the RW path has no
+/// independent application pointer and answers `ENOTTY` rather than inventing
+/// silence the client never submitted.  Returns the frames skipped.
+fn pcm_forward(n: u64) -> i64 {
+    let _g = PCM_LOCK.lock();
+    unsafe {
+        let p = pcm();
+        if !p.open {
+            return EBADFD;
+        }
+        if !p.mmap_armed {
+            return ENOTTY;
+        }
+        if p.state != ST_PREPARED && p.state != ST_RUNNING && p.state != ST_PAUSED {
+            return EBADFD;
+        }
+        let _ = update_hw(p);
+        let ring = p.buffer_frames.max(1);
+        let free = hda::alsa_free_frames();
+        // Forward is bounded by both the free ring space and one whole buffer.
+        let want = n.min(ring).min(free);
+        if want == 0 {
+            return 0;
+        }
+        // Zero the skipped span in the ring, then commit it as silence so the
+        // DMA plays real zeros instead of whatever was there before.
+        let (write_bytes, _) = hda::alsa_position();
+        let pushed = write_bytes / 4;
+        hda::alsa_zero_span(pushed, want as usize);
+        if !hda::alsa_commit(want as usize) {
+            return 0;
+        }
+        p.appl_ptr = p.appl_ptr.saturating_add(want);
+        if (*addr_of_mut!(MMAP_PAGES)).control_pa != 0 {
+            let c = mmap_control();
+            c.appl_ptr = p.appl_ptr;
+        }
+        if p.state == ST_PREPARED {
+            p.state = ST_RUNNING;
+        }
+        want as i64
+    }
 }
 
 fn pcm_ioctl_inner(cmd: u32, arg: u64, pml4: u64, nonblock: bool) -> i64 {
@@ -1052,7 +1590,7 @@ fn pcm_ioctl_inner(cmd: u32, arg: u64, pml4: u64, nonblock: bool) -> i64 {
             unsafe { write_user(pml4, arg, &b) }
         }
         PCM_IOCTL_STATUS | PCM_IOCTL_STATUS_EXT => {
-            let (state, appl, hw, delay, avail, avail_max, boundary) = {
+            let (state, appl, hw, delay, avail, avail_max, boundary, armed, avail_min) = {
                 let _g = PCM_LOCK.lock();
                 unsafe {
                     let p = pcm();
@@ -1060,7 +1598,17 @@ fn pcm_ioctl_inner(cmd: u32, arg: u64, pml4: u64, nonblock: bool) -> i64 {
                         return EBADFD;
                     }
                     let (appl, hw, delay, avail) = update_hw(p);
-                    (p.state, appl, hw, delay, avail, p.avail_max, p.boundary)
+                    (
+                        p.state,
+                        appl,
+                        hw,
+                        delay,
+                        avail,
+                        p.avail_max,
+                        p.boundary,
+                        p.mmap_armed,
+                        p.avail_min,
+                    )
                 }
             };
             let boundary = if boundary == 0 { DEFAULT_BOUNDARY } else { boundary };
@@ -1072,6 +1620,17 @@ fn pcm_ioctl_inner(cmd: u32, arg: u64, pml4: u64, nonblock: bool) -> i64 {
                 avail,
                 avail_max,
             );
+            if armed {
+                unsafe {
+                    let _g = PCM_LOCK.lock();
+                    mmap_publish_status(state, hw, boundary, crate::pit::uptime_ms());
+                    if (*addr_of_mut!(MMAP_PAGES)).control_pa != 0 {
+                        let c = mmap_control();
+                        c.appl_ptr = appl;
+                        c.avail_min = avail_min.max(1);
+                    }
+                }
+            }
             unsafe { write_user(pml4, arg, &b) }
         }
         PCM_IOCTL_DELAY => {
@@ -1114,6 +1673,12 @@ fn pcm_ioctl_inner(cmd: u32, arg: u64, pml4: u64, nonblock: bool) -> i64 {
                 }
                 p.state = ST_PREPARED;
                 p.avail_max = 0;
+                p.appl_ptr = 0;
+                if (*addr_of_mut!(MMAP_PAGES)).control_pa != 0 {
+                    let c = mmap_control();
+                    c.appl_ptr = 0;
+                    c.avail_min = p.avail_min.max(1);
+                }
             }
             0
         }
@@ -1154,6 +1719,12 @@ fn pcm_ioctl_inner(cmd: u32, arg: u64, pml4: u64, nonblock: bool) -> i64 {
                 let _ = hda::alsa_prepare();
                 p.state = ST_SETUP;
                 p.avail_max = 0;
+                p.appl_ptr = 0;
+                if (*addr_of_mut!(MMAP_PAGES)).control_pa != 0 {
+                    let c = mmap_control();
+                    c.appl_ptr = 0;
+                    c.avail_min = p.avail_min.max(1);
+                }
             }
             0
         }
@@ -1208,7 +1779,18 @@ fn pcm_ioctl_inner(cmd: u32, arg: u64, pml4: u64, nonblock: bool) -> i64 {
             }
             0
         }
-        PCM_IOCTL_REWIND | PCM_IOCTL_FORWARD => ENOTTY,
+        PCM_IOCTL_REWIND => {
+            let Ok(b) = (unsafe { read_user::<8>(pml4, arg) }) else {
+                return EFAULT;
+            };
+            pcm_rewind(u64_at(&b, 0))
+        }
+        PCM_IOCTL_FORWARD => {
+            let Ok(b) = (unsafe { read_user::<8>(pml4, arg) }) else {
+                return EFAULT;
+            };
+            pcm_forward(u64_at(&b, 0))
+        }
         PCM_IOCTL_WRITEI_FRAMES => pcm_writei(pml4, arg, nonblock),
         PCM_IOCTL_READI_FRAMES | PCM_IOCTL_READN_FRAMES => EBADFD,
         PCM_IOCTL_WRITEN_FRAMES => ENOTTY,
@@ -1267,6 +1849,18 @@ pub fn capture_init() {
             }
         }
     }
+}
+
+/// True while the monitor-capture substream is open (the DMA push hooks use it
+/// to skip the capture tap entirely when nobody is recording).
+pub fn capture_active() -> bool {
+    CAP_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Scan the ALSA nodes: no mmap support on this machine?  Kept for the
+/// devtmpfs/sysfs visibility helpers.
+pub fn present() -> bool {
+    hda::present()
 }
 
 /// DMA-path hook: append the exact post-gain frames handed to the HDA engine
@@ -1473,7 +2067,7 @@ fn capture_prepare() -> i64 {
 }
 
 fn capture_hw_params(b: &mut [u8]) -> i64 {
-    let buffer = match pcm_choose_buffer(b, true) {
+    let (buffer, _access) = match pcm_choose_buffer(b, true) {
         Ok(v) => v,
         Err(e) => return e,
     };

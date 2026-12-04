@@ -1095,6 +1095,178 @@ pub fn alsa_program(buffer_bytes: usize) -> bool {
     }
 }
 
+/// Physical address of the active ALSA PCM ring, for `mmap(2)`.  `0` when the
+/// controller is absent or not ALSA-owned.
+pub fn alsa_ring_pa() -> u64 {
+    if !PRESENT.load(Ordering::Acquire) {
+        return 0;
+    }
+    let _guard = AUDIO_LOCK.lock();
+    unsafe {
+        let h = &*core::ptr::addr_of_mut!(HDA);
+        if !h.alsa_owner {
+            return 0;
+        }
+        h.pcm_pa
+    }
+}
+
+/// Apply the bounded master copy gain in place to `frames` frames of the
+/// active ring starting at `start_frame` (wrapping at the programmed buffer),
+/// optionally appending the post-gain bytes to the monitor-capture FIFO.  This
+/// is the mmap path's equivalent of the RW path's per-chunk gain: the samples
+/// are already in the DMA ring, so only the gain is a kernel touch.
+pub fn alsa_gain_span(
+    start_frame: u64,
+    frames: usize,
+    vol_l: u32,
+    vol_r: u32,
+    tap: bool,
+) {
+    if !PRESENT.load(Ordering::Acquire) || frames == 0 {
+        return;
+    }
+    let vol_l = vol_l.min(100) as i64;
+    let vol_r = vol_r.min(100) as i64;
+    let _guard = AUDIO_LOCK.lock();
+    unsafe {
+        let h = &mut *core::ptr::addr_of_mut!(HDA);
+        if !h.alsa_owner {
+            return;
+        }
+        let ring_frames = h.stream_bytes / 4;
+        if ring_frames == 0 {
+            return;
+        }
+        let base = h.pcm_pa as *mut u8;
+        let mut done = 0usize;
+        let mut tapbuf = [0u8; 4096];
+        while done < frames {
+            let pos = ((start_frame as usize + done) % ring_frames) * 4;
+            let first_frames = (ring_frames - pos / 4).min(frames - done);
+            let bytes = first_frames * 4;
+            let seg = core::slice::from_raw_parts_mut(base.add(pos), bytes);
+            if vol_l != 100 || vol_r != 100 {
+                let mut i = 0usize;
+                while i + 4 <= bytes {
+                    let l = i16::from_le_bytes([seg[i], seg[i + 1]]) as i64;
+                    let r = i16::from_le_bytes([seg[i + 2], seg[i + 3]]) as i64;
+                    let lv = ((l * vol_l) / 100).clamp(i16::MIN as i64, i16::MAX as i64) as i16;
+                    let rv = ((r * vol_r) / 100).clamp(i16::MIN as i64, i16::MAX as i64) as i16;
+                    let lb = lv.to_le_bytes();
+                    let rb = rv.to_le_bytes();
+                    seg[i] = lb[0];
+                    seg[i + 1] = lb[1];
+                    seg[i + 2] = rb[0];
+                    seg[i + 3] = rb[1];
+                    i += 4;
+                }
+            }
+            if tap {
+                // Feed the monitor FIFO in bounded chunks.  The gain is
+                // already applied in place, so tap the same bytes.
+                let mut off = 0usize;
+                while off < bytes {
+                    let n = (bytes - off).min(tapbuf.len());
+                    tapbuf[..n].copy_from_slice(&seg[off..off + n]);
+                    crate::alsa::capture_tap(&tapbuf[..n]);
+                    off += n;
+                }
+            }
+            done += first_frames;
+        }
+    }
+}
+
+/// Commit `frames` newly produced frames to the DMA consumer: advance
+/// `write_total` so the BDL can play them, and start the stream on the first
+/// commit.  Returns false if the engine could not be started.
+pub fn alsa_commit(frames: usize) -> bool {
+    if !PRESENT.load(Ordering::Acquire) || frames == 0 {
+        return false;
+    }
+    let _guard = AUDIO_LOCK.lock();
+    unsafe {
+        let h = &mut *core::ptr::addr_of_mut!(HDA);
+        if !h.alsa_owner {
+            return false;
+        }
+        h.write_total = h.write_total.saturating_add((frames * 4) as u64);
+        fence(Ordering::SeqCst);
+        if !h.running && h.start_stream().is_err() {
+            return false;
+        }
+        true
+    }
+}
+
+/// Zero `frames` stereo frames of the active PCM ring starting at
+/// `start_frame` (wrapping at the programmed buffer).  FORWARD and the
+/// rewind-tail repair use this so the DMA can never splice stale samples.
+pub fn alsa_zero_span(start_frame: u64, frames: usize) {
+    if !PRESENT.load(Ordering::Acquire) || frames == 0 {
+        return;
+    }
+    let _guard = AUDIO_LOCK.lock();
+    unsafe {
+        let h = &mut *core::ptr::addr_of_mut!(HDA);
+        if !h.alsa_owner {
+            return;
+        }
+        let ring_frames = (h.stream_bytes / 4).max(1);
+        let base = h.pcm_pa as *mut u8;
+        let mut done = 0usize;
+        while done < frames {
+            let pos = ((start_frame as usize + done) % ring_frames) * 4;
+            let first = (ring_frames - pos / 4).min(frames - done);
+            core::ptr::write_bytes(base.add(pos), 0, first * 4);
+            done += first;
+        }
+    }
+}
+
+/// Pull the producer pointer back by `frames` queued-but-unplayed frames.
+/// REWIND uses this to let the client overwrite samples the DMA engine has not
+/// reached.  The ring's valid span shrinks; the DMA LVI/CBL are untouched
+/// because `write_total` is the authoritative queue length.  Returns the
+/// number of frames actually rewound (0 when the queue is empty).
+pub fn alsa_rewind_frames(frames: usize) -> usize {
+    if !PRESENT.load(Ordering::Acquire) || frames == 0 {
+        return 0;
+    }
+    let _guard = AUDIO_LOCK.lock();
+    unsafe {
+        let h = &mut *core::ptr::addr_of_mut!(HDA);
+        if !h.alsa_owner || !h.running {
+            return 0;
+        }
+        h.update_played();
+        let queued = h.write_total.saturating_sub(h.played_total) / 4;
+        let n = (frames as u64).min(queued) as usize;
+        if n == 0 {
+            return 0;
+        }
+        h.write_total = h.write_total.saturating_sub((n * 4) as u64);
+        let ring = h.stream_bytes;
+        if ring != 0 {
+            // Zero the rewound tail so the DMA cannot replay stale samples if
+            // it reaches the new producer before the client refills.  The span
+            // can wrap at the ring end.
+            let base = h.pcm_pa as *mut u8;
+            let ring_frames = ring / 4;
+            let start_frame = h.write_total / 4;
+            let mut done = 0usize;
+            while done < n {
+                let pos = ((start_frame as usize + done) % ring_frames) * 4;
+                let first = (ring_frames - pos / 4).min(n - done);
+                core::ptr::write_bytes(base.add(pos), 0, first * 4);
+                done += first;
+            }
+        }
+        n
+    }
+}
+
 /// PREPARE: stop, reset the pointers and zero the ring.
 pub fn alsa_prepare() -> bool {
     if !PRESENT.load(Ordering::Acquire) {
