@@ -652,11 +652,36 @@ static void test_sched_and_personality(void) {
     errno = 0;
     check(syscall(SYS_sched_setattr, 0, &a, 0) == -1 && errno == EINVAL,
           "sched_setattr flag EINVAL");
-    a.sched_flags = 0x20;
+    /* UTIL_CLAMP_MIN/MAX are real stored per-task state now (read back by
+     * sched_getattr), not the old EOPNOTSUPP stub.  A single-sided request is
+     * accepted; min > max with both flags is EINVAL; the value round-trips. */
+    a.sched_flags = 0x20 | 0x40;
+    a.sched_util_min = 128;
+    a.sched_util_max = 768;
     errno = 0;
-    check(syscall(SYS_sched_setattr, 0, &a, 0) == -1 &&
-              errno == EOPNOTSUPP,
-          "sched_setattr util clamp EOPNOTSUPP");
+    check(syscall(SYS_sched_setattr, 0, &a, 0) == 0,
+          "sched_setattr util clamp");
+    struct sched_attr ua;
+    memset(&ua, 0, sizeof(ua));
+    ua.size = sizeof(ua);
+    check(syscall(SYS_sched_getattr, 0, &ua, sizeof(ua), 0) == 0 &&
+              ua.sched_util_min == 128 && ua.sched_util_max == 768,
+          "sched_getattr util clamp readback");
+    a.sched_util_min = 900;
+    a.sched_util_max = 100;
+    errno = 0;
+    check(syscall(SYS_sched_setattr, 0, &a, 0) == -1 && errno == EINVAL,
+          "sched_setattr util clamp min>max EINVAL");
+    memset(&a, 0, sizeof(a));
+    a.size = sizeof(a);
+    a.sched_flags = 0x20 | 0x40;
+    a.sched_util_min = 0;
+    a.sched_util_max = 1024;
+    check(syscall(SYS_sched_setattr, 0, &a, 0) == 0,
+          "sched_setattr util clamp reset");
+    memset(&a, 0, sizeof(a));
+    a.size = sizeof(a);
+    a.sched_flags = 0x20;
     errno = 0;
     check(syscall(SYS_sched_setattr, 999999, &a, 0) == -1 &&
               errno == ESRCH,

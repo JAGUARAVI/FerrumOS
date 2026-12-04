@@ -105,8 +105,9 @@ static void fail(const char *what, long got, long want, int err) {
     } while (0)
 
 /* A fork helper that returns 1 when the child can still read `addr`, 0 when
- * the access faults, and -1 on an internal error.  The value is read in the
- * child so the parent's mapping is never touched. */
+ * the access faults (the child is killed by SIGSEGV), and -1 on an internal
+ * error.  The value is read in the child so the parent's mapping is never
+ * touched. */
 static int child_can_read(const volatile unsigned char *addr) {
     pid_t p = fork();
     if (p < 0) return -1;
@@ -115,12 +116,18 @@ static int child_can_read(const volatile unsigned char *addr) {
         _exit(v == 0xa5 ? 1 : (v == 0 ? 2 : 3));
     }
     int st = 0;
-    if (waitpid(p, &st, 0) != p || !WIFEXITED(st)) return -1;
+    if (waitpid(p, &st, 0) != p) return -1;
+    /* A DONTFORK range is unmapped in the child, so the read takes SIGSEGV. */
+    if (WIFSIGNALED(st)) return 0;
+    if (!WIFEXITED(st)) return -1;
     return WEXITSTATUS(st);
 }
 
 /* Child reports the first byte of the range: 0xa5 when it sees the parent's
- * value, 0 when it sees a fresh zero page, 0xff when the access faults. */
+ * value, 0 when it sees a fresh zero page.  A fault kills the child with
+ * SIGSEGV, which is the correct DONTFORK answer, so return the sentinel 0xff
+ * when the child was signalled rather than treating it as an internal
+ * error. */
 static int child_peek(volatile unsigned char *addr) {
     pid_t p = fork();
     if (p < 0) return -1;
@@ -129,7 +136,9 @@ static int child_peek(volatile unsigned char *addr) {
         _exit((int)v);
     }
     int st = 0;
-    if (waitpid(p, &st, 0) != p || !WIFEXITED(st)) return -1;
+    if (waitpid(p, &st, 0) != p) return -1;
+    if (WIFSIGNALED(st)) return 0xff;
+    if (!WIFEXITED(st)) return -1;
     return WEXITSTATUS(st);
 }
 
@@ -176,7 +185,8 @@ static void test_wipeonfork(void) {
               "madvise WIPEONFORK");
     int got = child_peek(p);
     /* 0 means the child faulted a fresh zero page; anything else means it
-     * inherited or failed. */
+     * inherited or failed.  A fault kills the child with SIGSEGV, which the
+     * helper reports as 0xff, so accept neither case silently. */
     if (got != 0) {
         printf("PARITY-FAIL WIPEONFORK child_byte=%d want=0\n", got);
         failures++;
@@ -347,9 +357,11 @@ static void test_madvise_populate(void) {
         }
         munmap(prot, len);
     }
-    /* A hole must be ENOMEM, not EFAULT/EINVAL. */
+    /* A hole inside the high mmap arena must be ENOMEM, not EFAULT/EINVAL.
+     * The arena is 0x4000_0000_0000..0x7f00_0000_0000; pick an address just
+     * below HIGH_END that the probe never mapped. */
     errno = 0;
-    long r = madvise((char *)0x40000000000ULL, 4096, MADV_POPULATE_READ);
+    long r = madvise((char *)0x7efff0000000ULL, 4096, MADV_POPULATE_READ);
     if (r != -1 || errno != ENOMEM) {
         fail("MADV_POPULATE_READ hole", r == -1 ? errno : r, ENOMEM, errno);
     } else {
