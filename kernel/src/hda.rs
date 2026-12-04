@@ -1180,23 +1180,32 @@ pub fn alsa_gain_span(
 
 /// Commit `frames` newly produced frames to the DMA consumer: advance
 /// `write_total` so the BDL can play them, and start the stream on the first
-/// commit.  Returns false if the engine could not be started.
-pub fn alsa_commit(frames: usize) -> bool {
+/// commit.  Returns the frames actually committed (0 if the engine could not
+/// start or no free space was left).
+pub fn alsa_commit(frames: usize) -> usize {
     if !PRESENT.load(Ordering::Acquire) || frames == 0 {
-        return false;
+        return 0;
     }
     let _guard = AUDIO_LOCK.lock();
     unsafe {
         let h = &mut *core::ptr::addr_of_mut!(HDA);
         if !h.alsa_owner {
-            return false;
+            return 0;
         }
-        h.write_total = h.write_total.saturating_add((frames * 4) as u64);
+        h.update_played();
+        // Re-check against the live free space: the DMA may have advanced, but
+        // `frames` was already bounded by a free count no larger than this one.
+        let free_frames = (h.free_bytes() / 4) as usize;
+        let n = frames.min(free_frames);
+        if n == 0 {
+            return 0;
+        }
+        h.write_total = h.write_total.saturating_add((n * 4) as u64);
         fence(Ordering::SeqCst);
         if !h.running && h.start_stream().is_err() {
-            return false;
+            return 0;
         }
-        true
+        n
     }
 }
 

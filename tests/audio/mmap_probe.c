@@ -38,9 +38,17 @@
 typedef struct _snd_pcm snd_pcm_t;
 typedef struct _snd_pcm_hw_params snd_pcm_hw_params_t;
 typedef struct _snd_pcm_sw_params snd_pcm_sw_params_t;
-typedef struct _snd_pcm_channel_area snd_pcm_channel_area_t;
 typedef unsigned long snd_pcm_uframes_t;
 typedef long snd_pcm_sframes_t;
+
+/* sound/asound.h has no equivalent, so spell out the ALSA channel area; the
+ * layout is stable public ABI (each field is a bit address). */
+struct _snd_pcm_channel_area {
+    void *addr;
+    unsigned int first;
+    unsigned int step;
+};
+typedef struct _snd_pcm_channel_area snd_pcm_channel_area_t;
 
 extern int snd_pcm_open(snd_pcm_t **, const char *, int, int);
 extern int snd_pcm_close(snd_pcm_t *);
@@ -283,6 +291,82 @@ static int mode_mmap(int hz, int ms)
     return 0;
 }
 
+/* REWIND/FORWARD on the mmap path.
+ *
+ * Play a 1 kHz period, rewind one whole period, overwrite it with 700 Hz, then
+ * FORWARD one period of silence.  The QEMU WAV capture is the oracle: the
+ * rewound span plays the *new* frequency once, so 1 kHz appears only before
+ * the rewind and 700 Hz only after it. */
+static int mode_rewind(int ms)
+{
+    snd_pcm_uframes_t period = 2048, buffer = 16384;
+    snd_pcm_t *pcm = open_mmap(&period, &buffer);
+    if (!pcm)
+        return 1;
+    printf("ALSA-MMAP-RING period=%lu buffer=%lu\n", (unsigned long)period,
+           (unsigned long)buffer);
+    if (snd_pcm_start(pcm) < 0)
+        return fail("start", -5);
+
+    /* Fill the ring with 1 kHz so the engine is definitely running and there
+     * is queued data to rewind. */
+    int16_t *a = tone(1000.0, (int)period, 0, 0);
+    snd_pcm_sframes_t w = write_chunk(pcm, a, period, 0, 1);
+    free(a);
+    if (w < 0)
+        return fail("fill-1k", (int)w);
+    printf("ALSA-MMAP-FILL ok=%ld\n", (long)w);
+
+    snd_pcm_uframes_t rw = snd_pcm_rewindable(pcm);
+    printf("ALSA-MMAP-REWINDABLE frames=%lu\n", (unsigned long)rw);
+    if (snd_pcm_rewind(pcm, period) < 0)
+        return fail("rewind", -5);
+    printf("ALSA-MMAP-REWIND-OK frames=%lu\n", (unsigned long)period);
+
+    /* Rewrite the rewound period at 700 Hz. */
+    int16_t *b = tone(700.0, (int)period, 0, 0);
+    w = write_chunk(pcm, b, period, 0, 1);
+    free(b);
+    if (w < 0)
+        return fail("rewrite-700", (int)w);
+    printf("ALSA-MMAP-REWRITE-OK frames=%ld\n", (long)w);
+
+    snd_pcm_uframes_t fw = snd_pcm_forwardable(pcm);
+    printf("ALSA-MMAP-FORWARDABLE frames=%lu\n", (unsigned long)fw);
+    if (snd_pcm_forward(pcm, period) < 0)
+        return fail("forward", -5);
+    printf("ALSA-MMAP-FORWARD-OK frames=%lu\n", (unsigned long)period);
+
+    /* Let it play, then drain. */
+    int total = 48000 * ms / 1000;
+    int done = 0;
+    while (done < total) {
+        int n = total - done;
+        if ((snd_pcm_uframes_t)n > period)
+            n = (int)period;
+        int16_t *c = tone(1000.0, n, 0, 0);
+        snd_pcm_sframes_t k = write_chunk(pcm, c, (snd_pcm_uframes_t)n, 0, 1);
+        free(c);
+        if (k == -EPIPE) {
+            if (snd_pcm_prepare(pcm) < 0)
+                return fail("rw-xrun-prepare", -EPIPE);
+            continue;
+        }
+        if (k == -EAGAIN) {
+            snd_pcm_wait(pcm, 1000);
+            continue;
+        }
+        if (k < 0)
+            return fail("rw-writei", (int)k);
+        done += (int)k;
+    }
+    if (snd_pcm_drain(pcm) < 0)
+        return fail("rw-drain", -5);
+    snd_pcm_close(pcm);
+    printf("ALSA-MMAP-REWIND-TEST-OK\n");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -291,6 +375,8 @@ int main(int argc, char **argv)
         setenv("ALSA_CONFIG_PATH", "/disk/etc/alsa-min.conf", 1);
     if (argc >= 4 && strcmp(argv[1], "mmap") == 0)
         return mode_mmap(atoi(argv[2]), atoi(argv[3]));
-    fprintf(stderr, "usage: %s mmap <hz> <ms>\n", argv[0]);
+    if (argc >= 3 && strcmp(argv[1], "rewind") == 0)
+        return mode_rewind(atoi(argv[2]));
+    fprintf(stderr, "usage: %s mmap <hz> <ms> | rewind <ms>\n", argv[0]);
     return 2;
 }

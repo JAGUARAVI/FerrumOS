@@ -159,9 +159,50 @@ static int ctl_set_volume(int volume, int print)
     snd_ctl_elem_id_malloc(&id);
     snd_ctl_elem_info_malloc(&ei);
     snd_ctl_elem_value_malloc(&ev);
+    if (print)
+        printf("ALSA-CTL-LIST count=%u\n", count);
+    int found_switch = 0;
     for (unsigned int i = 0; i < count; i++) {
         snd_ctl_elem_list_get_id(list, i, id);
-        if (strcmp(snd_ctl_elem_id_get_name(id), "Master Playback Volume") != 0)
+        const char *ename = snd_ctl_elem_id_get_name(id);
+        if (strcmp(ename, "Master Playback Switch") == 0) {
+            /* The mute switch is the second element a real snd_mixer
+             * expects beside the volume.  Prove it enumerates, reads and
+             * round-trips. */
+            snd_ctl_elem_info_set_id(ei, id);
+            if ((err = snd_ctl_elem_info(ctl, ei)) < 0)
+                return fail("switch-info", err);
+            if (print)
+                printf("ALSA-CTL-SWITCH numid=%u count=%u min=%ld max=%ld\n",
+                       snd_ctl_elem_id_get_numid(id),
+                       snd_ctl_elem_info_get_count(ei),
+                       snd_ctl_elem_info_get_min(ei),
+                       snd_ctl_elem_info_get_max(ei));
+            snd_ctl_elem_value_set_id(ev, id);
+            if ((err = snd_ctl_elem_read(ctl, ev)) < 0)
+                return fail("switch-read", err);
+            if (print)
+                printf("ALSA-CTL-SWITCH-READ l=%ld r=%ld\n",
+                       snd_ctl_elem_value_get_integer(ev, 0),
+                       snd_ctl_elem_value_get_integer(ev, 1));
+            snd_ctl_elem_value_set_integer(ev, 0, 0);
+            snd_ctl_elem_value_set_integer(ev, 1, 0);
+            if ((err = snd_ctl_elem_write(ctl, ev)) < 0)
+                return fail("switch-write", err);
+            if ((err = snd_ctl_elem_read(ctl, ev)) < 0)
+                return fail("switch-readback", err);
+            if (print)
+                printf("ALSA-CTL-SWITCH-MUTED l=%ld r=%ld\n",
+                       snd_ctl_elem_value_get_integer(ev, 0),
+                       snd_ctl_elem_value_get_integer(ev, 1));
+            snd_ctl_elem_value_set_integer(ev, 0, 1);
+            snd_ctl_elem_value_set_integer(ev, 1, 1);
+            if ((err = snd_ctl_elem_write(ctl, ev)) < 0)
+                return fail("switch-unmute", err);
+            found_switch = 1;
+            continue;
+        }
+        if (strcmp(ename, "Master Playback Volume") != 0)
             continue;
         found = 1;
         snd_ctl_elem_info_set_id(ei, id);
@@ -193,11 +234,14 @@ static int ctl_set_volume(int volume, int print)
         printf("ALSA-CTL-READBACK l=%ld r=%ld\n",
                snd_ctl_elem_value_get_integer(ev, 0),
                snd_ctl_elem_value_get_integer(ev, 1));
-        break;
     }
     snd_ctl_close(ctl);
     if (!found) {
         printf("ALSA-PROBE-FAIL no-master-volume\n");
+        return -1;
+    }
+    if (!found_switch) {
+        printf("ALSA-PROBE-FAIL no-master-switch\n");
         return -1;
     }
     return 0;

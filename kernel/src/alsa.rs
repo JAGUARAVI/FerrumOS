@@ -873,17 +873,18 @@ unsafe fn mmap_commit(p: &mut Pcm) -> u64 {
     if vol_l != 100 || vol_r != 100 || tap {
         hda::alsa_gain_span(pushed, n as usize, vol_l, vol_r, tap);
     }
-    if !hda::alsa_commit(n as usize) {
+    let committed = hda::alsa_commit(n as usize);
+    if committed == 0 {
         return 0;
     }
     // `p.appl_ptr` mirrors the client's pointer as last observed; the shared
     // control page remains the authority for what the client has published.
-    p.appl_ptr = client.max(pushed + n);
+    p.appl_ptr = client.max(pushed + committed as u64);
     if p.state == ST_PREPARED {
         // The data is already in the ring and `alsa_commit` started the BDL.
         p.state = ST_RUNNING;
     }
-    n
+    committed as u64
 }
 
 /// Periodic mmap service: commit any pending application pointer and refresh
@@ -1495,10 +1496,11 @@ fn pcm_forward(n: u64) -> i64 {
         let (write_bytes, _) = hda::alsa_position();
         let pushed = write_bytes / 4;
         hda::alsa_zero_span(pushed, want as usize);
-        if !hda::alsa_commit(want as usize) {
+        let committed = hda::alsa_commit(want as usize) as u64;
+        if committed == 0 {
             return 0;
         }
-        p.appl_ptr = p.appl_ptr.saturating_add(want);
+        p.appl_ptr = p.appl_ptr.saturating_add(committed);
         if (*addr_of_mut!(MMAP_PAGES)).control_pa != 0 {
             let c = mmap_control();
             c.appl_ptr = p.appl_ptr;
@@ -1506,7 +1508,7 @@ fn pcm_forward(n: u64) -> i64 {
         if p.state == ST_PREPARED {
             p.state = ST_RUNNING;
         }
-        want as i64
+        committed as i64
     }
 }
 
@@ -2486,26 +2488,59 @@ pub unsafe fn capture_ioctl(cmd: u32, arg: u64, pml4: u64, nonblock: bool) -> i6
 // ---------------------------------------------------------------------------
 // Control device
 // ---------------------------------------------------------------------------
+//
+// The card exposes the small mixer a real desktop expects from a simple hw
+// device: `Master Playback Volume` (2 x 0..100 percent) and
+// `Master Playback Switch` (the codec amp mute plus the software mix master
+// mute).  `snd_mixer` enumerates both, `alsamixer` shows a volume and a mute
+// control, and `amixer -c0 sset Master mute` works.  There is no capture
+// control: the sink monitor has no gain of its own.
 
-fn ctl_matches_id(b: &[u8]) -> bool {
+const CTL_NUMID_VOLUME: u32 = 1;
+const CTL_NUMID_SWITCH: u32 = 2;
+const CTL_ELEM_TYPE_BOOLEAN: u32 = 1;
+
+/// Element names in numid order; `CTL_ELEM_LIST` and `ELEM_INFO` share it.
+const CTL_ELEMS: [(u32, &str, u32, u32); 2] = [
+    // numid, name, type, count
+    (CTL_NUMID_VOLUME, "Master Playback Volume", CTL_ELEM_TYPE_INTEGER, 2),
+    (CTL_NUMID_SWITCH, "Master Playback Switch", CTL_ELEM_TYPE_BOOLEAN, 2),
+];
+
+fn ctl_elem_by_numid(numid: u32) -> Option<(u32, &'static str, u32, u32)> {
+    CTL_ELEMS.iter().copied().find(|e| e.0 == numid)
+}
+
+/// Resolve an element id from the userspace struct: numid is authoritative
+/// when nonzero, otherwise match the interface + name the way the kernel does.
+fn ctl_elem_lookup(b: &[u8]) -> Option<(u32, &'static str, u32, u32)> {
     let numid = u32_at(b, 0);
-    if numid == 1 {
-        return true;
+    let iface = u32_at(b, 4);
+    if numid != 0 {
+        return ctl_elem_by_numid(numid).filter(|_| iface == 0 || iface == CTL_ELEM_IFACE_MIXER);
     }
     let name = &b[16..60];
     let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
-    name[..end].starts_with(b"Master Playback Volume")
+    let name = &name[..end];
+    let index = u32_at(b, 12);
+    if index != 0 {
+        return None;
+    }
+    CTL_ELEMS
+        .iter()
+        .copied()
+        .find(|e| e.1.as_bytes() == name)
 }
 
-fn ctl_fill_elem_id(b: &mut [u8], off: usize) {
-    put_u32(b, off, 1);
+fn ctl_fill_elem_id(b: &mut [u8], off: usize, numid: u32, name: &str) {
+    put_u32(b, off, numid);
     put_u32(b, off + 4, CTL_ELEM_IFACE_MIXER);
     put_u32(b, off + 8, 0);
     put_u32(b, off + 12, 0);
     for i in off + 16..off + 60 {
         b[i] = 0;
     }
-    put_str(b, off + 16, 44, "Master Playback Volume");
+    put_str(b, off + 16, 44, name);
     put_u32(b, off + 60, 0);
 }
 
@@ -2539,18 +2574,22 @@ fn ctl_ioctl_inner(cmd: u32, arg: u64, pml4: u64) -> i64 {
             };
             let offset = u32_at(&b, 0);
             let space = u32_at(&b, 4);
-            let count = if offset < 1 { 1u32 } else { 0 };
-            let used = count;
+            let total = CTL_ELEMS.len() as u32;
+            let used = total.saturating_sub(offset);
             put_u32(&mut b, 8, used);
-            put_u32(&mut b, 12, 1);
+            put_u32(&mut b, 12, total);
             if used != 0 && space != 0 {
                 let pids = u64_at(&b, 16);
                 if pids == 0 {
                     return EFAULT;
                 }
-                let mut id = [0u8; 64];
-                ctl_fill_elem_id(&mut id, 0);
-                if unsafe { crate::linux::write_user(pml4, pids, &id) }.is_err() {
+                let n = used.min(space) as usize;
+                let mut ids = [0u8; 64 * CTL_ELEMS.len()];
+                for k in 0..n {
+                    let e = CTL_ELEMS[offset as usize + k];
+                    ctl_fill_elem_id(&mut ids, k * 64, e.0, e.1);
+                }
+                if unsafe { crate::linux::write_user(pml4, pids, &ids[..n * 64]) }.is_err() {
                     return EFAULT;
                 }
             }
@@ -2560,44 +2599,90 @@ fn ctl_ioctl_inner(cmd: u32, arg: u64, pml4: u64) -> i64 {
             let Ok(mut b) = (unsafe { read_user::<272>(pml4, arg) }) else {
                 return EFAULT;
             };
-            if !ctl_matches_id(&b) {
+            let Some(e) = ctl_elem_lookup(&b) else {
                 return ENOENT;
+            };
+            ctl_fill_elem_id(&mut b, 0, e.0, e.1);
+            put_u32(&mut b, 64, e.2);
+            put_u32(
+                &mut b,
+                68,
+                CTL_ELEM_ACCESS_READ | CTL_ELEM_ACCESS_WRITE,
+            );
+            put_u32(&mut b, 72, e.3);
+            put_u32(&mut b, 76, 0);
+            match e.2 {
+                CTL_ELEM_TYPE_INTEGER => {
+                    put_i64(&mut b, 80, 0);
+                    put_i64(&mut b, 88, VOLUME_MAX);
+                    put_i64(&mut b, 96, 1);
+                }
+                CTL_ELEM_TYPE_BOOLEAN => {
+                    put_i64(&mut b, 80, 0);
+                    put_i64(&mut b, 88, 1);
+                    put_i64(&mut b, 96, 1);
+                }
+                _ => {}
             }
-            ctl_fill_elem_id(&mut b, 0);
-            put_u32(&mut b, 64, CTL_ELEM_TYPE_INTEGER);
-            put_u32(&mut b, 68, CTL_ELEM_ACCESS_READ | CTL_ELEM_ACCESS_WRITE);
-            put_u32(&mut b, 72, 2);
-            put_u32(&mut b, 80, 0);
-            put_u32(&mut b, 88, VOLUME_MAX as u32);
-            put_u32(&mut b, 96, 1);
             unsafe { write_user(pml4, arg, &b) }
         }
         CTL_IOCTL_ELEM_READ => {
             let Ok(mut b) = (unsafe { read_user::<1224>(pml4, arg) }) else {
                 return EFAULT;
             };
-            if !ctl_matches_id(&b) {
+            let Some(e) = ctl_elem_lookup(&b) else {
                 return ENOENT;
+            };
+            ctl_fill_elem_id(&mut b, 0, e.0, e.1);
+            match e.0 {
+                CTL_NUMID_VOLUME => {
+                    let (l, r) = hda::master_volume();
+                    put_i64(&mut b, 72, l as i64);
+                    put_i64(&mut b, 80, r as i64);
+                }
+                CTL_NUMID_SWITCH => {
+                    let (_, _, mute) = crate::hda::audio::master();
+                    let v = if mute { 0 } else { 1 };
+                    put_i64(&mut b, 72, v);
+                    put_i64(&mut b, 80, v);
+                }
+                _ => return ENOENT,
             }
-            ctl_fill_elem_id(&mut b, 0);
-            let (l, r) = hda::master_volume();
-            put_i64(&mut b, 72, l as i64);
-            put_i64(&mut b, 80, r as i64);
             unsafe { write_user(pml4, arg, &b) }
         }
         CTL_IOCTL_ELEM_WRITE => {
             let Ok(mut b) = (unsafe { read_user::<1224>(pml4, arg) }) else {
                 return EFAULT;
             };
-            if !ctl_matches_id(&b) {
+            let Some(e) = ctl_elem_lookup(&b) else {
                 return ENOENT;
+            };
+            match e.0 {
+                CTL_NUMID_VOLUME => {
+                    let l = i64_at(&b, 72).clamp(0, VOLUME_MAX) as u32;
+                    let r = i64_at(&b, 80).clamp(0, VOLUME_MAX) as u32;
+                    if !hda::set_master_volume(l, r) {
+                        return ENODEV;
+                    }
+                    let _ = crate::hda::audio::set_master(l, r, false);
+                }
+                CTL_NUMID_SWITCH => {
+                    // Both channels must agree: this is one codec amp, so a
+                    // split switch is reported as the single mute state.
+                    let l = i64_at(&b, 72) != 0;
+                    let r = i64_at(&b, 80) != 0;
+                    let on = l || r;
+                    let (vol_l, vol_r, _) = crate::hda::audio::master();
+                    if !hda::set_master_volume(
+                        if on { vol_l } else { 0 },
+                        if on { vol_r } else { 0 },
+                    ) {
+                        return ENODEV;
+                    }
+                    let _ = crate::hda::audio::set_master(vol_l, vol_r, !on);
+                }
+                _ => return ENOENT,
             }
-            let l = i64_at(&b, 72).clamp(0, VOLUME_MAX) as u32;
-            let r = i64_at(&b, 80).clamp(0, VOLUME_MAX) as u32;
-            if !hda::set_master_volume(l, r) {
-                return ENODEV;
-            }
-            let _ = crate::hda::audio::set_master(l, r, false);
             unsafe { write_user(pml4, arg, &b) }
         }
         CTL_IOCTL_ELEM_LOCK | CTL_IOCTL_ELEM_UNLOCK => {
