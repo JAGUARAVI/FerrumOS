@@ -118,7 +118,7 @@ pwexpired:{}:{LAST_CHANGE}:0:1:7:::\n",
             process::exit(1);
         }
     }
-    let pam: [(&str, &str); 22] = [
+    let pam: [(&str, &str); 23] = [
         ("login", include_str!("../pam/pam.d/login")),
         ("su", include_str!("../pam/pam.d/su")),
         ("passwd", include_str!("../pam/pam.d/passwd")),
@@ -140,6 +140,7 @@ pwexpired:{}:{LAST_CHANGE}:0:1:7:::\n",
         ("common-session", include_str!("../pam/pam.d/common-session")),
         ("gdm-password", include_str!("../pam/pam.d/gdm-password")),
         ("sddm", include_str!("../pam/pam.d/sddm")),
+        ("ferrum-sddm", include_str!("../pam/pam.d/ferrum-sddm")),
         ("polkit-1", include_str!("../pam/pam.d/polkit-1")),
     ];
     // pamnologin is kept separate because the list above is at its bound.
