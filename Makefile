@@ -1285,6 +1285,12 @@ test-dbus-services: $(BIOS_IMG) $(FFS2_IMG) $(DBUSD_ELF) $(DBUS_ELF) \
 	@echo "== desktop D-Bus services (BIOS, q35, TCG)"
 	@set -eu; QEMU_SLOTS=1 python3 tests/dbus/dbus_services_test.py
 
+# Real gdbus broker gate: host gdbus + its .so closure through the Linux ABI,
+# a real GLib/GDBus service activated on first call, call/introspect/monitor.
+test-dbus-glib: $(BIOS_IMG) $(FFS2_IMG) $(DBUSD_ELF) $(DBUS_ELF) $(HOSTFS_BIN)
+	@echo "== real gdbus broker gate (BIOS, q35, TCG)"
+	@set -eu; QEMU_SLOTS=1 python3 tests/dbus/dbus_glib_test.py
+
 # GNOME/Hyprland system-service closure: NetworkManager, UPower, Accounts,
 # PolicyKit1, ColorManager and the session Settings/NetworkMonitor portal.
 test-dbus-desktop: $(BIOS_IMG) $(UEFI_IMG) $(FFS2_IMG) $(DBUSD_ELF) $(DBUS_ELF) \
@@ -2288,6 +2294,7 @@ help:
 	@echo "  make test-pulse    native PulseAudio server + real libpulse + WAV check"
 	@echo "  make test-dbus     native D-Bus M1 broker/CLI/service/selftest (BIOS/UEFI)"
 	@echo "  make test-dbus-full  libdbus-1 + native clients, activation, notifications (BIOS)"
+	@echo "  make test-dbus-glib  real gdbus call/introspect/monitor + activated GLib service (BIOS)"
 	@echo "  make test-dbus-services  session/system buses, policy, GDBus, desktop services (BIOS)"
 	@echo "  make test-dbus-desktop   NetworkManager/UPower/Accounts/PolicyKit/portal (BIOS+UEFI)"
 	@echo "  make test-threads  Linux pthreads (clone/futex/TLS)"

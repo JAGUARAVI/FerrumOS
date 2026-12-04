@@ -476,9 +476,9 @@ def run(disk: str, timeout: int, keep: bool) -> None:
 
         # Activate the shipped login1 service from /usr/share.
         out = run_script(s, "start-logind.sh", b"DBUS-START", 120)
-        need(out, b"name=org.freedesktop.login1 result=2", "logind activation")
+        need(out, b"name=org.freedesktop.login1 result=1", "logind activation")
         out = run_script(s, "start-logind.sh", b"DBUS-START", 60)
-        need(out, b"name=org.freedesktop.login1 result=1", "logind already running")
+        need(out, b"name=org.freedesktop.login1 result=2", "logind already running")
         print("  PASS shipped logind .service activation")
 
         # A live session leader for ListSessions/LockSession.

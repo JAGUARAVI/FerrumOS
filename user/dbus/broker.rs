@@ -17,7 +17,7 @@ use alloc::vec::Vec;
 use crate::conn::Rx;
 use crate::os;
 use crate::policy::{BusType, Policy};
-use crate::wire::{self, Build, Message, Value, MAX_FDS};
+use crate::wire::{self, Build, Message, Value, MAX_FDS, MAX_MESSAGE};
 
 pub const BUS_NAME: &str = "org.freedesktop.DBus";
 pub const BUS_PATH: &str = "/org/freedesktop/DBus";
@@ -97,6 +97,11 @@ struct Out {
     since: u64,
 }
 
+/// Maximum number of positional `argN` constraints in one match rule.  A
+/// real desktop rule uses at most a handful; the bound keeps decoding work and
+/// memory fixed for a hostile client.
+const MAX_ARG_RULES: usize = 8;
+
 struct Rule {
     raw: String,
     kind: Option<String>,
@@ -105,7 +110,15 @@ struct Rule {
     path: Option<String>,
     path_namespace: Option<String>,
     sender: Option<String>,
-    arg0: Option<String>,
+    /// Positional string constraints: `(index, value)` from `argN`.  Each
+    /// value matches a string/object-path/signature argument at that index.
+    args: Vec<(u8, String)>,
+    /// `arg0namespace`: the first body argument is a bus name and the rule
+    /// matches when `value` equals the first dotted element or is that name.
+    arg0namespace: Option<String>,
+    /// `eavesdrop='true'`: receive unicast traffic not addressed to this
+    /// connection (only permitted in monitor mode or by bus policy).
+    eavesdrop: bool,
 }
 
 struct Client {
@@ -135,6 +148,9 @@ struct Client {
     close_after_out: bool,
     close_reason: &'static str,
     matches: Vec<Rule>,
+    /// `BecomeMonitor` turned this connection into a read-only monitor: it
+    /// receives every routed message, may not send, and owns no names.
+    monitor: bool,
 }
 
 struct ServiceEntry {
@@ -162,11 +178,20 @@ impl Drop for Client {
     }
 }
 
+/// One queued waiter for a well-known name.  The flags are those of the
+/// `RequestName` call that put the connection in the queue, so a later
+/// `ALLOW_REPLACEMENT` update or a `DO_NOT_QUEUE` request behaves per spec.
+#[derive(Clone)]
+struct QueueEntry {
+    id: usize,
+    allow_replacement: bool,
+}
+
 struct NameEntry {
     name: String,
     owner: usize,
     allow_replacement: bool,
-    queue: Vec<usize>,
+    queue: Vec<QueueEntry>,
 }
 
 pub struct Options {
@@ -204,6 +229,13 @@ pub struct Server {
     rejected_total: u64,
     activated_total: u64,
     activation_failed_total: u64,
+    /// Enforced queue/traffic bounds.  Values come from the bus config
+    /// `<limit>` elements and are clamped to what this single-threaded broker
+    /// can honestly deliver.
+    max_matches: usize,
+    max_out_queue: usize,
+    max_pending: usize,
+    max_message: usize,
 }
 
 impl Drop for Server {
@@ -242,6 +274,24 @@ fn valid_rule_value(s: &str) -> bool {
     !s.is_empty() && s.len() <= 255 && !s.as_bytes().contains(&0)
 }
 
+/// Wire message type as the string used in match rules.
+fn kind_name(kind: u8) -> &'static str {
+    match kind {
+        wire::TYPE_CALL => "method_call",
+        wire::TYPE_RETURN => "method_return",
+        wire::TYPE_ERROR => "error",
+        wire::TYPE_SIGNAL => "signal",
+        _ => "unknown",
+    }
+}
+
+/// True when object path `path` is `namespace` itself or lives underneath it.
+fn path_is_in_namespace(path: &str, namespace: &str) -> bool {
+    namespace == "/"
+        || path == namespace
+        || (path.starts_with(namespace) && path.as_bytes().get(namespace.len()) == Some(&b'/'))
+}
+
 fn parse_rule(raw: &str) -> Result<Rule, &'static str> {
     if raw.len() > 1024 {
         return Err("match rule too long");
@@ -254,7 +304,9 @@ fn parse_rule(raw: &str) -> Result<Rule, &'static str> {
         path: None,
         path_namespace: None,
         sender: None,
-        arg0: None,
+        args: Vec::new(),
+        arg0namespace: None,
+        eavesdrop: false,
     };
     let bytes = raw.as_bytes();
     let mut i = 0usize;
@@ -317,30 +369,68 @@ fn parse_rule(raw: &str) -> Result<Rule, &'static str> {
         if !valid_rule_value(&value) {
             return Err("invalid match value");
         }
-        let slot = match key {
-            "type" => Some(&mut rule.kind),
-            "interface" => Some(&mut rule.interface),
-            "member" => Some(&mut rule.member),
-            "path" => Some(&mut rule.path),
-            "path_namespace" => Some(&mut rule.path_namespace),
-            "sender" => Some(&mut rule.sender),
-            "arg0" => Some(&mut rule.arg0),
-            // Accepted and ignored: this broker delivers every broadcast
-            // signal to connections whose rules match, so there is no
-            // separate eavesdrop permission model yet.
+        let duplicate = match key {
+            "type" => rule.kind.is_some(),
+            "interface" => rule.interface.is_some(),
+            "member" => rule.member.is_some(),
+            "path" => rule.path.is_some(),
+            "path_namespace" => rule.path_namespace.is_some(),
+            "sender" => rule.sender.is_some(),
+            "arg0namespace" => rule.arg0namespace.is_some(),
+            "eavesdrop" => false,
+            _ if key.starts_with("arg") && key.len() > 3 => {
+                let Ok(idx) = key[3..].parse::<u8>() else {
+                    return Err("argN index is not a number");
+                };
+                if idx as usize >= MAX_ARG_RULES || idx >= 64 {
+                    return Err("argN index out of range");
+                }
+                if rule.args.iter().any(|(i, _)| *i == idx) {
+                    return Err("duplicate argN key");
+                }
+                if rule.args.len() >= MAX_ARG_RULES {
+                    return Err("too many argN keys");
+                }
+                false
+            }
+            _ => return Err("unsupported match rule key"),
+        };
+        if duplicate {
+            return Err("duplicate match rule key");
+        }
+        match key {
+            "type" => rule.kind = Some(value),
+            "interface" => rule.interface = Some(value),
+            "member" => rule.member = Some(value),
+            "path" => {
+                if value.is_empty() || value.as_bytes()[0] != b'/' {
+                    return Err("path must be an absolute object path");
+                }
+                rule.path = Some(value);
+            }
+            "path_namespace" => {
+                if value != "/" && (value.is_empty() || value.as_bytes()[0] != b'/') {
+                    return Err("path_namespace must be an absolute object path");
+                }
+                rule.path_namespace = Some(value);
+            }
+            "sender" => rule.sender = Some(value),
+            "arg0namespace" => {
+                if !valid_well_known(&value) && !is_unique_name(&value) {
+                    return Err("arg0namespace must be a bus name");
+                }
+                rule.arg0namespace = Some(value);
+            }
             "eavesdrop" => {
                 if value != "true" && value != "false" {
                     return Err("eavesdrop must be true or false");
                 }
-                None
+                rule.eavesdrop = value == "true";
             }
-            _ => return Err("unsupported match rule key"),
-        };
-        if let Some(slot) = slot {
-            if slot.is_some() {
-                return Err("duplicate match rule key");
+            _ => {
+                let idx = key[3..].parse::<u8>().map_err(|_| "argN index is not a number")?;
+                rule.args.push((idx, value));
             }
-            *slot = Some(value);
         }
         while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
             i += 1;
@@ -353,24 +443,38 @@ fn parse_rule(raw: &str) -> Result<Rule, &'static str> {
         }
     }
     if let Some(k) = &rule.kind {
-        if k != "signal" {
-            return Err("only signal match rules are supported");
+        if k != "signal" && k != "method_call" && k != "method_return" && k != "error" {
+            return Err("unknown match rule message type");
         }
     }
+    rule.args.sort_by_key(|(i, _)| *i);
     Ok(rule)
 }
 
-/// First body argument when it is a string/object path, for `arg0` match
-/// rules.  A malformed body simply cannot satisfy an arg0 rule.
-fn signal_arg0(msg: &Message) -> Option<String> {
-    let first = msg.signature.as_bytes().first().copied()?;
-    if first != b's' && first != b'o' {
-        return None;
+/// String-like body arguments for the `argN`/`arg0namespace` match rules.
+/// The wire layer validated the signature and body already, so a decode
+/// failure simply means no positional rule can match.
+fn signal_args(msg: &Message) -> Vec<String> {
+    let mut out = Vec::new();
+    let Ok(vals) = msg.values() else {
+        return out;
+    };
+    for v in vals.iter().take(MAX_ARG_RULES) {
+        // Positional matching is defined for string-like values.  Numeric and
+        // container arguments never satisfy an argN rule.
+        match v {
+            Value::String(s) | Value::ObjectPath(s) | Value::Signature(s) => out.push(s.clone()),
+            _ => out.push(String::new()),
+        }
     }
-    let vals = msg.values().ok()?;
-    vals.first()
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
+    out
+}
+
+/// True when a bus name `name` is `namespace` or a dotted member of it.
+fn name_in_namespace(name: &str, namespace: &str) -> bool {
+    name == namespace
+        || (name.starts_with(namespace)
+            && name.as_bytes().get(namespace.len()) == Some(&b'.'))
 }
 
 /// Parse a D-Bus `.service` file.  Only the two keys the bus needs are read;
@@ -498,6 +602,24 @@ impl Server {
         } else {
             opts.service_dirs.clone()
         };
+        // `max_message_size` is a per-message bound; the wire layer has its
+        // own hard ceiling so a malicious peer can never ask for a larger
+        // allocation than MAX_MESSAGE.
+        let max_message = policy
+            .bounded_limit("max_message_size", MAX_MESSAGE as u64, 4096, MAX_MESSAGE as u64)
+            as usize;
+        let max_pending = policy.bounded_limit(
+            "max_pending_call_replies",
+            MAX_PENDING as u64,
+            1,
+            1024,
+        ) as usize;
+        let max_out_queue = policy.bounded_limit(
+            "max_outgoing_bytes",
+            MAX_OUT_QUEUE as u64,
+            4,
+            4096,
+        ) as usize;
         let mut server = Server {
             listener,
             address: opts.address.clone(),
@@ -520,6 +642,10 @@ impl Server {
             rejected_total: 0,
             activated_total: 0,
             activation_failed_total: 0,
+            max_matches: MAX_MATCHES,
+            max_out_queue,
+            max_pending,
+            max_message,
         };
         let rules = server.policy.rules.len();
         let default_allow = server.policy.default_allow;
@@ -710,7 +836,7 @@ impl Server {
             return false;
         };
         let Some(c) = slot.as_mut() else { return false };
-        if c.out.len() >= MAX_OUT_QUEUE {
+        if c.out.len() >= self.max_out_queue {
             c.close_after_out = true;
             c.close_reason = "output queue full";
             return false;
@@ -917,7 +1043,8 @@ impl Server {
                 BUS_IFACE,
                 "NameOwnerChanged",
                 "signal",
-                Some(name),
+                &[name.to_string()],
+                None,
             ) {
                 continue;
             }
@@ -944,6 +1071,7 @@ impl Server {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn rule_matches(
         &self,
         id: usize,
@@ -953,7 +1081,8 @@ impl Server {
         iface: &str,
         member: &str,
         kind: &str,
-        arg0: Option<&str>,
+        args: &[String],
+        destination: Option<&str>,
     ) -> bool {
         let Some(c) = self.clients.get(id).and_then(|c| c.as_ref()) else {
             return false;
@@ -980,16 +1109,32 @@ impl Server {
                 }
             }
             if let Some(ns) = &r.path_namespace {
-                let ok = path == ns
-                    || (path.starts_with(ns.as_str())
-                        && path.as_bytes().get(ns.len()) == Some(&b'/'));
+                if !path_is_in_namespace(path, ns) {
+                    continue;
+                }
+            }
+            if !r.args.is_empty() {
+                let mut ok = true;
+                for (idx, want) in &r.args {
+                    match args.get(*idx as usize) {
+                        Some(got) if got == want && !got.is_empty() => {}
+                        _ => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
                 if !ok {
                     continue;
                 }
             }
-            if let Some(v) = &r.arg0 {
-                match arg0 {
-                    Some(a) if a == v => {}
+            if let Some(ns) = &r.arg0namespace {
+                // The first argument is a bus name; match the namespace or a
+                // dotted member of it.  Unique names share the ":1" namespace
+                // rules, so this covers both `arg0namespace='org.foo'` and a
+                // rule written against a unique prefix.
+                match args.first() {
+                    Some(a) if name_in_namespace(a, ns) => {}
                     _ => continue,
                 }
             }
@@ -1007,9 +1152,150 @@ impl Server {
                     continue;
                 }
             }
+            // `eavesdrop='true'` rules only receive unicast traffic in
+            // monitor mode; broadcast traffic matches on the normal keys.
+            if r.eavesdrop && destination.is_some() && !self.is_monitor(id) {
+                continue;
+            }
             return true;
         }
         false
+    }
+
+    fn is_monitor(&self, id: usize) -> bool {
+        self.clients
+            .get(id)
+            .and_then(|c| c.as_ref())
+            .map(|c| c.monitor)
+            .unwrap_or(false)
+    }
+
+    /// Deliver one already-routed message to every monitor connection whose
+    /// match rules accept it.  Monitor mode replaces a connection's rules with
+    /// `eavesdrop=true` when it has none, so a bare `BecomeMonitor([])` sees
+    /// every message on the bus.
+    fn deliver_to_monitors(
+        &mut self,
+        exclude: Option<usize>,
+        msg: &Message,
+        sender_unique: &str,
+        sender_id: Option<usize>,
+        fds: Option<Rc<FdSet>>,
+    ) {
+        let monitors: Vec<usize> = (0..self.clients.len())
+            .filter(|i| {
+                self.clients
+                    .get(*i)
+                    .and_then(|c| c.as_ref())
+                    .map(|c| c.helloed && c.monitor)
+                    .unwrap_or(false)
+            })
+            .collect();
+        if monitors.is_empty() {
+            return;
+        }
+        let path = msg.path.as_deref().unwrap_or("");
+        let iface = msg.interface.as_deref().unwrap_or("");
+        let member = msg.member.as_deref().unwrap_or("");
+        let kind = kind_name(msg.kind);
+        let args = signal_args(msg);
+        for id in monitors {
+            if exclude == Some(id) {
+                continue;
+            }
+            if !self.rule_matches(
+                id,
+                sender_unique,
+                sender_id,
+                path,
+                iface,
+                member,
+                kind,
+                &args,
+                msg.destination.as_deref(),
+            ) {
+                continue;
+            }
+            let data = match wire::build(&Build {
+                kind: msg.kind,
+                flags: msg.flags & wire::FLAG_MASK,
+                serial: msg.serial,
+                path: msg.path.as_deref(),
+                interface: msg.interface.as_deref(),
+                member: msg.member.as_deref(),
+                error_name: msg.error_name.as_deref(),
+                reply_serial: msg.reply_serial,
+                destination: msg.destination.as_deref(),
+                sender: Some(sender_unique),
+                signature: &msg.signature,
+                body: &msg.body,
+                fd_count: msg.fd_count,
+            }) {
+                Ok(d) => d,
+                Err(_) => continue,
+            };
+            self.enqueue(id, data, fds.clone());
+        }
+    }
+
+    fn become_monitor(&mut self, id: usize, rules: Vec<String>) -> Result<(), &'static str> {
+        let (uid, _gid, groups) = match self.client_ident(id) {
+            Some(v) => v,
+            None => return Err("unknown connection"),
+        };
+        if !self.policy.allow_eavesdrop(uid, &groups) {
+            self.policy_log_deny("eavesdrop", id, core::format_args!("monitor=1"));
+            return Err("connection is not allowed to monitor the bus");
+        }
+        let Some(c) = self.clients.get_mut(id).and_then(|c| c.as_mut()) else {
+            return Err("unknown connection");
+        };
+        c.matches.clear();
+        for text in &rules {
+            let mut r = parse_rule(text)?;
+            // Monitor rules are inherently eavesdropping: the daemon forces
+            // the flag so `BecomeMonitor([])` and filtered monitors use the
+            // same delivery path.
+            r.eavesdrop = true;
+            if c.matches.len() >= MAX_MATCHES {
+                return Err("too many match rules");
+            }
+            c.matches.push(r);
+        }
+        if c.matches.is_empty() {
+            c.matches.push(Rule {
+                raw: String::new(),
+                kind: None,
+                interface: None,
+                member: None,
+                path: None,
+                path_namespace: None,
+                sender: None,
+                args: Vec::new(),
+                arg0namespace: None,
+                eavesdrop: true,
+            });
+        }
+        c.monitor = true;
+        // A monitor owns no names and only receives; any queued output stays
+        // (the BecomeMonitor reply itself) and is flushed normally.
+        Ok(())
+    }
+
+    /// Release every well-known name owned by `id` without promoting queued
+    /// waiters?  `drop_client` already handles promotion; a monitor becomes
+    /// read-only after `BecomeMonitor`, so names it held must be released and
+    /// NameOwnerChanged emitted.
+    fn release_all_names(&mut self, id: usize) {
+        let owned: Vec<String> = self
+            .names
+            .iter()
+            .filter(|n| n.owner == id)
+            .map(|n| n.name.clone())
+            .collect();
+        for name in owned {
+            self.release_name(id, &name);
+        }
     }
 
     fn name_acquired(&mut self, id: usize, name: &str) {
@@ -1035,7 +1321,7 @@ impl Server {
             }
             if flags & NAME_FLAG_REPLACE_EXISTING != 0 && self.names[pos].allow_replacement {
                 let old = self.names[pos].owner;
-                self.names[pos].queue.retain(|x| *x != id);
+                self.names[pos].queue.retain(|q| q.id != id);
                 self.names[pos].owner = id;
                 self.names[pos].allow_replacement = flags & NAME_FLAG_ALLOW_REPLACEMENT != 0;
                 let old_unique = self.unique_of(old).unwrap_or("").to_string();
@@ -1049,8 +1335,16 @@ impl Server {
             if flags & NAME_FLAG_DO_NOT_QUEUE != 0 {
                 return REQUEST_EXISTS;
             }
-            if !self.names[pos].queue.contains(&id) {
-                self.names[pos].queue.push(id);
+            let entry = QueueEntry {
+                id,
+                allow_replacement: flags & NAME_FLAG_ALLOW_REPLACEMENT != 0,
+            };
+            if let Some(q) = self.names[pos].queue.iter_mut().find(|q| q.id == id) {
+                // A queued caller refreshes its own flags; the queue position
+                // is unchanged.
+                q.allow_replacement = entry.allow_replacement;
+            } else {
+                self.names[pos].queue.push(entry);
             }
             return REQUEST_IN_QUEUE;
         }
@@ -1074,18 +1368,19 @@ impl Server {
         if self.names[pos].owner == id {
             let old_unique = self.unique_of(id).unwrap_or("").to_string();
             self.name_lost(id, name);
-            let mut promoted: Option<usize> = None;
-            while let Some(next) = self.names[pos].queue.first().copied() {
+            let mut promoted: Option<QueueEntry> = None;
+            while let Some(next) = self.names[pos].queue.first().cloned() {
                 self.names[pos].queue.remove(0);
-                if self.unique_of(next).is_some() {
+                if self.unique_of(next.id).is_some() {
                     promoted = Some(next);
                     break;
                 }
             }
             if let Some(next) = promoted {
-                self.names[pos].owner = next;
-                let new_unique = self.unique_of(next).unwrap_or("").to_string();
-                self.name_acquired(next, name);
+                self.names[pos].owner = next.id;
+                self.names[pos].allow_replacement = next.allow_replacement;
+                let new_unique = self.unique_of(next.id).unwrap_or("").to_string();
+                self.name_acquired(next.id, name);
                 self.signal_owner_changed(name, &old_unique, &new_unique);
             } else {
                 self.names.remove(pos);
@@ -1094,7 +1389,7 @@ impl Server {
             return RELEASE_RELEASED;
         }
         if let Some(pos) = self.find_name(name) {
-            if let Some(q) = self.names[pos].queue.iter().position(|x| *x == id) {
+            if let Some(q) = self.names[pos].queue.iter().position(|q| q.id == id) {
                 self.names[pos].queue.remove(q);
                 return RELEASE_RELEASED;
             }
@@ -1128,22 +1423,23 @@ impl Server {
         let mut i = 0usize;
         while i < self.names.len() {
             let owned = self.names[i].owner == id;
-            self.names[i].queue.retain(|x| *x != id);
+            self.names[i].queue.retain(|q| q.id != id);
             if owned {
                 let old_unique = unique.clone();
                 let mut promoted = None;
-                while let Some(next) = self.names[i].queue.first().copied() {
+                while let Some(next) = self.names[i].queue.first().cloned() {
                     self.names[i].queue.remove(0);
-                    if self.unique_of(next).is_some() {
+                    if self.unique_of(next.id).is_some() {
                         promoted = Some(next);
                         break;
                     }
                 }
                 if let Some(next) = promoted {
-                    self.names[i].owner = next;
-                    let new_unique = self.unique_of(next).unwrap_or("").to_string();
+                    self.names[i].owner = next.id;
+                    self.names[i].allow_replacement = next.allow_replacement;
+                    let new_unique = self.unique_of(next.id).unwrap_or("").to_string();
                     let nm = self.names[i].name.clone();
-                    self.name_acquired(next, &nm);
+                    self.name_acquired(next.id, &nm);
                     events.push((nm, old_unique, new_unique));
                 } else {
                     let name = self.names[i].name.clone();
@@ -1459,6 +1755,24 @@ impl Server {
             self.error_for(id, &msg, ERR_LIMITS, "too many file descriptors");
             return;
         }
+        if msg.body.len() + 256 > self.max_message {
+            // Per-bus `max_message_size` (wire.rs still caps the hard
+            // ceiling so a peer can never force a larger buffer).
+            self.error_for(id, &msg, ERR_LIMITS, "message exceeds max_message_size");
+            return;
+        }
+        // A monitor is read-only: it may still be allowed to call
+        // RemoveMatch/AddMatch?  The daemon forbids all further calls.  The
+        // BecomeMonitor reply is already queued when this check sees a later
+        // message.
+        if self.is_monitor(id) {
+            self.log(core::format_args!(
+                "DBUSD-REJECT client={} reason=monitor tried to send",
+                id
+            ));
+            self.drop_client(id, "monitor attempted to send");
+            return;
+        }
         if msg.fd_count > 0 {
             let negotiated = self
                 .clients
@@ -1482,7 +1796,15 @@ impl Server {
             }
         }
         match msg.kind {
-            wire::TYPE_CALL => self.route_call(id, msg),
+            wire::TYPE_CALL => {
+                if msg.destination.as_deref() == Some(BUS_NAME) {
+                    // Calls handled by the bus itself never reach
+                    // `forward_call`, so monitors see them here.
+                    let sender = self.unique_of(id).unwrap_or("").to_string();
+                    self.deliver_to_monitors(Some(id), &msg, &sender, Some(id), None);
+                }
+                self.route_call(id, msg)
+            }
             wire::TYPE_RETURN | wire::TYPE_ERROR => self.route_reply(id, msg),
             wire::TYPE_SIGNAL => self.route_signal(id, msg),
             _ => {}
@@ -1493,6 +1815,18 @@ impl Server {
         let iface = msg.interface.as_deref().unwrap_or("");
         let member = msg.member.as_deref().unwrap_or("");
         let path = msg.path.as_deref().unwrap_or("");
+        // Introspection is defined for the bus object and for the object-path
+        // ancestors that contain it.  A real client (`gdbus introspect`)
+        // walks from `/` downwards, so answering only the exact bus path
+        // breaks tooling.
+        if iface == "org.freedesktop.DBus.Introspectable" && member == "Introspect" {
+            if let Some(xml) = bus_node_xml(path) {
+                self.bus_return(id, msg.serial, "s", &[Value::String(xml)]);
+            } else {
+                self.error_for(id, &msg, ERR_UNKNOWN_OBJECT, "unknown bus object path");
+            }
+            return;
+        }
         if path != BUS_PATH {
             self.error_for(id, &msg, ERR_UNKNOWN_OBJECT, "unknown bus object path");
             return;
@@ -1684,7 +2018,7 @@ impl Server {
                     out.push(Value::String(u.to_string()));
                 }
                 for q in self.names[pos].queue.clone() {
-                    if let Some(u) = self.unique_of(q) {
+                    if let Some(u) = self.unique_of(q.id) {
                         out.push(Value::String(u.to_string()));
                     }
                 }
@@ -1708,7 +2042,7 @@ impl Server {
                     .and_then(|c| c.as_ref())
                     .map(|c| c.matches.len())
                     .unwrap_or(0);
-                if count >= MAX_MATCHES {
+                if count >= self.max_matches {
                     self.error_for(id, &msg, ERR_LIMITS, "too many match rules");
                     return;
                 }
@@ -1749,6 +2083,44 @@ impl Server {
             (BUS_IFACE, "GetId") => {
                 let idv = self.machine_id.clone();
                 self.bus_return(id, msg.serial, "s", &[Value::String(idv)]);
+            }
+            ("org.freedesktop.DBus.Monitoring", "BecomeMonitor") => {
+                if vals.len() != 2 {
+                    self.error_for(id, &msg, ERR_INVALID_ARGS, "BecomeMonitor(asu)");
+                    return;
+                }
+                let Value::Array(items) = &vals[0] else {
+                    self.error_for(id, &msg, ERR_INVALID_ARGS, "rules must be an array of strings");
+                    return;
+                };
+                if vals[1].as_u32() != Some(0) {
+                    self.error_for(id, &msg, ERR_INVALID_ARGS, "BecomeMonitor flags must be 0");
+                    return;
+                }
+                let mut rules: Vec<String> = Vec::new();
+                for item in items {
+                    let Some(text) = item.as_str() else {
+                        self.error_for(id, &msg, ERR_INVALID_ARGS, "rule must be a string");
+                        return;
+                    };
+                    rules.push(text.to_string());
+                }
+                match self.become_monitor(id, rules) {
+                    Ok(()) => {
+                        self.bus_return(id, msg.serial, "", &[]);
+                        // Well-known names are released so other services can
+                        // take over; the monitor keeps its unique connection.
+                        self.release_all_names(id);
+                        self.log(core::format_args!(
+                            "DBUSD-MONITOR client={} unique={}",
+                            id,
+                            self.unique_of(id).unwrap_or("-")
+                        ));
+                    }
+                    Err(text) => {
+                        self.error_for(id, &msg, ERR_ACCESS_DENIED, text);
+                    }
+                }
             }
             (BUS_IFACE, "GetConnectionUnixUser") => {
                 // Standard form takes a bus name; the zero-argument form is
@@ -1874,13 +2246,21 @@ impl Server {
                     return;
                 }
                 let name = name.to_string();
+                // Wire reply codes are BUS_START_REPLY_SUCCESS (1) when the
+                // service is now running (started or already running) and
+                // BUS_START_REPLY_ALREADY_RUNNING (2) when it was already
+                // running before this request.  The old broker always used 1,
+                // which broke clients that distinguish the two.
                 if self.lookup(&name).is_some() {
-                    self.bus_return(id, msg.serial, "u", &[Value::U32(1)]);
+                    self.bus_return(id, msg.serial, "u", &[Value::U32(2)]);
                     return;
                 }
                 match self.start_service(&name) {
-                    Ok(result) => {
-                        self.bus_return(id, msg.serial, "u", &[Value::U32(result)]);
+                    Ok(_) => {
+                        // Starting is asynchronous: the name is owned after
+                        // the child connects.  `1` means "activation was
+                        // started (or is in flight)".
+                        self.bus_return(id, msg.serial, "u", &[Value::U32(1)]);
                     }
                     Err(_) => {
                         self.error_for(
@@ -1968,15 +2348,19 @@ impl Server {
                         );
                     }
                     "Interfaces" => {
-                        // No org.freedesktop.DBus.Monitoring/Debug.Stats
-                        // interface is implemented, so the array is empty.
+                        // Interfaces implemented by the message bus itself.
+                        // Monitoring is available (BecomeMonitor); Debug.Stats
+                        // is not, so it is deliberately absent.
+                        let ifaces = vec![Value::String(
+                            "org.freedesktop.DBus.Monitoring".to_string(),
+                        )];
                         self.bus_return(
                             id,
                             msg.serial,
                             "v",
                             &[Value::Variant(
                                 "as".to_string(),
-                                Box::new(Value::Array(Vec::new())),
+                                Box::new(Value::Array(ifaces)),
                             )],
                         );
                     }
@@ -2012,7 +2396,9 @@ impl Server {
                         Value::String("Interfaces".to_string()),
                         Value::Variant(
                             "as".to_string(),
-                            Box::new(Value::Array(Vec::new())),
+                            Box::new(Value::Array(vec![Value::String(
+                                "org.freedesktop.DBus.Monitoring".to_string(),
+                            )])),
                         ),
                     ]),
                 ];
@@ -2024,6 +2410,39 @@ impl Server {
                     &msg,
                     ERR_PROPERTY_READ_ONLY,
                     "the bus exposes read-only properties",
+                );
+            }
+            ("org.freedesktop.DBus.ObjectManager", "GetManagedObjects") => {
+                let features = Value::Array(vec![Value::String(
+                    "UnixFileDescriptorPassing".to_string(),
+                )]);
+                let ifaces = Value::Array(vec![Value::String(
+                    "org.freedesktop.DBus.Monitoring".to_string(),
+                )]);
+                // a{oa{sa{sv}}}: one bus object with its interface property
+                // map.  The bus driver does not expose child objects.
+                let props = Value::Array(vec![
+                    Value::Struct(vec![
+                        Value::String("Features".to_string()),
+                        Value::Variant("as".to_string(), Box::new(features)),
+                    ]),
+                    Value::Struct(vec![
+                        Value::String("Interfaces".to_string()),
+                        Value::Variant("as".to_string(), Box::new(ifaces)),
+                    ]),
+                ]);
+                let entries = vec![Value::Struct(vec![
+                    Value::ObjectPath(BUS_PATH.to_string()),
+                    Value::Array(vec![Value::Struct(vec![
+                        Value::String(BUS_IFACE.to_string()),
+                        props,
+                    ])]),
+                ])];
+                self.bus_return(
+                    id,
+                    msg.serial,
+                    "a{oa{sa{sv}}}",
+                    &[Value::Array(entries)],
                 );
             }
             ("org.freedesktop.DBus.Peer", "Ping") => {
@@ -2135,7 +2554,8 @@ impl Server {
                 return false;
             }
         };
-        let ok = self.enqueue(target, data, fdset);
+        let ok = self.enqueue(target, data, fdset.clone());
+        self.deliver_to_monitors(Some(src), &msg, &sender, Some(src), fdset);
         if self.verbose {
             self.log(core::format_args!(
                 "DBUSD-ROUTE call {} -> {} member={}",
@@ -2168,7 +2588,7 @@ impl Server {
             return;
         }
         if !is_unique_name(&dest) && self.find_service(&dest).is_some() {
-            if self.pending.len() >= MAX_PENDING {
+            if self.pending.len() >= self.max_pending {
                 self.error_for(src, &msg, ERR_LIMITS, "too many pending activation calls");
                 return;
             }
@@ -2266,7 +2686,8 @@ impl Server {
             Ok(d) => d,
             Err(_) => return,
         };
-        self.enqueue(target, data, fdset);
+        self.enqueue(target, data, fdset.clone());
+        self.deliver_to_monitors(Some(src), &msg, &sender, Some(src), fdset);
     }
 
     fn route_signal(&mut self, src: usize, mut msg: Message) {
@@ -2326,10 +2747,11 @@ impl Server {
                 Ok(d) => d,
                 Err(_) => return,
             };
-            self.enqueue(target, data, fdset);
+            self.enqueue(target, data, fdset.clone());
+            self.deliver_to_monitors(Some(src), &msg, &sender, Some(src), fdset);
             return;
         }
-        let arg0 = signal_arg0(&msg);
+        let args = signal_args(&msg);
         let recipients: Vec<usize> = (0..self.clients.len())
             .filter(|i| {
                 self.clients
@@ -2349,7 +2771,8 @@ impl Server {
                 &iface,
                 &member,
                 "signal",
-                arg0.as_deref(),
+                &args,
+                None,
             ) {
                 continue;
             }
@@ -2389,6 +2812,7 @@ impl Server {
                 delivered += 1;
             }
         }
+        self.deliver_to_monitors(Some(src), &msg, &sender, Some(src), fdset.clone());
         if self.verbose {
             self.log(core::format_args!(
                 "DBUSD-ROUTE signal {} member={} recipients={}",
@@ -2512,6 +2936,7 @@ impl Server {
                         close_after_out: false,
                         close_reason: "",
                         matches: Vec::new(),
+                        monitor: false,
                     });
                     self.log(core::format_args!(
                         "DBUSD-ACCEPT client={} slot={}",
@@ -2839,45 +3264,87 @@ pub fn introspect_xml() -> String {
          \"http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd\">\n\
          <node name=\"/org/freedesktop/DBus\">\n\
          <interface name=\"org.freedesktop.DBus\">\n\
-         <method name=\"Hello\"><arg type=\"s\" direction=\"out\"/></method>\n\
-         <method name=\"RequestName\"><arg type=\"s\" direction=\"in\"/><arg type=\"u\" direction=\"in\"/><arg type=\"u\" direction=\"out\"/></method>\n\
-         <method name=\"ReleaseName\"><arg type=\"s\" direction=\"in\"/><arg type=\"u\" direction=\"out\"/></method>\n\
-         <method name=\"ListNames\"><arg type=\"as\" direction=\"out\"/></method>\n\
-         <method name=\"ListActivatableNames\"><arg type=\"as\" direction=\"out\"/></method>\n\
-         <method name=\"GetNameOwner\"><arg type=\"s\" direction=\"in\"/><arg type=\"s\" direction=\"out\"/></method>\n\
-         <method name=\"NameHasOwner\"><arg type=\"s\" direction=\"in\"/><arg type=\"b\" direction=\"out\"/></method>\n\
-         <method name=\"ListQueuedOwners\"><arg type=\"s\" direction=\"in\"/><arg type=\"as\" direction=\"out\"/></method>\n\
-         <method name=\"AddMatch\"><arg type=\"s\" direction=\"in\"/></method>\n\
-         <method name=\"RemoveMatch\"><arg type=\"s\" direction=\"in\"/></method>\n\
-         <method name=\"GetId\"><arg type=\"s\" direction=\"out\"/></method>\n\
-         <method name=\"GetConnectionUnixUser\"><arg type=\"s\" direction=\"in\"/><arg type=\"u\" direction=\"out\"/></method>\n\
-         <method name=\"GetConnectionUnixProcessID\"><arg type=\"s\" direction=\"in\"/><arg type=\"u\" direction=\"out\"/></method>\n\
-         <method name=\"GetConnectionCredentials\"><arg type=\"s\" direction=\"in\"/><arg type=\"a{sv}\" direction=\"out\"/></method>\n\
-         <method name=\"StartServiceByName\"><arg type=\"s\" direction=\"in\"/><arg type=\"u\" direction=\"in\"/><arg type=\"u\" direction=\"out\"/></method>\n\
-         <method name=\"UpdateActivationEnvironment\"><arg type=\"a{ss}\" direction=\"in\"/></method>\n\
+         <method name=\"Hello\"><arg name=\"unique_name\" type=\"s\" direction=\"out\"/></method>\n\
+         <method name=\"RequestName\"><arg name=\"name\" type=\"s\" direction=\"in\"/><arg name=\"flags\" type=\"u\" direction=\"in\"/><arg name=\"reply\" type=\"u\" direction=\"out\"/></method>\n\
+         <method name=\"ReleaseName\"><arg name=\"name\" type=\"s\" direction=\"in\"/><arg name=\"reply\" type=\"u\" direction=\"out\"/></method>\n\
+         <method name=\"ListNames\"><arg name=\"names\" type=\"as\" direction=\"out\"/></method>\n\
+         <method name=\"ListActivatableNames\"><arg name=\"names\" type=\"as\" direction=\"out\"/></method>\n\
+         <method name=\"GetNameOwner\"><arg name=\"name\" type=\"s\" direction=\"in\"/><arg name=\"owner\" type=\"s\" direction=\"out\"/></method>\n\
+         <method name=\"NameHasOwner\"><arg name=\"name\" type=\"s\" direction=\"in\"/><arg name=\"has_owner\" type=\"b\" direction=\"out\"/></method>\n\
+         <method name=\"ListQueuedOwners\"><arg name=\"name\" type=\"s\" direction=\"in\"/><arg name=\"owners\" type=\"as\" direction=\"out\"/></method>\n\
+         <method name=\"AddMatch\"><arg name=\"rule\" type=\"s\" direction=\"in\"/></method>\n\
+         <method name=\"RemoveMatch\"><arg name=\"rule\" type=\"s\" direction=\"in\"/></method>\n\
+         <method name=\"GetId\"><arg name=\"machine_id\" type=\"s\" direction=\"out\"/></method>\n\
+         <method name=\"GetConnectionUnixUser\"><arg name=\"bus_name\" type=\"s\" direction=\"in\"/><arg name=\"unix_user\" type=\"u\" direction=\"out\"/></method>\n\
+         <method name=\"GetConnectionUnixProcessID\"><arg name=\"bus_name\" type=\"s\" direction=\"in\"/><arg name=\"pid\" type=\"u\" direction=\"out\"/></method>\n\
+         <method name=\"GetConnectionCredentials\"><arg name=\"bus_name\" type=\"s\" direction=\"in\"/><arg name=\"credentials\" type=\"a{sv}\" direction=\"out\"/></method>\n\
+         <method name=\"StartServiceByName\"><arg name=\"name\" type=\"s\" direction=\"in\"/><arg name=\"flags\" type=\"u\" direction=\"in\"/><arg name=\"reply\" type=\"u\" direction=\"out\"/></method>\n\
+         <method name=\"UpdateActivationEnvironment\"><arg name=\"environment\" type=\"a{ss}\" direction=\"in\"/></method>\n\
          <property name=\"Features\" type=\"as\" access=\"read\"/>\n\
          <property name=\"Interfaces\" type=\"as\" access=\"read\"/>\n\
-         <signal name=\"NameAcquired\"><arg type=\"s\"/></signal>\n\
-         <signal name=\"NameLost\"><arg type=\"s\"/></signal>\n\
-         <signal name=\"NameOwnerChanged\"><arg type=\"s\"/><arg type=\"s\"/><arg type=\"s\"/></signal>\n\
+         <signal name=\"NameAcquired\"><arg name=\"name\" type=\"s\"/></signal>\n\
+         <signal name=\"NameLost\"><arg name=\"name\" type=\"s\"/></signal>\n\
+         <signal name=\"NameOwnerChanged\"><arg name=\"name\" type=\"s\"/><arg name=\"old_owner\" type=\"s\"/><arg name=\"new_owner\" type=\"s\"/></signal>\n\
          </interface>\n\
          <interface name=\"org.freedesktop.DBus.Properties\">\n\
-         <method name=\"Get\"><arg type=\"s\" direction=\"in\"/><arg type=\"s\" direction=\"in\"/><arg type=\"v\" direction=\"out\"/></method>\n\
-         <method name=\"GetAll\"><arg type=\"s\" direction=\"in\"/><arg type=\"a{sv}\" direction=\"out\"/></method>\n\
-         <method name=\"Set\"><arg type=\"s\" direction=\"in\"/><arg type=\"s\" direction=\"in\"/><arg type=\"v\" direction=\"in\"/></method>\n\
+         <method name=\"Get\"><arg name=\"interface_name\" type=\"s\" direction=\"in\"/><arg name=\"property_name\" type=\"s\" direction=\"in\"/><arg name=\"value\" type=\"v\" direction=\"out\"/></method>\n\
+         <method name=\"GetAll\"><arg name=\"interface_name\" type=\"s\" direction=\"in\"/><arg name=\"properties\" type=\"a{sv}\" direction=\"out\"/></method>\n\
+         <method name=\"Set\"><arg name=\"interface_name\" type=\"s\" direction=\"in\"/><arg name=\"property_name\" type=\"s\" direction=\"in\"/><arg name=\"value\" type=\"v\" direction=\"in\"/></method>\n\
+         <signal name=\"PropertiesChanged\"><arg name=\"interface_name\" type=\"s\"/><arg name=\"changed_properties\" type=\"a{sv}\"/><arg name=\"invalidated_properties\" type=\"as\"/></signal>\n\
          </interface>\n\
          <interface name=\"org.freedesktop.DBus.Peer\">\n\
          <method name=\"Ping\"/>\n\
-         <method name=\"GetMachineId\"><arg type=\"s\" direction=\"out\"/></method>\n\
+         <method name=\"GetMachineId\"><arg name=\"machine_uuid\" type=\"s\" direction=\"out\"/></method>\n\
          </interface>\n\
          <interface name=\"org.freedesktop.DBus.Introspectable\">\n\
-         <method name=\"Introspect\"><arg type=\"s\" direction=\"out\"/></method>\n\
+         <method name=\"Introspect\"><arg name=\"xml_data\" type=\"s\" direction=\"out\"/></method>\n\
+         </interface>\n\
+         <interface name=\"org.freedesktop.DBus.Monitoring\">\n\
+         <method name=\"BecomeMonitor\"><arg name=\"rules\" type=\"as\" direction=\"in\"/><arg name=\"flags\" type=\"u\" direction=\"in\"/></method>\n\
+         </interface>\n\
+         <interface name=\"org.freedesktop.DBus.ObjectManager\">\n\
+         <method name=\"GetManagedObjects\"><arg name=\"objects_interfaces_and_properties\" type=\"a{oa{sa{sv}}}\" direction=\"out\"/></method>\n\
          </interface>\n\
          <interface name=\"org.ferrum.DBus1\">\n\
-         <method name=\"Stats\"><arg type=\"u\" direction=\"out\"/><arg type=\"u\" direction=\"out\"/><arg type=\"u\" direction=\"out\"/></method>\n\
+         <method name=\"Stats\"><arg name=\"connections\" type=\"u\" direction=\"out\"/><arg name=\"accepted\" type=\"u\" direction=\"out\"/><arg name=\"rejected\" type=\"u\" direction=\"out\"/></method>\n\
          <method name=\"Shutdown\"/>\n\
          </interface>\n\
          </node>\n",
     );
     s
+}
+
+/// Introspection for the bus object tree.  `/` and every ancestor of
+/// `/org/freedesktop/DBus` return a node with their immediate children, which
+/// is what `gdbus introspect` and `busctl introspect` walk.  Any other path is
+/// not part of the bus object tree and returns `None`.
+fn bus_node_xml(path: &str) -> Option<String> {
+    const BUS_ELEMS: [&str; 3] = ["org", "freedesktop", "DBus"];
+    let valid = path == "/"
+        || path == "/org"
+        || path == "/org/freedesktop"
+        || path == BUS_PATH;
+    if !valid {
+        return None;
+    }
+    if path == BUS_PATH {
+        return Some(introspect_xml());
+    }
+    let depth = if path == "/" {
+        0
+    } else {
+        // Number of path elements already present.
+        path.split('/').filter(|e| !e.is_empty()).count()
+    };
+    let child = BUS_ELEMS.get(depth)?;
+    let mut s = String::new();
+    s.push_str("<!DOCTYPE node PUBLIC \"-//freedesktop//DTD D-BUS Object Introspection 1.0//EN\"\n");
+    s.push_str("\"http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd\">\n");
+    s.push_str(&format!("<node name=\"{}\"\n", path));
+    s.push_str("<interface name=\"org.freedesktop.DBus.Introspectable\">\n");
+    s.push_str("<method name=\"Introspect\"><arg name=\"xml_data\" type=\"s\" direction=\"out\"/></method>\n");
+    s.push_str("</interface>\n");
+    s.push_str(&format!("<node name=\"{}\"/>\n", child));
+    s.push_str("</node>\n");
+    Some(s)
 }

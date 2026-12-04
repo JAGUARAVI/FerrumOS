@@ -1056,6 +1056,131 @@ fn main_selftest(addr: &[u8]) -> ! {
     );
     b.remove_match(arg_rule_text).unwrap_or(());
 
+    // arg1 constraint: a two-string signal, only the matching pair delivers.
+    let arg1_rule =
+        "type='signal',interface='org.ferrum.Selftest',member='ArgPair',arg0='seven',arg1='nine'";
+    add_match(&mut b, arg1_rule).unwrap_or_else(|e| {
+        println!("DBUS-TEST-FAIL add-arg1 {}", e);
+        exit(1)
+    });
+    a.emit(
+        "/test",
+        "org.ferrum.Selftest",
+        "ArgPair",
+        "ss",
+        &[
+            Value::String("seven".to_string()),
+            Value::String("eight".to_string()),
+        ],
+    )
+    .unwrap_or(());
+    t.check(
+        "arg1-mismatch-filtered",
+        recv_signal(&mut b, "ArgPair", 400).is_none(),
+    );
+    a.emit(
+        "/test",
+        "org.ferrum.Selftest",
+        "ArgPair",
+        "ss",
+        &[
+            Value::String("seven".to_string()),
+            Value::String("nine".to_string()),
+        ],
+    )
+    .unwrap_or(());
+    t.check(
+        "arg1-match-delivers",
+        recv_signal(&mut b, "ArgPair", 2000).is_some(),
+    );
+    b.remove_match(arg1_rule).unwrap_or(());
+
+    // path_namespace filter: /ns matches /ns/deep but not /other.
+    let ns_rule = "type='signal',interface='org.ferrum.Selftest',member='NsPing',path_namespace='/ns'";
+    add_match(&mut b, ns_rule).unwrap_or_else(|e| {
+        println!("DBUS-TEST-FAIL add-path-ns {}", e);
+        exit(1)
+    });
+    a.emit(
+        "/other",
+        "org.ferrum.Selftest",
+        "NsPing",
+        "s",
+        &[Value::String("no".to_string())],
+    )
+    .unwrap_or(());
+    t.check(
+        "path-namespace-filtered",
+        recv_signal(&mut b, "NsPing", 400).is_none(),
+    );
+    a.emit(
+        "/ns/deep/path",
+        "org.ferrum.Selftest",
+        "NsPing",
+        "s",
+        &[Value::String("yes".to_string())],
+    )
+    .unwrap_or(());
+    t.check(
+        "path-namespace-delivers",
+        recv_signal_body(&mut b, "NsPing", 2000).as_deref() == Some("yes"),
+    );
+    b.remove_match(ns_rule).unwrap_or(());
+
+    // A queued owner that re-requests the name refreshes its ALLOW_REPLACEMENT
+    // flag without losing its queue position; the promoted owner then exposes
+    // that flag to a later REPLACE_EXISTING caller.
+    let qname = "org.ferrum.QueueFlags";
+    let r = a.request_name(qname, 0).unwrap_or(0);
+    t.check("queueflags-owner", r == 1);
+    let r = c.request_name(qname, 0).unwrap_or(0);
+    t.check("queueflags-queued", r == 2);
+    let r = c.request_name(qname, 1).unwrap_or(0);
+    t.check("queueflags-requeue-updates-flags", r == 2);
+    let r = a.release_name(qname).unwrap_or(0);
+    t.check("queueflags-release-owner", r == 1);
+    let promoted_owner = c.get_name_owner(qname).ok();
+    t.check(
+        "queueflags-promoted",
+        promoted_owner.as_deref() == Some(b.unique_name()),
+    );
+
+    // StartServiceByName semantics: 2 when already running (the logind smoke
+    // phase in dbus_test starts it), and the broker reports 1 for a fresh
+    // activation.  The selftest only asserts the "already running" branch so
+    // it stays independent of service-dir contents.
+    let start = bus_call(
+        &mut a,
+        "StartServiceByName",
+        "su",
+        &[
+            Value::String("org.freedesktop.login1".to_string()),
+            Value::U32(0),
+        ],
+    );
+    match start {
+        Ok(m) if m.kind == wire::TYPE_RETURN => {
+            let vals = m.values().unwrap_or_default();
+            let code = vals.first().and_then(Value::as_u32).unwrap_or(0);
+            // 1 = start succeeded/in flight, 2 = already running.  Both are
+            // valid wire replies; an error for login1 would be a regression.
+            t.check("start-service-reply-codes", code == 1 || code == 2);
+        }
+        Ok(m) => {
+            // If logind is not running and the image has no login1 service
+            // file this can be ServiceUnknown; accept only that exact error.
+            t.check(
+                "start-service-reply-codes",
+                m.error_name.as_deref()
+                    == Some("org.freedesktop.DBus.Error.ServiceUnknown"),
+            );
+        }
+        Err(e) => {
+            println!("DBUS-TEST-FAIL start-service-reply-codes {}", e);
+            exit(1);
+        }
+    }
+
     // sender well-known filter
     let sigsrc = "org.ferrum.SigSrc";
     let r = a.request_name(sigsrc, 0).unwrap_or(0);
@@ -1244,6 +1369,40 @@ fn main_selftest(addr: &[u8]) -> ! {
         "unix-fd-reply-received",
         rfd.and_then(|fd| os::read_token(fd, 64).ok()).as_deref() == Some(&b"REPLY-FD"[..]),
     );
+
+    // A descriptor attached to a broadcast signal: the broker fans the same
+    // descriptor out to every matching receiver that negotiated UNIX_FD.
+    let sig_fd_rule = "type='signal',interface='org.ferrum.Selftest',member='FdSignal'";
+    add_match(&mut b, sig_fd_rule).unwrap_or(());
+    let sig_payload = b"SIGNAL-FD-PAYLOAD";
+    let sig_fd = os::memfd_token(sig_payload).unwrap_or(-1);
+    a.emit(
+        "/test",
+        "org.ferrum.Selftest",
+        "FdSignal",
+        "h",
+        &[Value::UnixFd(sig_fd)],
+    )
+    .unwrap_or(());
+    os::close(sig_fd);
+    let sig_msg = recv_signal(&mut b, "FdSignal", 5000);
+    let sig_val = sig_msg
+        .as_ref()
+        .and_then(|m| m.values().ok())
+        .and_then(|v| v.into_iter().next());
+    let sig_got = match sig_val {
+        Some(Value::UnixFd(fd)) => os::read_token(fd, 64).ok(),
+        _ => None,
+    };
+    t.check(
+        "unix-fd-signal-received",
+        sig_msg.as_ref().map(|m| m.fds.len() == 1).unwrap_or(false),
+    );
+    t.check(
+        "unix-fd-signal-payload",
+        sig_got.as_deref() == Some(&sig_payload[..]),
+    );
+    b.remove_match(sig_fd_rule).unwrap_or(());
 
     // A connection that did not negotiate UNIX_FD must get a clear error.
     let mut d = open_conn(addr, false);

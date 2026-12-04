@@ -573,7 +573,7 @@ def run_gate(disk: str, keep: bool, transcript: list[bytes]):
         out = run_cmd(s, "run /bin/sh /disk/scripts/start-login1.sh",
                       b"LIBDBUS-START", 60)
         transcript.append(out)
-        if b"LIBDBUS-START name=org.freedesktop.login1 result=1" not in out:
+        if b"LIBDBUS-START name=org.freedesktop.login1 result=2" not in out:
             fail(f"StartServiceByName for a running service wrong: {out[-2500:]!r}")
         out = run_cmd(s, "run /bin/sh /disk/scripts/owner-login1.sh",
                       b"LIBDBUS-OWNER", 60)
@@ -601,13 +601,13 @@ def run_gate(disk: str, keep: bool, transcript: list[bytes]):
                       b"LIBDBUS-START", 180)
         act = collect_until(
             s,
-            [b"LIBDBUS-START name=org.freedesktop.Notifications result=2",
+            [b"LIBDBUS-START name=org.freedesktop.Notifications result=1",
              b"NOTIFYD-READY name=org.freedesktop.Notifications"],
             120,
             prefix=out,
         )
         transcript.append(act)
-        if b"LIBDBUS-START name=org.freedesktop.Notifications result=2" not in act:
+        if b"LIBDBUS-START name=org.freedesktop.Notifications result=1" not in act:
             fail(f"Notifications activation result wrong: {act[-4000:]!r}")
         if b"NOTIFYD-READY name=org.freedesktop.Notifications" not in act:
             fail(f"activated notifyd did not start: {act[-4000:]!r}")

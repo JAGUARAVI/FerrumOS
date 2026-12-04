@@ -66,6 +66,10 @@ pub struct Rule {
     pub receive_member: Option<String>,
     pub receive_path: Option<String>,
     pub receive_type: Option<u8>,
+    /// `<allow eavesdrop="true"/>`: permits eavesdropping/monitor mode for the
+    /// context.  The broker only grants it when a matching allow rule exists
+    /// and no later deny rule overrides it.
+    pub eavesdrop: Option<bool>,
     /// True when the rule carries no family attribute and therefore applies
     /// to own, send and receive.
     pub wildcard: bool,
@@ -90,6 +94,7 @@ impl Rule {
             receive_member: None,
             receive_path: None,
             receive_type: None,
+            eavesdrop: None,
             wildcard: false,
             line,
         }
@@ -108,6 +113,7 @@ impl Rule {
             || self.receive_member.is_some()
             || self.receive_path.is_some()
             || self.receive_type.is_some()
+            || self.eavesdrop.is_some()
     }
 
     fn applies(&self, family: Family) -> bool {
@@ -132,16 +138,40 @@ impl Rule {
             }
         }
     }
+
+    fn applies_eavesdrop(&self) -> bool {
+        self.eavesdrop.is_some()
+    }
 }
 
 pub struct Policy {
     pub rules: Vec<Rule>,
     pub default_allow: bool,
+    /// `<limit name="..." value="..."/>` entries from the bus config.  The
+    /// broker applies the subset it can enforce honestly; unknown names are
+    /// kept but ignored.
+    pub limits: Vec<(String, u64)>,
     /// Parsed `/etc/passwd` names, used for numeric/name user contexts and
     /// the `/proc` fallback.
     users: Vec<(String, u32)>,
     /// Parsed `/etc/group`, used for group contexts and the `/proc` fallback.
     groups: Vec<(String, u32, Vec<String>)>,
+}
+
+impl Policy {
+    /// Numeric value of a configured limit, if the config set one.
+    pub fn limit(&self, name: &str) -> Option<u64> {
+        self.limits
+            .iter()
+            .rev()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| *v)
+    }
+    /// A limit clamped into `[min, max]` with `default` when unset.  Values
+    /// that cannot be enforced are clamped rather than trusted.
+    pub fn bounded_limit(&self, name: &str, default: u64, min: u64, max: u64) -> u64 {
+        self.limit(name).unwrap_or(default).clamp(min, max)
+    }
 }
 
 fn is_num(s: &str) -> bool {
@@ -257,6 +287,7 @@ impl Policy {
         let mut p = Policy {
             rules: Vec::new(),
             default_allow: matches!(bus_type, BusType::Session),
+            limits: Vec::new(),
             users,
             groups,
         };
@@ -297,10 +328,11 @@ impl Policy {
             // non-ASCII keeps malformed input out of string-boundary panics.
             return Err("config is not ASCII");
         }
-        let root = parse_xml(text, &self.users, &self.groups)?;
-        for r in root {
+        let (rules, limits) = parse_xml(text, &self.users, &self.groups)?;
+        for r in rules {
             self.rules.push(r);
         }
+        self.limits = limits;
         Ok(())
     }
 
@@ -432,6 +464,20 @@ impl Policy {
         self.users.iter().find(|(_, u)| *u == uid).map(|(n, _)| n.as_str())
     }
 
+    /// True when the peer's context may enter monitor mode.  A `session` bus
+    /// has no privilege separation and defaults to allow; a `system` bus
+    /// requires an explicit `<allow eavesdrop="true"/>` for the caller.
+    pub fn allow_eavesdrop(&self, uid: u32, groups: &[u32]) -> bool {
+        let mut decision = self.default_allow;
+        for r in &self.rules {
+            if !context_matches(r, uid, groups) || !r.applies_eavesdrop() {
+                continue;
+            }
+            decision = r.allow && r.eavesdrop.unwrap_or(false);
+        }
+        decision
+    }
+
     /// Groups for a peer at connection time.  See [`groups_for`].
     pub fn groups_for_peer(&self, pid: u32, uid: u32, primary_gid: u32) -> Vec<u32> {
         groups_for(pid, uid, primary_gid, &self.users, &self.groups)
@@ -553,8 +599,9 @@ fn parse_xml(
     text: &str,
     users: &[(String, u32)],
     groups: &[(String, u32, Vec<String>)],
-) -> Result<Vec<Rule>, &'static str> {
+) -> Result<(Vec<Rule>, Vec<(String, u64)>), &'static str> {
     let mut rules: Vec<Rule> = Vec::new();
+    let mut limits: Vec<(String, u64)> = Vec::new();
     let mut ctx: Option<Ctx> = None;
     let mut stack: Vec<Option<Ctx>> = Vec::new();
     let mut i = 0usize;
@@ -698,6 +745,13 @@ fn parse_xml(
                         return Err("unknown receive_type");
                     }
                 }
+                if let Some(v) = attr(&attrs, "eavesdrop") {
+                    match v {
+                        "true" => r.eavesdrop = Some(true),
+                        "false" => r.eavesdrop = Some(false),
+                        _ => return Err("eavesdrop must be true or false"),
+                    }
+                }
                 r.wildcard = !r.has_family();
                 if rules.len() >= 512 {
                     return Err("too many policy rules");
@@ -705,6 +759,17 @@ fn parse_xml(
                 rules.push(r);
                 if self_closing {
                     // no context change
+                }
+            } else if name == "limit" {
+                if let (Some(lname), Some(lvalue)) = (attr(&attrs, "name"), attr(&attrs, "value")) {
+                    if let Some(v) = parse_num(lvalue) {
+                        if limits.len() >= 64 {
+                            return Err("too many limit elements");
+                        }
+                        limits.push((lname.to_string(), v as u64));
+                    } else {
+                        return Err("limit value is not a number");
+                    }
                 }
             } else if self_closing {
                 // ignored element
@@ -720,7 +785,7 @@ fn parse_xml(
     if ctx.is_some() || !stack.is_empty() {
         return Err("unterminated policy element");
     }
-    Ok(rules)
+    Ok((rules, limits))
 }
 
 fn dbus_type(name: &str) -> Option<u8> {
