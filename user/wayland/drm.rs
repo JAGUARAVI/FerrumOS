@@ -24,6 +24,11 @@ const DRM_IOCTL_GET_CAP_NR: u64 = 0x0c;
 const DRM_IOCTL_PRIME_FD_TO_HANDLE_NR: u64 = 0x2e;
 const DRM_IOCTL_MODE_GETRESOURCES_NR: u64 = 0xa0;
 const DRM_IOCTL_MODE_SETCRTC_NR: u64 = 0xa2;
+const DRM_IOCTL_MODE_PAGE_FLIP_NR: u64 = 0xb0;
+const DRM_MODE_PAGE_FLIP_EVENT: u32 = 0x01;
+pub const EVENT_BYTES: usize = 32;
+/// `DRM_EVENT_FLIP_COMPLETE`: the flip's backing transfer finished.
+pub const EVENT_FLIP_COMPLETE: u32 = 2;
 const DRM_IOCTL_MODE_GETCONNECTOR_NR: u64 = 0xa7;
 const DRM_IOCTL_MODE_RMFB_NR: u64 = 0xaf;
 const DRM_IOCTL_MODE_DIRTYFB_NR: u64 = 0xb1;
@@ -147,6 +152,15 @@ struct DrmModeCreateDumb {
     handle: u32,
     pitch: u32,
     size: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct DrmModeCrtcPageFlip {
+    crtc_id: u32,
+    fb_id: u32,
+    flags: u32,
+    reserved: u32,
 }
 
 #[repr(C)]
@@ -411,7 +425,7 @@ impl Kms {
         unsafe { self.set_crtc_fb(self.fb_id) }
     }
 
-    fn dirty_fb(&self, fb_id: u32) -> Result<(), String> {
+    pub fn dirty_fb(&self, fb_id: u32) -> Result<(), String> {
         let mut d = DrmModeFbDirtyCmd {
             fb_id,
             flags: 0,
@@ -420,6 +434,29 @@ impl Kms {
             clips_ptr: 0,
         };
         xioctl(self.fd, DRM_IOCTL_MODE_DIRTYFB_NR, &mut d)
+    }
+
+    /// Present the compositor's dumb buffer with a real page flip that asks
+    /// the kernel for a completion event.  This is the frame clock's source:
+    /// the flip returns immediately and the event arrives on the DRM fd when
+    /// the transfer/flush has completed.
+    pub fn page_flip_event(&self) -> Result<(), String> {
+        let mut f = DrmModeCrtcPageFlip {
+            crtc_id: self.crtc_id,
+            fb_id: self.fb_id,
+            flags: DRM_MODE_PAGE_FLIP_EVENT,
+            reserved: 0,
+        };
+        xioctl(self.fd, DRM_IOCTL_MODE_PAGE_FLIP_NR, &mut f)
+    }
+
+    /// Non-blocking read of pending `drm_event_vblank` records.  Returns the
+    /// number of bytes copied; `0` means no event is queued.
+    pub fn read_events(&self, out: &mut [u8]) -> usize {
+        match crate::sys::read(self.fd, out) {
+            Ok(n) => n,
+            Err(_) => 0,
+        }
     }
 
     pub fn dirty(&self) -> Result<(), String> {
@@ -737,11 +774,36 @@ impl Scanout {
         }
     }
 
+    /// Present via a page flip that requests a completion event, when the
+    /// scanout is a KMS card.  Other backends keep the synchronous path.
+    pub fn request_flip_event(&mut self) -> Result<(), String> {
+        match self {
+            Scanout::Kms(k) => k.page_flip_event(),
+            _ => Ok(()),
+        }
+    }
+
+    /// Drain queued flip-complete events (KMS only).
+    pub fn read_events(&mut self, out: &mut [u8]) -> usize {
+        match self {
+            Scanout::Kms(k) => k.read_events(out),
+            _ => 0,
+        }
+    }
+
     pub fn backend(&self) -> &'static str {
         match self {
             Scanout::Kms(_) => "drm",
             Scanout::Fb(_) => "fb",
             Scanout::Mem(_) => "mem",
+        }
+    }
+
+    /// The underlying DRM render/card descriptor (0 for non-KMS backends).
+    pub fn fd(&self) -> c_int {
+        match self {
+            Scanout::Kms(k) => k.fd,
+            _ => -1,
         }
     }
 

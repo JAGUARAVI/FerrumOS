@@ -34,6 +34,7 @@ mod sys;
 mod compositor;
 mod drm;
 mod input;
+mod protocols;
 mod wire;
 
 #[macro_export]
@@ -71,6 +72,9 @@ fn usage() -> ! {
     println!("  --tiling-border N    compositor border (default 2)");
     println!("  --tiling-top N       reserved top strip (default 48)");
     println!("  --tiling-master N    master column percent (default 50)");
+    println!("  --output WxH         add a synthetic companion output (multi-output)");
+    println!("  --scale N            first output fractional scale in 1/120 units");
+    println!("  --keymap us|de       seat layout (alternate needs /disk/share/xkb/de.xkb)");
     crate::exit(2);
 }
 
@@ -137,6 +141,9 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
     let mut force_fb = false;
     let mut direct_scanout = false;
     let mut tiling = compositor::TilingConfig::default();
+    let mut extra_output: Option<(i32, i32)> = None;
+    let mut output_scale120: u32 = 120;
+    let mut keymap_layout: u8 = 0;
     // Optional privilege drop for a compositor that only needs the evdev
     // nodes.  The display manager currently starts the DRM compositor as root
     // because devtmpfs DRM nodes are 0644; this flag is the path for a future
@@ -215,6 +222,49 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
                     b"--tiling-border" => tiling.border = n,
                     b"--tiling-top" => tiling.top = n,
                     _ => tiling.master = n,
+                }
+            }
+            b"--output" => {
+                i += 1;
+                let Some(v) = (unsafe { argv_bytes(argc, argv, i) }) else {
+                    usage();
+                };
+                let (w, h) = match v.iter().position(|b| *b == b'x') {
+                    Some(p) => (&v[..p], &v[p + 1..]),
+                    None => (v, &b"768"[..]),
+                };
+                let w = parse_i32(w).unwrap_or(0);
+                let h = parse_i32(h).unwrap_or(0);
+                if w < 64 || h < 64 || w > 4096 || h > 4096 {
+                    println!("wayland-native: invalid --output size");
+                    return 2;
+                }
+                extra_output = Some((w, h));
+            }
+            b"--scale" => {
+                i += 1;
+                let Some(v) = (unsafe { argv_bytes(argc, argv, i) }) else {
+                    usage();
+                };
+                let n = parse_i32(v).unwrap_or(0);
+                if !(120..=480).contains(&n) {
+                    println!("wayland-native: --scale must be 120..480");
+                    return 2;
+                }
+                output_scale120 = n as u32;
+            }
+            b"--keymap" => {
+                i += 1;
+                let Some(v) = (unsafe { argv_bytes(argc, argv, i) }) else {
+                    usage();
+                };
+                match v {
+                    b"us" => keymap_layout = 0,
+                    b"de" => keymap_layout = 1,
+                    _ => {
+                        println!("wayland-native: --keymap us|de");
+                        return 2;
+                    }
                 }
             }
             b"-h" | b"--help" => usage(),
@@ -308,6 +358,25 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
     );
     server.set_tiling(tiling);
     server.set_direct_scanout(direct_scanout);
+    server.set_output_scale(output_scale120);
+    if let Some((ow, oh)) = extra_output {
+        server.add_synthetic_output(ow, oh, output_scale120);
+    }
+    server.set_frame_pacing(server.scanout_backend() == "drm");
+    if keymap_layout == 1 {
+        if let Ok(fd) = crate::sys::open(b"/disk/share/xkb/de.xkb", crate::sys::O_RDONLY | crate::sys::O_CLOEXEC) {
+            let n = crate::sys::lseek(fd, 0, 2).unwrap_or(-1);
+            if n > 0 && n < 1024 * 1024 {
+                let _ = crate::sys::lseek(fd, 0, 0);
+                server.set_keymap(fd, n as u32, 1);
+            } else {
+                crate::sys::close(fd);
+                logline!("WAYLAND-KEYMAP-LAYOUT layout=de fallback=us reason=missing");
+            }
+        } else {
+            logline!("WAYLAND-KEYMAP-LAYOUT layout=de fallback=us reason=missing");
+        }
+    }
     let _ = crate::signal(crate::SIGUSR1, on_drop_clients as *const () as usize);
 
     // Claim the display for the whole compositor lifetime.  `SYS_GUI` stops
@@ -374,7 +443,7 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
         for cfd in server.poll_fds() {
             polled.push(crate::PollFd::new(cfd, crate::POLLIN));
         }
-        let n = crate::poll(&mut polled, 20);
+        let n = crate::poll(&mut polled, server.poll_timeout_ms());
         if n < 0 {
             if n == crate::EINTR {
                 continue;
@@ -409,6 +478,7 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
         server.reap_dead();
     }
     let _ = crate::close(listener);
+    server.log_frame_stats();
     let _ = crate::gui(false);
     0
 }
