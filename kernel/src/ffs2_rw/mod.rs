@@ -48,6 +48,8 @@ pub enum WError {
     Io,
     TooDeep,
     ReadOnly,
+    /// A configured quota hard limit would be exceeded (EDQUOT).
+    Quota,
 }
 
 pub type WResult<T> = core::result::Result<T, WError>;
@@ -81,6 +83,7 @@ pub const MAX_INODES: usize = 131_072;
 pub const MAX_EXTENTS: usize = 524_288;
 pub const MAX_DIRENTS: usize = 262_144;
 pub const MAX_XATTRS: usize = 65_536;
+pub const MAX_QUOTAS: usize = 16_384;
 pub const MAX_FREE_RANGES: usize = 32_768;
 pub const MAX_REFCOUNT_BLOCKS: usize = 524_288;
 pub const MAX_CHECKSUM_BLOCKS: usize = 524_288;

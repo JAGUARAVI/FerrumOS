@@ -139,7 +139,7 @@ impl Default for QuotaRecord {
 }
 
 /// Quota class. The numeric value is the on-disk key byte.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum QuotaType {
     User = QUOTA_TYPE_USER as isize,
     Group = QUOTA_TYPE_GROUP as isize,
@@ -174,7 +174,7 @@ impl QuotaType {
 }
 
 /// The `(type, id)` key of a quota item.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct QuotaSubject {
     pub quota_type: QuotaType,
     pub id: u64,

@@ -23,7 +23,8 @@ use ffs2_core::block::{BlockDevice, BLOCK_SIZE};
 use ffs2_core::checksum::{ChecksumItem, CHECKSUM_BLOCKS};
 use ffs2_core::key::{
     cmp_keys, make_refcount_key, make_root_key, REQUIRED_TREES, TREE_CHECKSUM,
-    TREE_DIRECTORY, TREE_EXTENT, TREE_FREE, TREE_INODE, TREE_REFCOUNT, TREE_ROOT, TREE_XATTR,
+    TREE_DIRECTORY, TREE_EXTENT, TREE_FREE, TREE_INODE, TREE_QUOTA, TREE_REFCOUNT,
+    TREE_ROOT, TREE_XATTR,
 };
 use ffs2_core::refcount::Refcount;
 use ffs2_core::root::RootEntry;
@@ -161,6 +162,46 @@ fn commit_inner<D: BlockDevice>(
         state.tree_blocks.insert(TREE_XATTR, blocks);
     }
 
+    // 3b. Quota tree (tree 10) is optional and built the same way.  Quota
+    // records are small and change rarely (a `fsquota set` or a usage
+    // refresh), so a first quota builds the tree from the in-memory map and
+    // later changes path-copy it exactly like xattrs.
+    let quota_changes = state.quota_changes()?;
+    if state.quotas.is_empty() && state.roots.quota.is_some() {
+        let blocks = state.tree_blocks.remove(&TREE_QUOTA).unwrap_or_default();
+        for b in blocks {
+            state.free_meta(b)?;
+        }
+        state.roots.quota = None;
+        state.dirty_quotas.clear();
+    } else if !quota_changes.is_empty() {
+        let mut sorted = quota_changes;
+        State::sort_changes(TREE_QUOTA, &mut sorted);
+        let new_root = match state.roots.quota {
+            Some(root) => {
+                let mut ops = StateOps {
+                    state,
+                    allocated: 0,
+                };
+                let new_root =
+                    tree::apply_changes(dev, TREE_QUOTA, &root, &sorted, generation, seed, &mut ops)?;
+                stats.meta_allocated += ops.allocated;
+                new_root
+            }
+            None => {
+                let items = state.quota_items()?;
+                let nodes = tree::required_nodes(&items)?;
+                let blocks = state.alloc_meta(nodes as u64)?;
+                stats.meta_allocated += nodes as u64;
+                tree::build_tree(dev, TREE_QUOTA, &items, &blocks, generation, seed)?
+            }
+        };
+        state.roots.quota = Some(new_root);
+        let mut blocks = Vec::new();
+        tree::collect_node_blocks(dev, TREE_QUOTA, &new_root, seed, &mut blocks)?;
+        state.tree_blocks.insert(TREE_QUOTA, blocks);
+    }
+
     // 4. Free the old nodes of every tree that is rebuilt from scratch. These
     // blocks must be in the new free tree, so do this before building it.
     for id in [TREE_CHECKSUM, TREE_FREE, TREE_REFCOUNT, TREE_ROOT] {
@@ -264,6 +305,17 @@ fn commit_inner<D: BlockDevice>(
         RootEntry {
             root: xattr.block,
             generation: xattr.generation,
+        }
+        .encode(&mut value);
+        root_entries.push((key[..kl].to_vec(), value.to_vec()));
+    }
+    if let Some(quota) = state.roots.quota {
+        let mut key = [0u8; ffs2_core::key::MAX_KEY_LEN];
+        let kl = make_root_key(TREE_QUOTA, &mut key)?;
+        let mut value = [0u8; ffs2_core::root::ROOT_VALUE_SIZE];
+        RootEntry {
+            root: quota.block,
+            generation: quota.generation,
         }
         .encode(&mut value);
         root_entries.push((key[..kl].to_vec(), value.to_vec()));

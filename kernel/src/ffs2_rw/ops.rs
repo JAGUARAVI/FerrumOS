@@ -169,10 +169,12 @@ impl Writer {
         if self.lookup(parent, hash, name).is_some() {
             return Err(WError::Exists);
         }
+        self.quota_check_inode(uid, gid)?;
         let ino = self.alloc_ino()?;
         let generation = self.commit_generation()?;
         let now = now_ns();
         let inode = new_inode_meta(S_IFREG | (mode & 0o7777), parent, generation, now, uid, gid);
+        self.quota_charge_inode(uid, gid)?;
         self.inodes.insert(ino, inode);
         self.touch_inode(ino);
         let key = DirKey::new(parent, hash, name);
@@ -207,9 +209,11 @@ impl Writer {
         if self.lookup(parent, hash, name).is_some() {
             return Err(WError::Exists);
         }
+        self.quota_check_inode(uid, gid)?;
         let ino = self.alloc_ino()?;
         let generation = self.commit_generation()?;
         let now = now_ns();
+        self.quota_charge_inode(uid, gid)?;
         self.inodes
             .insert(ino, dir_inode_meta(parent, generation, now, mode, uid, gid));
         self.touch_inode(ino);
@@ -595,12 +599,14 @@ impl Writer {
         };
         self.touch_inode(ino);
         if nlink == 0 {
+            let released = *self.inodes.get(&ino).ok_or(WError::Corrupt)?;
             self.free_all_extents(ino)?;
             let inode = self.inodes.get_mut(&ino).ok_or(WError::Corrupt)?;
             inline_clear(inode);
             drop_xattrs(self, ino);
             self.inodes.remove(&ino);
             self.release_ino(ino);
+            self.quota_release_inode(&released);
         } else if was_parent {
             if let Some(next) = self.other_parent(ino, parent) {
                 if let Some(inode) = self.inodes.get_mut(&ino) {
@@ -628,9 +634,11 @@ impl Writer {
         self.dirs.remove(&key);
         self.touch_dir(key);
         drop_xattrs(self, ino);
+        let released = *self.inodes.get(&ino).ok_or(WError::Corrupt)?;
         self.inodes.remove(&ino);
         self.touch_inode(ino);
         self.release_ino(ino);
+        self.quota_release_inode(&released);
         if let Some(p) = self.inodes.get_mut(&parent) {
             p.nlink = p.nlink.checked_sub(1).ok_or(WError::Corrupt)?;
             stamp(p, now);
@@ -830,6 +838,216 @@ impl Writer {
         }
         self.touch_inode(ino);
         Ok(())
+    }
+
+    /// Allocate unwritten extents covering `[offset, offset+len)` and grow the
+    /// file to at least the end of that range (mode 0).  Already-covered
+    /// blocks are left alone, so this never overlaps an existing extent.  The
+    /// inode `blocks` counter and the commit's free/refcount/checksum
+    /// accounting treat unwritten extents exactly like any other allocation.
+    pub fn fallocate<D: BlockDevice>(
+        &mut self,
+        _dev: &mut D,
+        ino: u64,
+        offset: u64,
+        len: u64,
+    ) -> WResult<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        let end = offset.checked_add(len).ok_or(WError::Invalid)?;
+        let inode = self.inode(ino)?;
+        if inode.is_dir() {
+            return Err(WError::IsDirectory);
+        }
+        if !inode.is_file() && !inode.is_symlink() {
+            return Err(WError::Unsupported);
+        }
+        if inode.inline_len > 0 {
+            // Promote inline content to an extent before adding unwritten
+            // blocks; an inline inode cannot also carry extents.
+            self.require_data_space(1)?;
+            self.grow_inline_to_extent(_dev, ino)?;
+        }
+        let start_block = offset / BLOCK_SIZE as u64;
+        let end_block = (end + BLOCK_SIZE as u64 - 1) / BLOCK_SIZE as u64;
+        let mut holes: Vec<(u64, u64)> = Vec::new();
+        let mut logical = start_block;
+        while logical < end_block {
+            if self.extent_at(ino, logical).is_some() {
+                logical += 1;
+                continue;
+            }
+            let run_start = logical;
+            while logical < end_block && self.extent_at(ino, logical).is_none() {
+                logical += 1;
+            }
+            holes.push((run_start, logical - run_start));
+        }
+        let need: u64 = holes.iter().map(|(_, n)| *n).sum();
+        self.require_data_space(need)?;
+        self.require_meta_space(96 + need / 64)?;
+        if self.extents.len().saturating_add(holes.len()) > super::MAX_EXTENTS {
+            return Err(WError::NoSpace);
+        }
+        self.quota_check_blocks(
+            self.inode(ino)?.uid,
+            self.inode(ino)?.gid,
+            need,
+        )?;
+        let old_blocks = self.inode(ino)?.blocks;
+        for (logical, n) in &holes {
+            let mut got = false;
+            for want in [*n, 1024, 256, 64, 16, 4, 1] {
+                let want = want.min(*n);
+                if want == 0 {
+                    continue;
+                }
+                match self.alloc_data_run(want) {
+                    Ok(run) => {
+                        self.insert_new_extent(ino, *logical, run, want as u32, EXTENT_UNWRITTEN, 0)?;
+                        got = true;
+                        break;
+                    }
+                    Err(WError::NoSpace) => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            if !got {
+                return Err(WError::NoSpace);
+            }
+        }
+        let new_size = core::cmp::max(self.inode(ino)?.size, end);
+        let blocks = self.recompute_blocks(ino);
+        let now = now_ns();
+        let inode = self.inodes.get_mut(&ino).ok_or(WError::Corrupt)?;
+        inline_clear(inode);
+        inode.size = new_size;
+        inode.blocks = blocks;
+        stamp(inode, now);
+        self.touch_inode(ino);
+        self.quota_adjust_blocks(ino, old_blocks)?;
+        Ok(())
+    }
+
+    /// Punch a hole: free every block the file maps inside `[offset, end)` and
+    /// drop the extents, so reads see zeroes and the space returns to the free
+    /// tree.  The file size never changes (Linux PUNCH_HOLE|KEEP_SIZE).
+    pub fn punch_hole<D: BlockDevice>(
+        &mut self,
+        _dev: &mut D,
+        ino: u64,
+        offset: u64,
+        len: u64,
+    ) -> WResult<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        let end = offset.checked_add(len).ok_or(WError::Invalid)?;
+        let inode = self.inode(ino)?;
+        if inode.is_dir() {
+            return Err(WError::IsDirectory);
+        }
+        if !inode.is_file() && !inode.is_symlink() {
+            return Err(WError::Unsupported);
+        }
+        let size = inode.size;
+        let end = core::cmp::min(end, size);
+        if offset >= end {
+            return Ok(());
+        }
+        if inode.inline_len > 0 {
+            // Inline content has no block mapping: zero the bytes in place.
+            let mut buf = inode.inline_data[..inode.inline_len as usize].to_vec();
+            let from = (offset as usize).min(buf.len());
+            let to = (end as usize).min(buf.len());
+            buf[from..to].fill(0);
+            let now = now_ns();
+            let inode = self.inodes.get_mut(&ino).ok_or(WError::Corrupt)?;
+            set_inline(inode, &buf)?;
+            stamp(inode, now);
+            self.touch_inode(ino);
+            return Ok(());
+        }
+        let old_blocks = inode.blocks;
+        let start_block = offset / BLOCK_SIZE as u64;
+        let end_block = (end + BLOCK_SIZE as u64 - 1) / BLOCK_SIZE as u64;
+        // A partial edge block must keep its surviving bytes: rewrite the two
+        // edges as fresh written blocks, then drop whole interior blocks.
+        let mut edges: Vec<(u64, Block, u32)> = Vec::new();
+        let mut first_whole = start_block;
+        let mut last_whole = end_block;
+        if offset % BLOCK_SIZE as u64 != 0 {
+            let old = self.read_block_contents_from(_dev, ino, start_block)?;
+            let mut block = old;
+            let from = (offset % BLOCK_SIZE as u64) as usize;
+            let to = if end < (start_block + 1) * BLOCK_SIZE as u64 {
+                (end % BLOCK_SIZE as u64) as usize
+            } else {
+                BLOCK_SIZE
+            };
+            block[from..to].fill(0);
+            let crc = crc32c_seeded(self.seed(), &block);
+            edges.push((start_block, block, crc));
+            first_whole = start_block + 1;
+        }
+        if end % BLOCK_SIZE as u64 != 0 && end_block > first_whole {
+            let last = end_block - 1;
+            let old = self.read_block_contents_from(_dev, ino, last)?;
+            let mut block = old;
+            let to = (end % BLOCK_SIZE as u64) as usize;
+            block[..to].fill(0);
+            let crc = crc32c_seeded(self.seed(), &block);
+            edges.push((last, block, crc));
+            last_whole = last;
+        }
+        // Replace the edge blocks (allocating fresh written blocks) before the
+        // interior range is cleared, so a partial punch is still COW-safe.
+        for (logical, block, crc) in &edges {
+            self.clear_range(ino, *logical, *logical + 1)?;
+            let phys = self.alloc_data_run(1)?;
+            write_block(_dev, phys, block).map_err(|_| WError::Io)?;
+            self.set_checksum(phys, *crc);
+            self.insert_new_extent(ino, *logical, phys, 1, 0, *crc)?;
+        }
+        if first_whole < last_whole {
+            self.clear_range(ino, first_whole, last_whole)?;
+        }
+        let blocks = self.recompute_blocks(ino);
+        let now = now_ns();
+        let inode = self.inodes.get_mut(&ino).ok_or(WError::Corrupt)?;
+        inode.blocks = blocks;
+        stamp(inode, now);
+        self.touch_inode(ino);
+        self.quota_adjust_blocks(ino, old_blocks)?;
+        Ok(())
+    }
+
+    /// Read one logical block from the writer's staging maps (unwritten
+    /// extents read as zeros).  Unlike `read_block_contents`, an absent mapping
+    /// is a zero block rather than an error.
+    fn read_block_contents_from<D: BlockDevice>(
+        &mut self,
+        dev: &mut D,
+        ino: u64,
+        logical: u64,
+    ) -> WResult<Block> {
+        let mut block: Block = [0u8; BLOCK_SIZE];
+        if let Some((start, ext)) = self.extent_span_at(ino, logical) {
+            if ext.flags & EXTENT_UNWRITTEN == 0 {
+                let physical = ext.physical + (logical - start);
+                read_block(dev, physical, &mut block).map_err(|_| WError::Io)?;
+                let stored = self
+                    .checksums
+                    .get(&physical)
+                    .copied()
+                    .ok_or(WError::Corrupt)?;
+                if crc32c_seeded(self.seed(), &block) != stored {
+                    return Err(WError::Corrupt);
+                }
+            }
+        }
+        Ok(block)
     }
 
     /// Reserve the data blocks of a swap file as one contiguous-by-extent

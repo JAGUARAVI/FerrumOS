@@ -84,6 +84,8 @@ pub struct TreeRoots {
     pub xattr: Option<TreeRoot>,
     /// Tree 8 is present only when the volume has at least one snapshot.
     pub snapshot: Option<TreeRoot>,
+    /// Tree 10 is present only when the volume has at least one quota record.
+    pub quota: Option<TreeRoot>,
 }
 
 impl TreeRoots {
@@ -97,6 +99,7 @@ impl TreeRoots {
             crate::key::TREE_REFCOUNT => Some(self.refcount),
             crate::key::TREE_XATTR => self.xattr,
             crate::key::TREE_SNAPSHOT => self.snapshot,
+            crate::key::TREE_QUOTA => self.quota,
             _ => None,
         }
     }
@@ -352,6 +355,37 @@ pub fn load_tree_roots<D: BlockDevice>(
         None
     };
 
+    // Tree 10 (quotas) is optional.  Like tree 4 it is discovered from the
+    // root tree, so a pre-quota kernel refuses the id instead of treating
+    // quota blocks as free space.  Records are 64 bytes; the tree carries
+    // no other metadata.
+    let quota = if let Some(e) = entries[crate::key::TREE_QUOTA as usize] {
+        if e.root < LOW_RESERVED_BLOCKS || e.root >= sb.total_blocks - BACKUP_RESERVE_BLOCKS {
+            return Err(Error::OutOfRange {
+                what: "quota tree root block",
+                value: e.root,
+                limit: sb.total_blocks - BACKUP_RESERVE_BLOCKS,
+            });
+        }
+        read_block(dev, e.root, &mut buf)?;
+        let node = NodeView::parse_seeded(&buf, crate::key::TREE_QUOTA, sb.checksum_seed)?;
+        if node.owner() != 0 {
+            return Err(Error::Corrupt("quota tree node owner is not 0"));
+        }
+        if node.level() > MAX_TREE_DEPTH {
+            return Err(Error::TreeTooDeep);
+        }
+        if node.generation() != e.generation {
+            return Err(Error::Corrupt("quota root entry generation does not match root node"));
+        }
+        if node.generation() > sb.generation {
+            return Err(Error::Corrupt("quota tree generation is newer than the superblock"));
+        }
+        Some(TreeRoot::new(e.root, node.level(), e.generation))
+    } else {
+        None
+    };
+
     // Unsupported trees in the root tree are refused rather than ignored.
     for id in 0..entries.len() {
         if seen[id]
@@ -359,6 +393,7 @@ pub fn load_tree_roots<D: BlockDevice>(
             && id != TREE_ROOT as usize
             && id != crate::key::TREE_XATTR as usize
             && id != crate::key::TREE_SNAPSHOT as usize
+            && id != crate::key::TREE_QUOTA as usize
         {
             return Err(Error::Unsupported("tree id present in the root tree"));
         }
@@ -374,6 +409,7 @@ pub fn load_tree_roots<D: BlockDevice>(
             refcount: roots[crate::key::TREE_REFCOUNT as usize],
             xattr,
             snapshot,
+            quota,
         },
         root_tree,
     ))

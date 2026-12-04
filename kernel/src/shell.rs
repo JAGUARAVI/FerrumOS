@@ -582,6 +582,7 @@ fn execute(text: &str) {
         "ffs2trunc" => ffs2_trunc_cmd(n, &args),
         "ffs2stat" => ffs2_stat_cmd(n, &args),
         "ffs2snap" => ffs2_snapshot_cmd(n, &args),
+        "fsquota" => fsquota_cmd(n, &args),
         "ffs2crash" => ffs2_crash_cmd(n, &args),
         "umount" | "unmount" => {
             if n > 1 {
@@ -1890,6 +1891,180 @@ fn ffs2_stat_cmd(n: usize, args: &[&str; 16]) {
             )
         }
         None => crate::kprintln!("ffs2stat: {} is not an FFS2 mount", point),
+    }
+}
+
+/// `fsquota` — FFS2 per-uid/gid block+inode quota records (tree 10).
+///
+///     fsquota list <mount>                 persisted records + live usage
+///     fsquota get <mount> <user|group|project> <id>
+///     fsquota set <mount> <user|group|project> <id> [soft-bytes] [hard-bytes] \
+///                 [soft-inodes] [hard-inodes]
+///     fsquota remove <mount> <user|group|project> <id>
+///     fsquota sync <mount>                 recompute usage from the inode tree
+///
+/// Limits accept K/M/G suffixes; 0 means unlimited.  Usage is printed in
+/// 4 KiB blocks and inodes because that is what the inode tree records.
+fn fsquota_kind(name: &str) -> Option<u8> {
+    match name {
+        "user" | "u" => Some(0),
+        "group" | "g" => Some(1),
+        "project" | "p" => Some(2),
+        _ => None,
+    }
+}
+
+fn fsquota_kind_name(kind: u8) -> &'static str {
+    match kind {
+        0 => "user",
+        1 => "group",
+        2 => "project",
+        _ => "?",
+    }
+}
+
+/// Parse a byte/inode count with an optional K/M/G suffix.  Returns `None` for
+/// a malformed value so the command can print a usage error instead of
+/// silently using zero (which means unlimited).
+fn fsquota_size(text: &str) -> Option<u64> {
+    let (digits, mul) = match text.as_bytes().last().copied() {
+        Some(b'k') | Some(b'K') => (&text[..text.len() - 1], 1024u64),
+        Some(b'm') | Some(b'M') => (&text[..text.len() - 1], 1024 * 1024),
+        Some(b'g') | Some(b'G') => (&text[..text.len() - 1], 1024 * 1024 * 1024),
+        _ => (text, 1),
+    };
+    let value: u64 = digits.parse().ok()?;
+    value.checked_mul(mul)
+}
+
+fn fsquota_cmd(n: usize, args: &[&str; 16]) {
+    if n < 3 {
+        crate::kprintln!(
+            "usage: fsquota list|sync <mount> | get|remove <mount> <user|group|project> <id>"
+        );
+        crate::kprintln!(
+            "       fsquota set <mount> <kind> <id> [soft-bytes] [hard-bytes] [soft-inodes] [hard-inodes]"
+        );
+        return;
+    }
+    let op = args[1];
+    let point = args[2];
+    let Some(mount) = crate::mount::find(point) else {
+        crate::kprintln!("fsquota: {} is not a mount point", point);
+        return;
+    };
+    match op {
+        "list" => {
+            crate::kprintln!("KIND     ID       USED-BLOCKS  USED-INODES  SOFT-BYTES  HARD-BYTES  SOFT-INODES  HARD-INODES");
+            let mut rows = 0usize;
+            match crate::mount::ffs2_quota_list(mount, |kind, id, rec, blocks, inodes| {
+                crate::kprintln!(
+                    "{:<8} {:<8} {:<12} {:<12} {:<11} {:<11} {:<12} {}",
+                    fsquota_kind_name(kind),
+                    id,
+                    blocks,
+                    inodes,
+                    rec.soft_bytes,
+                    rec.hard_bytes,
+                    rec.soft_inodes,
+                    rec.hard_inodes
+                );
+                rows += 1;
+            }) {
+                Ok(_) => crate::kprintln!("fsquota: {} record(s) on {}", rows, point),
+                Err(e) => crate::kprintln!("fsquota: list failed: {:?}", e),
+            }
+        }
+        "get" => {
+            if n < 5 {
+                crate::kprintln!("usage: fsquota get <mount> <user|group|project> <id>");
+                return;
+            }
+            let Some(kind) = fsquota_kind(args[3]) else {
+                crate::kprintln!("fsquota: unknown kind '{}'", args[3]);
+                return;
+            };
+            let Ok(id) = args[4].parse::<u64>() else {
+                crate::kprintln!("fsquota: bad id '{}'", args[4]);
+                return;
+            };
+            match crate::mount::ffs2_quota_usage(mount, kind, id) {
+                Ok((blocks, inodes)) => {
+                    crate::kprintln!(
+                        "{} {}: used={} blocks ({} inodes)",
+                        fsquota_kind_name(kind),
+                        id,
+                        blocks,
+                        inodes
+                    );
+                }
+                Err(e) => crate::kprintln!("fsquota: get failed: {:?}", e),
+            }
+        }
+        "set" => {
+            if n < 5 {
+                crate::kprintln!(
+                    "usage: fsquota set <mount> <user|group|project> <id> [soft-bytes] [hard-bytes] [soft-inodes] [hard-inodes]"
+                );
+                return;
+            }
+            let Some(kind) = fsquota_kind(args[3]) else {
+                crate::kprintln!("fsquota: unknown kind '{}'", args[3]);
+                return;
+            };
+            let Ok(id) = args[4].parse::<u64>() else {
+                crate::kprintln!("fsquota: bad id '{}'", args[4]);
+                return;
+            };
+            let mut sizes = [0u64; 4];
+            for i in 0..4 {
+                if n > 5 + i {
+                    match fsquota_size(args[5 + i]) {
+                        Some(v) => sizes[i] = v,
+                        None => {
+                            crate::kprintln!("fsquota: bad limit '{}'", args[5 + i]);
+                            return;
+                        }
+                    }
+                }
+            }
+            match crate::mount::ffs2_quota_set(mount, kind, id, sizes[0], sizes[1], sizes[2], sizes[3])
+            {
+                Ok(()) => crate::kprintln!(
+                    "fsquota: {} {} soft={}B/{}i hard={}B/{}i",
+                    fsquota_kind_name(kind),
+                    id,
+                    sizes[0],
+                    sizes[2],
+                    sizes[1],
+                    sizes[3]
+                ),
+                Err(e) => crate::kprintln!("fsquota: set failed: {:?}", e),
+            }
+        }
+        "remove" | "del" => {
+            if n < 5 {
+                crate::kprintln!("usage: fsquota remove <mount> <kind> <id>");
+                return;
+            }
+            let Some(kind) = fsquota_kind(args[3]) else {
+                crate::kprintln!("fsquota: unknown kind '{}'", args[3]);
+                return;
+            };
+            let Ok(id) = args[4].parse::<u64>() else {
+                crate::kprintln!("fsquota: bad id '{}'", args[4]);
+                return;
+            };
+            match crate::mount::ffs2_quota_remove(mount, kind, id) {
+                Ok(()) => crate::kprintln!("fsquota: removed {} {}", fsquota_kind_name(kind), id),
+                Err(e) => crate::kprintln!("fsquota: remove failed: {:?}", e),
+            }
+        }
+        "sync" => match crate::mount::ffs2_quota_sync(mount) {
+            Ok(changed) => crate::kprintln!("fsquota: {} record(s) updated on {}", changed, point),
+            Err(e) => crate::kprintln!("fsquota: sync failed: {:?}", e),
+        },
+        _ => crate::kprintln!("fsquota: unknown op '{}'", op),
     }
 }
 

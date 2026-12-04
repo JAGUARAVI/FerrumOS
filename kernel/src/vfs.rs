@@ -2979,6 +2979,70 @@ pub unsafe fn truncate_node_result(idx: u32, size: u64) -> Result<(), Error> {
     truncate_node_open_result(idx, size)
 }
 
+/// `fallocate` through an open writable file description on an FFS2 mount.
+///
+/// Only regular files backed by a real block filesystem can preallocate;
+/// memfs has no reserved-block concept beyond its heap buffer.  `keep_size`
+/// keeps the reported size but requires the range to be inside the file,
+/// because an FFS2 inode cannot describe allocated blocks past EOF.
+pub unsafe fn fallocate_node_open_result(
+    idx: u32,
+    offset: u64,
+    len: u64,
+    keep_size: bool,
+) -> Result<(), Error> {
+    if idx as usize >= NODES_CAP || !nodes_at![idx as usize].used {
+        return Err(Error::NotFound);
+    }
+    let (is_dir, dev, mount_id, file_id, is_symlink) = {
+        let n = &nodes_at![idx as usize];
+        (n.is_dir, n.dev, n.mount_id, n.file_id, n.is_symlink)
+    };
+    if is_dir {
+        return Err(Error::IsDirectory);
+    }
+    if dev != 0 {
+        return Err(Error::NoDevice);
+    }
+    if is_symlink {
+        return Err(Error::Unsupported);
+    }
+    if mount_id == 0 {
+        return Err(Error::Unsupported);
+    }
+    mount_writable(idx)?;
+    mount::fallocate_file(mount_id, file_id, offset, len, keep_size)
+}
+
+/// `fallocate(PUNCH_HOLE|KEEP_SIZE)` through an open writable description.
+pub unsafe fn punch_hole_node_open_result(
+    idx: u32,
+    offset: u64,
+    len: u64,
+) -> Result<(), Error> {
+    if idx as usize >= NODES_CAP || !nodes_at![idx as usize].used {
+        return Err(Error::NotFound);
+    }
+    let (is_dir, dev, mount_id, file_id, is_symlink) = {
+        let n = &nodes_at![idx as usize];
+        (n.is_dir, n.dev, n.mount_id, n.file_id, n.is_symlink)
+    };
+    if is_dir {
+        return Err(Error::IsDirectory);
+    }
+    if dev != 0 {
+        return Err(Error::NoDevice);
+    }
+    if is_symlink {
+        return Err(Error::Unsupported);
+    }
+    if mount_id == 0 {
+        return Err(Error::Unsupported);
+    }
+    mount_writable(idx)?;
+    mount::punch_hole_file(mount_id, file_id, offset, len)
+}
+
 /// Truncate through an already-open writable file description.
 ///
 /// POSIX/Linux authorize `ftruncate(2)` from the open file description's

@@ -10739,12 +10739,15 @@ unsafe fn falloc_collapse(
 
 /// fallocate(fd, mode, offset, len).
 ///
-/// Supported on FFS2 and memfds: mode 0 (sparse grow, never shrink),
-/// PUNCH_HOLE|KEEP_SIZE, ZERO_RANGE (with or without KEEP_SIZE) and
-/// COLLAPSE_RANGE.  `KEEP_SIZE` alone needs real preallocation and returns
-/// EOPNOTSUPP; INSERT_RANGE/UNSHARE_RANGE and unknown mode bits are
-/// EOPNOTSUPP.  PUNCH_HOLE/ZERO_RANGE zero the bytes through the write path;
-/// they do not promise sparse block deallocation.
+/// On FFS2 this is a real allocation operation: mode 0 allocates unwritten
+/// extents covering the range and grows the size to `offset+len`, and
+/// PUNCH_HOLE|KEEP_SIZE releases the mapped blocks and leaves a sparse hole
+/// (the file size never changes).  KEEP_SIZE alone is a real preallocation
+/// inside EOF (an FFS2 inode cannot describe blocks past its size, so a range
+/// beyond EOF is EOPNOTSUPP).  Memfds keep the content-operation semantics
+/// (zero through the write path).  ZERO_RANGE and COLLAPSE_RANGE are
+/// content operations on both.  INSERT_RANGE/UNSHARE_RANGE and unknown bits
+/// are EOPNOTSUPP.
 fn sys_fallocate(r: &LinuxRegs) -> i64 {
     let mode = r.rsi as u32;
     let off = r.rdx;
@@ -10810,8 +10813,20 @@ fn sys_fallocate(r: &LinuxRegs) -> i64 {
         let ret = if collapse {
             falloc_collapse(open, off, len, size)
         } else if punch {
-            // PUNCH_HOLE|KEEP_SIZE never changes the file size.
-            falloc_zero(open, off.min(size), end.min(size))
+            // PUNCH_HOLE|KEEP_SIZE never changes the file size.  On a mounted
+            // FFS2 file this is a real sparse hole (blocks released); on a
+            // memfd there is no block mapping, so zero the bytes.
+            if kind == crate::pipe::FD_FILE {
+                match crate::vfs::punch_hole_node_open_result((*open).node, off, len) {
+                    Ok(()) => 0,
+                    Err(crate::mount::Error::Unsupported) => {
+                        falloc_zero(open, off.min(size), end.min(size))
+                    }
+                    Err(e) => crate::mount::errno(e),
+                }
+            } else {
+                falloc_zero(open, off.min(size), end.min(size))
+            }
         } else if zero_range {
             if !keep_size && end > size {
                 match falloc_truncate(open, end) {
@@ -10825,13 +10840,36 @@ fn sys_fallocate(r: &LinuxRegs) -> i64 {
                 falloc_zero(open, off.min(size), end.min(size))
             }
         } else if keep_size {
-            // KEEP_SIZE is a no-op success only when the range is already
-            // inside the file; growing the file without changing its size
-            // needs a real block reservation and stays EOPNOTSUPP.
-            if end <= size { 0 } else { EOPNOTSUPP as i64 }
+            // KEEP_SIZE alone: preallocate inside EOF.  On FFS2 this reserves
+            // unwritten extents without changing the size; memfds have no
+            // reservation concept beyond their buffer, so it is a no-op
+            // success inside the file and EOPNOTSUPP past it.
+            if kind == crate::pipe::FD_FILE {
+                match crate::vfs::fallocate_node_open_result((*open).node, off, len, true) {
+                    Ok(()) => 0,
+                    Err(crate::mount::Error::Unsupported) => {
+                        if end <= size { 0 } else { EOPNOTSUPP as i64 }
+                    }
+                    Err(e) => crate::mount::errno(e),
+                }
+            } else if end <= size {
+                0
+            } else {
+                EOPNOTSUPP as i64
+            }
         } else {
-            // Mode 0: grow sparsely, never shrink an existing file.
-            if end <= size {
+            // Mode 0: allocate unwritten extents and grow to the range end.
+            if kind == crate::pipe::FD_FILE {
+                match crate::vfs::fallocate_node_open_result((*open).node, off, len, false) {
+                    Ok(()) => 0,
+                    Err(crate::mount::Error::Unsupported) => {
+                        // memfs/file systems without preallocation keep the
+                        // sparse-grow fallback.
+                        if end <= size { 0 } else { falloc_truncate(open, end) }
+                    }
+                    Err(e) => crate::mount::errno(e),
+                }
+            } else if end <= size {
                 0
             } else {
                 falloc_truncate(open, end)
