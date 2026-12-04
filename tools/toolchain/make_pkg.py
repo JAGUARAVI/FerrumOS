@@ -176,9 +176,11 @@ def stage_base(work, repo):
     for name in ("hello.c", "c11.c", "cxx17.cpp", "cxx_threads.cpp", "llvm.c",
                  "hello.py", "hello.js", "hello.rs", "rust_std.rs",
                  "pyprobe.py", "pyembed.c", "nodeprobe.js", "pyext.c",
-                 "nodeaddon.c", "native_hello.c", "native_tls.c"):
+                 "nodeaddon.c", "native_hello.c", "native_tls.c",
+                 "staticprobe.cpp", "pyrepl.py", "nodehttp.js", "repl.sh"):
         p = os.path.join(stage, "tc", "src", name)
-        entries.append((p, f"tc/src/{name}", 0o644))
+        mode = 0o755 if name.endswith(".sh") else 0o644
+        entries.append((p, f"tc/src/{name}", mode))
     entries.sort(key=lambda e: e[1])
     if len(entries) > 500:
         raise SystemExit(f"toolchain: base package has {len(entries)} files "

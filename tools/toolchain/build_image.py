@@ -482,8 +482,29 @@ def stage_tree():
              os.path.join(slib, name), 0o644)
     gcc_dir = "/usr/lib/gcc/x86_64-linux-gnu/13"
     for name in ("crtbeginS.o", "crtendS.o", "crtbegin.o", "crtend.o",
-                 "libgcc.a", "libgcc_eh.a"):
+                 "crtbeginT.o", "libgcc.a", "libgcc_eh.a"):
         copy(os.path.join(gcc_dir, name), os.path.join(slib, name), 0o644)
+    # Fully static deployment.  `-static` takes a different start/end object
+    # (crtbeginT.o) and every default library has to exist as an archive:
+    # a guest-built binary must not silently fall back to a DSO, and a system
+    # image without /disk/lib must still run it.  libstdc++.a lives in the
+    # GCC tree; libc/libm/libpthread/libdl/librt/libutil/libc_nonshared and
+    # libresolv/libmvec come from glibc.  They add ~13 MiB.
+    STATIC_ARCHIVES = {
+        gcc_dir: ("libstdc++.a", "libsupc++.a", "crtbeginT.o"),
+        "/usr/lib/x86_64-linux-gnu": (
+            "libc.a", "libm.a", "libpthread.a", "libdl.a", "librt.a",
+            "libutil.a", "libc_nonshared.a", "libresolv.a", "libmvec.a",
+            "libcrypt.a"),
+    }
+    for base, names in STATIC_ARCHIVES.items():
+        for name in names:
+            p = os.path.join(base, name)
+            if not os.path.exists(p):
+                raise SystemExit(
+                    f"toolchain: missing static archive {p} "
+                    "(install libc6-dev/libstdc++-13-dev)")
+            copy(p, os.path.join(slib, name), 0o644)
     # Linker-visible names.  The real libraries are copied again under the
     # unversioned -l names because hostfs has no symlinks.
     for real, link in (("libc.so.6", "libc.so"), ("libm.so.6", "libm.so"),
@@ -652,9 +673,12 @@ def stage_tree():
     for name in ("hello.c", "c11.c", "cxx17.cpp", "llvm.c", "hello.py",
                  "hello.js", "hello.rs", "cprobe.c", "cxx_threads.cpp",
                  "rust_std.rs", "pyprobe.py", "pyembed.c", "nodeprobe.js",
-                 "pyext.c", "nodeaddon.c", "native_hello.c", "native_tls.c"):
+                 "pyext.c", "nodeaddon.c", "native_hello.c", "native_tls.c",
+                 "staticprobe.cpp", "pyrepl.py", "nodehttp.js"):
         copy(os.path.join(ROOT, "tests", "toolchain", name),
              os.path.join(src, name), 0o644)
+    copy(os.path.join(ROOT, "tests", "toolchain", "repl.sh"),
+         os.path.join(src, "repl.sh"), 0o755)
     outdir = os.path.join(STAGE, "tc", "out")
     os.makedirs(outdir, exist_ok=True)
     with open(os.path.join(outdir, ".keep"), "w") as fh:

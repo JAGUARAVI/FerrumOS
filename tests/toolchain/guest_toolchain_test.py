@@ -171,6 +171,29 @@ COMMANDS = [
     ("python",
      "linux /disk/bin/dash /disk/tc/wrap/python3 /disk/tc/src/hello.py",
      ["PYTHON 3.12.3 ", "PYTHON-OK True", "PYTHON-TIME "], 600),
+    ("python-repl",
+     "linux /disk/bin/dash /disk/tc/src/repl.sh",
+     ["Python 3.12.3", ">>> 42", "'ferrum'", ">>> 12", "[0, 1, 4, 9, 16]"],
+     900),
+    ("python-modules",
+     "linux /disk/bin/dash /disk/tc/wrap/python3 "
+     "/disk/tc/src/pyrepl.py --modules",
+     ["PYMOD python 3.12.3 ", "PYMOD-SSL context=client verify=required",
+      "PYMOD-SQLITE file=1 sum=42", "PYMOD-CODERS ",
+      "PYMOD-HTTP port=", "PYMOD-OK true", "PYMOD-SOCKET-OK loopback=1"],
+     1200),
+    ("static-cxx-compile",
+     "linux /disk/bin/dash /disk/tc/wrap/clang++ -std=c++17 -O2 -pthread "
+     "-static -o /disk/tc/out/staticprobe /disk/tc/src/staticprobe.cpp",
+     [], 1800),
+    ("static-cxx-run",
+     "linux /disk/tc/out/staticprobe",
+     ["STATIC counts=3 sorted=13579 doubled=abab twice=42 "
+      "caught=static-boom rtti=yes balance=4200 thread=5050 total=5050",
+      "STATIC OK"], 600),
+    ("static-readelf",
+     "linux /disk/tc/binutils/bin/readelf -d /disk/tc/out/staticprobe",
+     ["There is no dynamic section in this file"], 600),
     ("pyprobe",
      "linux /disk/bin/dash /disk/tc/wrap/python3 /disk/tc/src/pyprobe.py",
      ["PYTHON 3.12.3 linux", "PYTHON-EXT ", "PYTHON-NATIVE-BUILD ",
@@ -182,6 +205,12 @@ COMMANDS = [
      "linux /disk/bin/dash /disk/tc/wrap/node /disk/tc/src/nodeprobe.js",
      ["NODE v18.19.1 linux", "NODE-ADDON ", "NODE-NATIVE-BUILD ",
       "NODE-OK true"], 1200),
+    ("node-http",
+     "linux /disk/bin/dash /disk/tc/wrap/node "
+     "/disk/tc/src/nodehttp.js",
+     ["NODEHTTP v18.19.1 linux", "NODETIMER order=",
+      "NODEHTTP port=", "NODEHTTP-SERVER requests=2",
+      "NODEHTTP-FS ok=1", "NODEHTTP-OK true"], 1800),
     ("rust-compile",
      "linux /disk/bin/dash /disk/tc/wrap/rustc --edition=2021 -O "
      "-o /disk/tc/out/rusthello /disk/tc/src/hello.rs",
@@ -326,7 +355,8 @@ def prepare_images(a):
     for name in ("hello.c", "cxx17.cpp", "llvm.c", "hello.py", "hello.js",
                  "hello.rs", "cprobe.c", "cxx_threads.cpp", "rust_std.rs",
                  "pyprobe.py", "nodeprobe.js", "pyext.c", "nodeaddon.c",
-                 "native_hello.c", "native_tls.c", "native_hello.rs"):
+                 "native_hello.c", "native_tls.c", "native_hello.rs",
+                 "staticprobe.cpp", "pyrepl.py", "nodehttp.js", "repl.sh"):
         watch.append(os.path.join(HERE, name))
     present = all(os.path.exists(p) for p in (IMAGE, FS_IMG, NODE_IMG))
     stale = not present
