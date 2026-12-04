@@ -649,6 +649,38 @@ static void test_pty(void) {
     struct pollfd pf = {.fd = m, .events = POLLIN, .revents = 0};
     check(poll(&pf, 1, 0) == 0, "PTY-ECHO-OFF-NO-ECHO");
 
+    /* Packet mode (TIOCPKT): VTE, xterm and tmux set it on the master and
+     * then expect every master read to begin with a status byte.  Before
+     * this was implemented openpty() in xfce4-terminal failed with ENOTTY
+     * ("Failed to open PTY: Inappropriate ioctl for device"). */
+    int pkt = 1;
+    check(ioctl(m, TIOCPKT, &pkt) == 0, "PTY-PKT-SET");
+    int pkt_off = 0;
+    check(ioctl(m, TIOCPKT, &pkt_off) == 0, "PTY-PKT-CLEAR");
+    check(ioctl(m, TIOCPKT, &pkt) == 0, "PTY-PKT-REENABLE");
+    /* Drain the TIOCPKT_IOCTL announcement Linux emits on enable. */
+    memset(buf, 0, sizeof buf);
+    r = read(m, buf, sizeof buf);
+    check(r == 1 && (buf[0] & TIOCPKT_IOCTL) != 0, "PTY-PKT-IOCTL-EVENT");
+    /* Slave output arrives as STATUS|data. */
+    check(write(s, "pkt", 3) == 3, "PTY-PKT-SLAVE-WRITE");
+    memset(buf, 0, sizeof buf);
+    r = read(m, buf, sizeof buf);
+    check(r >= 4 && buf[0] == TIOCPKT_DATA && memcmp(buf + 1, "pkt", 3) == 0,
+          "PTY-PKT-DATA-PREFIX");
+    /* A flush is reported as a status event, not as data. */
+    check(ioctl(s, TCFLSH, TCOFLUSH) == 0, "PTY-PKT-FLUSH");
+    memset(buf, 0, sizeof buf);
+    r = read(m, buf, sizeof buf);
+    check(r == 1 && (buf[0] & TIOCPKT_FLUSHWRITE) != 0, "PTY-PKT-FLUSH-EVENT");
+    pkt_off = 0;
+    check(ioctl(m, TIOCPKT, &pkt_off) == 0, "PTY-PKT-DISABLE");
+    check(write(s, "plain", 5) == 5, "PTY-PKT-PLAIN-WRITE");
+    memset(buf, 0, sizeof buf);
+    r = read(m, buf, sizeof buf);
+    check(r == 5 && memcmp(buf, "plain", 5) == 0, "PTY-PKT-DISABLED-PLAIN");
+
+
     // Non-canonical mode: one byte is readable immediately.
     t.c_lflag &= ~ICANON;
     check(tcsetattr(s, TCSANOW, &t) == 0, "PTY-RAW-TCSETS");
