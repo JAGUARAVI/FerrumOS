@@ -260,6 +260,11 @@ pub struct StatInfo {
     pub atime: u64,
     pub mtime: u64,
     pub ctime: u64,
+    /// Birth/creation time in seconds, or 0 when the filesystem does not
+    /// record one.  FFS2 stores `btime_ns` per inode, so `statx` can advertise
+    /// `STATX_BTIME` instead of leaving `stx_btime` a permanent zero.  FAT32,
+    /// memfs, ext4 (kernel read path), exFAT and NTFS report 0 here.
+    pub btime: u64,
     pub mode: u16,
     pub uid: u32,
     pub gid: u32,
@@ -1890,6 +1895,7 @@ pub fn stat(mount: u8, id: u64) -> Result<StatInfo, Error> {
                     atime: mtime,
                     mtime,
                     ctime: mtime,
+                    btime: 0,
                     mode: if e.is_dir() { 0o040755 } else { 0o100644 },
                     uid: 0,
                     gid: 0,
@@ -1907,6 +1913,9 @@ pub fn stat(mount: u8, id: u64) -> Result<StatInfo, Error> {
                     atime: fs2_mtime_secs(st.atime_ns),
                     mtime: fs2_mtime_secs(st.mtime_ns),
                     ctime: fs2_mtime_secs(st.ctime_ns),
+                    // FFS2 is the one format that records a real birth time;
+                    // statx advertises STATX_BTIME only when this is nonzero.
+                    btime: fs2_mtime_secs(st.btime_ns),
                     mode: st.mode as u16,
                     uid: st.uid,
                     gid: st.gid,
@@ -1925,6 +1934,7 @@ pub fn stat(mount: u8, id: u64) -> Result<StatInfo, Error> {
                     atime: st.atime as u64,
                     mtime: st.mtime as u64,
                     ctime: st.ctime as u64,
+                    btime: 0,
                     // The on-disk mode is the full st_mode already; the VFS
                     // keeps only the permission bits in its own node cache.
                     mode: st.mode,
@@ -1944,6 +1954,7 @@ pub fn stat(mount: u8, id: u64) -> Result<StatInfo, Error> {
                     atime: exfat::entry_atime(&e),
                     mtime: exfat::entry_mtime(&e),
                     ctime: exfat::entry_ctime(&e),
+                    btime: 0,
                     mode: if e.is_dir() { 0o040755 } else { 0o100644 },
                     uid: 0,
                     gid: 0,
@@ -1962,6 +1973,7 @@ pub fn stat(mount: u8, id: u64) -> Result<StatInfo, Error> {
                     atime: st.atime,
                     mtime: st.mtime,
                     ctime: st.ctime,
+                    btime: 0,
                     mode: st.mode,
                     uid: st.uid,
                     gid: st.gid,
