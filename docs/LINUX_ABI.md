@@ -654,7 +654,11 @@ leaders plus `self`/`thread-self`. Resolved paths include:
 * `/proc/<pid>/ns/{mnt,uts,pid,ipc}` readlink targets and openable namespace handles (the same
   handles `setns` consumes).
 
-`/proc/self/cgroup` is empty because no cgroup hierarchy exists (Linux `CONFIG_CGROUPS=n`). There
+`/proc/self/cgroup` is empty because no cgroup hierarchy exists (Linux `CONFIG_CGROUPS=n`
+semantics). `/sys/fs/cgroup` is present as the cgroup-v2 mount point with an empty
+`cgroup.controllers` (no controller is implemented, so none is advertised) and a `cgroup.procs`
+that lists the live thread-group leaders, which is the truthful membership of a single root group.
+There is no writable cgroup tree, controller or nested group. There
 is no `/proc/kcore`, `pagemap`, `numa_maps`, `sched` debug tree, cgroup tree or
 per-PID-namespace `/proc`; those paths return `ENOENT`. `/proc/<pid>/auxv` is the real initial
 `AT_*` vector (including `AT_PHDR`/`AT_RANDOM`/`AT_EXECFN` and `AT_NULL`) copied from the target's
@@ -699,16 +703,28 @@ heap object is created per open and the path parser is capped at 256 bytes. `VmS
 tracked VMA lengths; `VmRSS` is a present-user-page walk; `VmHWM` is the sampled high-water mark
 and `VmPeak` a sampled lower bound that is never below the current size. `RssAnon`/`RssFile`/
 `RssShmem` are a live per-VMA page-table walk (the vDSO page is counted as file-backed), and
-`VmData`/`VmStk`/`VmExe`/`VmLib`/`VmPTE` come from the VMA table and page-table walk. The ELF
+`VmData`/`VmStk`/`VmExe`/`VmLib`/`VmPTE` come from the VMA table and page-table walk. `status`
+reports one `NStgid`/`NSpid`/`NSpgid`/`NSsid` column per PID namespace the task belongs to
+(`<local>` in the initial namespace, `<local>\t<initial>` inside one), `FDSize` as the capacity of
+the live descriptor table rounded to the 64-slot allocation chunk (0 once the table is gone),
+`THP_enabled` as 0 because no huge page is ever mapped, and `HugetlbPages`/`CoreDumping` as the
+real zero/disabled state. The ELF
 loader is eager, so a static executable's segments are anonymous VMAs and `/proc/<pid>/maps` has
 no file path for the main image; dynamic libraries and the vDSO remain file-backed, and
 `/proc/<pid>/exe` still reports the exec path. `SigBlk`, `SigIgn` and `SigCgt` are the live signal
 masks; `SigQ` is the pending-bit count over the `RLIMIT_SIGPENDING` soft limit. `Cpus_allowed` is the task's real pin mask. `smaps` emits per-VMA
 `Size`/`Rss`/`Anonymous` and permission-derived `Private_*`; `Pss` equals `Rss` for private
 mappings and is 0 for shared mappings because there is no reverse map to divide a shared frame.
-`/proc/<pid>/stat` emits all 52 proc(5) fields: real pid/ppid/pgrp/session, fault and CPU counters,
-nice/priority, thread count, starttime, vsize/rss/rsslim, code/data/stack/brk ranges, pending/
-blocked/ignored/caught masks, exit signal, processor and scheduler policy, and the live exit code.
+`smaps_rollup` uses Linux's rollup schema: an address-range header labelled `[rollup]` followed by
+`Rss`/`Pss`/`Pss_Dirty`/`Pss_Anon`/`Pss_File`/`Pss_Shmem`, the `Shared_*`/`Private_*` split and the
+zero-valued huge-page/KSM rows, and every value is the exact sum of the per-VMA `smaps` rows for
+the same key (the gate asserts that equality, including `Pss = Pss_Anon + Pss_File + Pss_Shmem`).
+A task with no user mappings gets an empty rollup, as in Linux.
+`/proc/<pid>/stat` emits all 52 proc(5) fields: real pid/ppid/pgrp/session, the controlling
+terminal's device number and foreground process group (`tty_nr`/`tpgid`, `0 -1` for a session with
+no terminal like Linux), task and reaped-child fault counters, CPU counters, nice/priority, thread
+count, starttime, vsize/rss/rsslim, code/data/stack/brk ranges, pending/blocked/ignored/caught
+masks, exit signal, processor and scheduler policy, and the live exit code.
 `rt_priority`, delay-accounting, guest time and `arg_start`/`env_start` are 0 because this kernel
 has no RT class, delay accounting, guest execution or saved argv/env addresses; they are not
 shifted onto other fields. `/proc/<pid>/statm` follows Linux `task_statm()`: size, resident,
@@ -733,7 +749,8 @@ page-cache pages, dirty pages, `pgpgin`/`pgpgout` from block sectors, and `pgfau
 summed from live task counters.
 
 `/proc/stat` has the aggregate `cpu` line, one `cpuN` line per online CPU from real per-CPU
-user/system/idle timer ticks, `intr` from the IRQ vector counters, `ctxt` from completed context
+user/system/idle timer ticks, where the system column excludes idle ticks in both the per-CPU and
+aggregate rows so the aggregate equals the sum of the `cpuN` rows, `intr` from the IRQ vector counters, `ctxt` from completed context
 switches, a fixed `btime`, a real fork counter in `processes`, and live `procs_running`/
 `procs_blocked`. `/proc/uptime` and `/proc/loadavg` are live; the three load averages are the
 scheduler's sampled decaying runnable averages.
@@ -781,6 +798,8 @@ These exist because Linux tools and Gecko read them rather than issuing netlink 
 | `/proc/net/protocols` | Per-protocol TCP/UDP/UNIX socket counts; size/memory/press columns are zero because those are not tracked. |
 | `/proc/net/sockstat`, `sockstat6` | Live socket-population counts from the same snapshots as the tcp/udp/unix tables, including IPv4 TIME_WAIT/orphan counts. `mem` and fragment rows are zero because socket memory and IP fragments are not accounted. |
 | `/proc/net/{netlink,packet,raw,raw6,igmp}` | The Linux header with no rows: user netlink, packet, raw and IGMP-group sockets are not exposed by this stack, so the tables are truthfully empty. |
+| `/proc/net/snmp` | Linux's `Ip:`/`Icmp:`/`IcmpMsg:`/`Tcp:`/`Udp:`/`UdpLite:` two-line counter tables with the standard column names in order. `InReceives`/`OutRequests` are the live interface packet totals plus fragment arrivals, `Icmp` echo counts come from the ICMP handler, `Tcp: CurrEstab` is the live ESTABLISHED population (the same rows `/proc/net/tcp` prints), and IPv4 fragments come from the fragmenter. Counters this stack does not maintain are reported as their real value; no segment/memory accounting is invented. |
+| `/proc/net/snmp6` | The `Ip6*`/`Icmp6*` counter rows the IPv6 path really maintains (`InReceives`/`OutRequests`/error/deliver and echo request/reply totals). Rows with no implementation are absent rather than printed as zero. |
 
 Every socket row's Inode column is the same synthetic per-endpoint inode published by
 `/proc/<pid>/fdinfo/<n>` and by the `socket:[...]` target of `/proc/<pid>/fd/<n>`, so `lsof`,
@@ -790,7 +809,8 @@ slot`; it is unique only among open endpoints and disappears when the slot is re
 because there is no address to publish. Socket owner uid and TCP retransmit/timer columns are 0
 because those values are not stored per socket; they are not copied from another row.
 
-Not implemented: `/proc/net/{udplite,snmp,ip_tables,...}`, writable `/proc/sys/net/*`, and the
+Not implemented: `/proc/net/{udplite,ip_tables,...}` (an empty `UdpLite` header row is still
+printed for column-compatible parsers), writable `/proc/sys/net/*`, and the
 namespace-scoped variants.  The per-task `/proc/<pid>/net/*` paths share the one network
 namespace; they are not a second table.
 
@@ -836,7 +856,9 @@ A synthetic, read-only sysfs exposes discovery paths, all generated from the liv
 owns the value:
 
 * `/sys/kernel/osrelease`, `/sys/kernel/version`, `/sys/kernel/hostname` and
-  `/sys/kernel/mm/transparent_hugepage/{enabled,defrag}` (`[never]`: no THP);
+  `/sys/kernel/mm/transparent_hugepage/{enabled,defrag,shmem_enabled,use_zero_page}` plus
+  `hugepages-2048kB/{nr_hugepages,size_kb}` (`[never]`/0: no THP and no huge-page pool, so the
+  per-size pool reports the real zero count and its 2048 KiB granule);
 * `/sys/class/net/<iface>/{address,addr_len,broadcast,carrier,carrier_changes,flags,operstate,
   ifindex,type,mtu,uevent}` and
   `statistics/{rx_bytes,rx_packets,rx_errors,rx_dropped,tx_bytes,tx_packets,tx_errors,tx_dropped,multicast}`;
@@ -864,13 +886,22 @@ owns the value:
   from the evdev driver's real id and capability bitmaps, which is how libinput/udev discover a
   device before opening `eventN`;
 * `/sys/block/<dev>/{size,dev,ro,uevent,stat,inflight,removable}` and
-  `/sys/block/<dev>/queue/{logical_block_size,hw_sector_size}`, plus
-  `/sys/devices/virtual/{net,block,drm,char}/...`.  `stat` is the same 11-column live counter set
-  as `/proc/diskstats` (real requests, 512-byte sectors, PIT service milliseconds, in-flight
-  reads/writes; merges are zero because there is no request queue).  `removable` is 1 only for USB
-  mass storage.  Attributes with no truthful backing (`rotational`, `scheduler`, `nr_requests`,
-  `physical_block_size`) return `ENOENT` rather than a fabricated zero;
-* `/sys/devices/system/cpu/{possible,present,online,offline,kernel_max,isolated,nohz_full}`,
+  `/sys/block/<dev>/queue/{logical_block_size,hw_sector_size,physical_block_size,min_io_size,
+  optimal_io_size,max_segments,max_sectors_kb,mq,nomerges,add_random,io_poll,dax,wbt_stable,
+  wbt_lat_usec}`, plus `/sys/devices/virtual/{net,block,drm,char}/...`.  `stat` is the same
+  11-column live counter set as `/proc/diskstats` (real requests, 512-byte sectors, PIT service
+  milliseconds, in-flight reads/writes; merges are zero because there is no request queue).
+  `physical_block_size` equals the logical size because the drivers do not parse a distinct
+  physical-sector field (the same fallback Linux uses), `min_io_size`/`optimal_io_size` are 0
+  because one extent per command needs no alignment, and the boolean queue flags report this
+  layer's real state (single queue, no merge, no polling/DAX/writeback-throttling) rather than a
+  Linux default.  `removable` is 1 only for USB mass storage.  Attributes that need a request
+  scheduler or tunables this kernel does not have (`rotational`, `scheduler`, `nr_requests`,
+  `rq_affinity`, ...) return `ENOENT` rather than a fabricated zero;
+* `/sys/devices/system/cpu/{possible,present,online,offline,kernel_max,isolated,nohz_full}`.
+  `possible` is the `MAX_CPUS` ceiling, `present` the enabled MADT entries (at least the BSP),
+  and `online` the CPUs the BP really brought up, so the three are distinct on a machine with
+  parked CPUs;
   `/sys/devices/system/cpu/cpuN/{online,uevent,topology/{core_id,physical_package_id,
   core_siblings,thread_siblings,core_cpus,core_cpus_list,core_siblings_list,
   thread_siblings_list},cache/indexM/...}`.  Core/package ids, sibling masks and the cache
@@ -883,6 +914,8 @@ owns the value:
   no battery, thermal zone, LED or hardware-monitor device that this kernel drives, and Linux
   registers those classes at boot so a driver can attach later; an empty class lets a consumer
   distinguish "no device" from "no such subsystem" without inventing a device;
+* `/sys/fs/cgroup` as the cgroup-v2 mount point (empty `cgroup.controllers`, `cgroup.procs`
+  listing the live thread-group leaders of the single root group).
 * `/sys/fs/{ferrumfs2,ffs2,fat32,ext4,devtmpfs,tmpfs}` directories.  `ferrumfs2` (and its short
   `ffs2` alias) exposes live `block_size`, `free_blocks`, `total_blocks` and `label` from the
   mounted FerrumFS2 instances; the other filesystem directories are empty because those drivers

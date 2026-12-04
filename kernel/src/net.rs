@@ -814,6 +814,9 @@ struct NetState {
     lo_tx_packets: u64,
     lo_tx_bytes: u64,
     icmp_replies: u64,
+    /// ICMPv4 echo requests answered.  `/proc/net/snmp` reports this as both
+    /// `InEchos` (the request arrived) and the `OutEchoReps` it produced.
+    icmp_requests: u64,
     icmp_seq: u16,
     icmp_last_ms: u32,
     /// Length and FNV-1a tag of the last echo reply payload.  `ping` checks
@@ -891,6 +894,7 @@ impl NetState {
             lo_tx_packets: 0,
             lo_tx_bytes: 0,
             icmp_replies: 0,
+            icmp_requests: 0,
             icmp_seq: 0,
             icmp_last_ms: 0,
             icmp_reply_len: 0,
@@ -2970,6 +2974,34 @@ pub fn frag_stats() -> FragStats {
     })
 }
 
+/// ICMPv4 counters for `/proc/net/snmp`.
+///
+/// * `in_echos` -- echo requests this stack received and answered (it is the
+///   reply path that makes them observable; there is no separate request
+///   counter).
+/// * `in_echo_reps` -- echo replies received (the `ping` path).
+/// * `out_echo_reps` -- replies this stack generated for the above requests.
+/// * `drops` -- ICMP messages dropped for truncation, checksum or size.
+/// * `out_msgs` -- total ICMP messages emitted (replies only today).
+#[derive(Clone, Copy)]
+pub struct IcmpCounters {
+    pub in_echos: u64,
+    pub in_echo_reps: u64,
+    pub out_echo_reps: u64,
+    pub out_msgs: u64,
+    pub drops: u64,
+}
+
+pub fn icmp_counters() -> IcmpCounters {
+    with_net(|n| IcmpCounters {
+        in_echos: n.icmp_requests,
+        in_echo_reps: n.icmp_replies,
+        out_echo_reps: n.icmp_requests,
+        out_msgs: n.icmp_requests,
+        drops: n.icmp_drops,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // IPv6 interface bring-up: link-local, RS/RA, SLAAC, DAD
 // ---------------------------------------------------------------------------
@@ -4095,6 +4127,10 @@ fn handle_icmp(n: &mut NetState, src: u32, data: &[u8]) {
             }
             let out = unsafe { &mut *core::ptr::addr_of_mut!(ICMP_OUT) };
             let len = data.len();
+            // One answered echo request.  Counting it before the send lets a
+            // failed transmit still show the request as received, which is
+            // what Linux's `InEchos` means (reception, not success).
+            n.icmp_requests = n.icmp_requests.saturating_add(1);
             out[..len].copy_from_slice(data);
             out[0] = 0;
             out[1] = 0;

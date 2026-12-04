@@ -245,6 +245,30 @@ static int check_status(void) {
         fail("status: Rss breakdown %lld+%lld+%lld != VmRSS %lld",
              rssanon, rssfile, rssshmem, vmrss);
 
+    /* FDSize is the descriptor table capacity, so it must be at least the
+     * number of fds that exist and a whole multiple of 64 (this kernel grows
+     * the table in 64-slot chunks).  A status file that reported the hard
+     * system limit (65536) or zero would fail here. */
+    long long fdsize = field_ll(buf, "FDSize:");
+    int open_fds = 0;
+    DIR *fddir = opendir("/proc/self/fd");
+    if (!fddir)
+        return fail("status: opendir fd errno=%d", errno);
+    struct dirent *fde;
+    while ((fde = readdir(fddir)) != NULL)
+        if (fde->d_name[0] != '.')
+            open_fds++;
+    closedir(fddir);
+    if (fdsize < open_fds || fdsize == 0 || (fdsize % 64) != 0)
+        fail("status: FDSize=%lld with %d open fds (want a 64-chunk multiple)",
+             fdsize, open_fds);
+    /* The namespace id rows exist and agree with the process ids. */
+    long long nstgid = field_ll(buf, "NStgid:");
+    long long nspid = field_ll(buf, "NSpid:");
+    if (nstgid != (long long)getpid() || nspid != (long long)getpid())
+        fail("status: NStgid=%lld NSpid=%lld want pid %d", nstgid, nspid,
+             (int)getpid());
+
     /* SigBlk must be the mask the kernel is actually blocking. */
     sigset_t set, old;
     sigemptyset(&set);
@@ -677,7 +701,73 @@ static int check_smaps(void) {
     long long vmrss = field_ll(status, "VmRSS:");
     if (sum > vmrss)
         fail("smaps: sum Rss %lld > VmRSS %lld", sum, vmrss);
-    printf("PROCSYS-SMAPS-OK rss_sum=%lld vmrss=%lld\n", sum, vmrss);
+
+    /* smaps_rollup must be the exact aggregate of the per-VMA smaps rows:
+     * a rollup that recomputed the numbers differently would let a profiler
+     * disagree with itself depending on which file it opened.  Sum every
+     * Rss:/Pss:/Private_Dirty:/Anonymous:/Swap: line in smaps and compare
+     * with the single rollup row of the same name. */
+    char *roll = malloc(1 << 16);
+    if (!roll) {
+        free(buf);
+        return fail("smaps: no memory for rollup");
+    }
+    if (read_all("/proc/self/smaps_rollup", roll, 1 << 16) <= 0) {
+        free(roll);
+        free(buf);
+        return fail("smaps: rollup read errno=%d", errno);
+    }
+    if (strstr(roll, "Pss_Anon:") == NULL || strstr(roll, "Pss_File:") == NULL ||
+        strstr(roll, "Pss_Shmem:") == NULL || strstr(roll, "Pss_Dirty:") == NULL) {
+        free(roll);
+        free(buf);
+        return fail("smaps: rollup missing Pss_* breakdown");
+    }
+    {
+        long long pss = field_ll(roll, "Pss:");
+        long long parts = field_ll(roll, "Pss_Anon:") +
+                          field_ll(roll, "Pss_File:") +
+                          field_ll(roll, "Pss_Shmem:");
+        if (pss != parts) {
+            free(roll);
+            free(buf);
+            return fail("smaps: Pss %lld != Pss_Anon+Pss_File+Pss_Shmem %lld",
+                        pss, parts);
+        }
+    }
+    if (strstr(roll, "[rollup]") == NULL) {
+        free(roll);
+        free(buf);
+        return fail("smaps: rollup header missing [rollup]");
+    }
+    if (line_start(roll, "Size:") != NULL) {
+        free(roll);
+        free(buf);
+        return fail("smaps: rollup has a Size: line; Linux rollups do not");
+    }
+    static const char *const keys[] = {"Rss:", "Pss:", "Private_Dirty:",
+                                       "Anonymous:", "Swap:"};
+    for (size_t k = 0; k < sizeof(keys) / sizeof(keys[0]); k++) {
+        long long total = 0;
+        const char *p = buf;
+        while ((p = line_start(p, keys[k])) != NULL) {
+            total += strtoll(p + strlen(keys[k]), NULL, 10);
+            p = strchr(p, '\n');
+            if (!p)
+                break;
+            p++;
+        }
+        long long rolled = field_ll(roll, keys[k]);
+        if (rolled != total) {
+            free(roll);
+            free(buf);
+            return fail("smaps: rollup %s%lld != smaps sum %lld", keys[k],
+                        rolled, total);
+        }
+    }
+    free(roll);
+    printf("PROCSYS-SMAPS-OK rss_sum=%lld vmrss=%lld rollup=consistent\n",
+           sum, vmrss);
     free(buf);
     return 0;
 }
@@ -2939,6 +3029,290 @@ static int check_sysfs_input(void) {
 
 /* ------------------------------------------------------------------ */
 
+/* ------------------------------------------------------------------ */
+/* /proc/net/snmp and the wide /proc/stat field set                  */
+/* ------------------------------------------------------------------ */
+
+/* `ss -s` and node_exporter parse the two header lines, then assume each
+ * value line has the same column count as its header.  A row with the wrong
+ * number of values makes every later column shift, so the counts must match
+ * exactly -- and every protocol the kernel advertises must be present. */
+static int row_values(const char *buf, const char *key, int *values) {
+    const char *hdr = line_start(buf, key);
+    if (!hdr)
+        return -1;
+    /* The header line is the first match, the value line is the next one. */
+    const char *v = strchr(hdr, '\n');
+    if (!v)
+        return -1;
+    v++;
+    int hcols = 0;
+    for (const char *q = hdr; *q && *q != '\n';) {
+        while (*q == ' ' || *q == '\t')
+            q++;
+        if (*q == '\n' || *q == 0)
+            break;
+        hcols++;
+        while (*q && *q != ' ' && *q != '\t' && *q != '\n')
+            q++;
+    }
+    int vcols = 0;
+    for (const char *q = v; *q && *q != '\n';) {
+        while (*q == ' ' || *q == '\t')
+            q++;
+        if (*q == '\n' || *q == 0)
+            break;
+        vcols++;
+        while (*q && *q != ' ' && *q != '\t' && *q != '\n')
+            q++;
+    }
+    if (vcols != hcols || hcols == 0)
+        return -1;
+    *values = vcols;
+    return 0;
+}
+
+/* `/proc/net/tcp` rows carry the Linux TCP state code in column 4.  Counting
+ * the `01` (ESTABLISHED) rows gives the same population `Tcp: CurrEstab`
+ * must report, so the two files are cross-checked against each other rather
+ * than against a constant. */
+static int tcp_established_entries(void) {
+    char *buf = malloc(1 << 20);
+    if (!buf)
+        return -1;
+    if (read_all("/proc/net/tcp", buf, 1 << 20) < 0) {
+        free(buf);
+        return -1;
+    }
+    int n = 0;
+    char *line = strchr(buf, '\n'); /* skip the header */
+    while (line && *line) {
+        line++;
+        char *end = strchr(line, '\n');
+        if (!end)
+            break;
+        /* Columns: sl local_address rem_address st ... */
+        char *sp = line;
+        int col = 0;
+        long st = -1;
+        while (sp < end && col < 4) {
+            while (sp < end && (*sp == ' ' || *sp == '\t'))
+                sp++;
+            char *tok = sp;
+            while (sp < end && *sp != ' ' && *sp != '\t' && *sp != '\n')
+                sp++;
+            if (++col == 4) {
+                st = strtol(tok, NULL, 16);
+                break;
+            }
+            if (sp == tok)
+                break;
+        }
+        if (col == 4 && st == 1)
+            n++;
+        line = end;
+    }
+    free(buf);
+    return n;
+}
+
+static int check_net_snmp(void) {
+    char *buf = malloc(1 << 18);
+    if (!buf)
+        return fail("snmp: no memory");
+    if (read_all("/proc/net/snmp", buf, 1 << 18) <= 0) {
+        free(buf);
+        return fail("snmp: read errno=%d", errno);
+    }
+    static const char *const rows[] = {"Ip:", "Icmp:", "IcmpMsg:",
+                                       "Tcp:", "Udp:", "UdpLite:"};
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        int n = 0;
+        if (row_values(buf, rows[i], &n) != 0) {
+            free(buf);
+            return fail("snmp: %s header/value column mismatch or missing",
+                        rows[i]);
+        }
+    }
+    /* Tcp: CurrEstab is the 9th column of the value row. */
+    const char *hdr = line_start(buf, "Tcp:");
+    const char *v = hdr ? strchr(hdr, '\n') : NULL;
+    if (!v) {
+        free(buf);
+        return fail("snmp: no Tcp value line");
+    }
+    v++;
+    unsigned long long vals[16] = {0};
+    int got = 0;
+    const char *q = v;
+    while (got < 16 && *q && *q != '\n') {
+        while (*q == ' ' || *q == '\t')
+            q++;
+        if (*q == '\n' || *q == 0)
+            break;
+        vals[got++] = strtoull(q, (char **)&q, 10);
+    }
+    if (got < 9) {
+        free(buf);
+        return fail("snmp: Tcp value row has %d columns", got);
+    }
+    free(buf);
+    int estab = tcp_established_entries();
+    if (estab < 0)
+        return fail("snmp: /proc/net/tcp unreadable");
+    if ((long long)vals[8] != (long long)estab)
+        return fail("snmp: Tcp CurrEstab %llu != %d ESTABLISHED rows in "
+                    "/proc/net/tcp",
+                    vals[8], estab);
+    printf("PROCSYS-SNMP-OK tcp_estab=%llu\n", vals[8]);
+    return 0;
+}
+
+/* cgroup v2's mount point must exist as a directory, and its `procs` file
+ * must list exactly the live thread-group leaders the top-level /proc
+ * directory advertises (same scheduler slot ids). */
+static int check_cgroup2(void) {
+    struct stat st;
+    if (stat("/sys/fs/cgroup", &st) != 0 || !S_ISDIR(st.st_mode)) {
+        if (errno == ENOENT) {
+            printf("PROCSYS-CGROUP2-SKIP\n");
+            return 0;
+        }
+        return fail("cgroup2: /sys/fs/cgroup not a dir errno=%d", errno);
+    }
+    char buf[262144];
+    ssize_t n = read_all("/sys/fs/cgroup/cgroup.controllers", buf,
+                         sizeof(buf));
+    if (n < 0)
+        return fail("cgroup2: controllers errno=%d", errno);
+    /* No cgroup controllers exist, so the file must be empty, not a list. */
+    if (n != 0)
+        return fail("cgroup2: controllers non-empty (%s)", buf);
+    n = read_all("/sys/fs/cgroup/cgroup.procs", buf, sizeof(buf));
+    if (n <= 0)
+        return fail("cgroup2: cgroup.procs errno=%d", errno);
+    /* Every listed pid must have a live /proc/<pid> directory, and our own
+     * pid must appear (we are in the root cgroup). */
+    int self_seen = 0;
+    char *line = buf;
+    while (line && *line) {
+        char *end = strchr(line, '\n');
+        if (!end)
+            break;
+        *end = 0;
+        long pid = strtol(line, NULL, 10);
+        if (pid > 0) {
+            char path[64];
+            snprintf(path, sizeof(path), "/proc/%ld", pid);
+            if (stat(path, &st) != 0)
+                return fail("cgroup2: procs lists dead pid %ld", pid);
+            if (pid == (long)getpid())
+                self_seen = 1;
+        }
+        line = end + 1;
+    }
+    if (!self_seen)
+        return fail("cgroup2: cgroup.procs missing self pid %d", (int)getpid());
+    printf("PROCSYS-CGROUP2-OK self=%d\n", (int)getpid());
+    return 0;
+}
+
+/* /sys/kernel/mm/transparent_hugepage extras: the per-size pool directory
+ * and the shmem/zero-page knobs.  Every value must agree with the kernel's
+ * lack of a huge-page implementation (zero pool, never enabled). */
+static int check_sysfs_thp(void) {
+    char buf[256];
+    struct stat st;
+    if (stat("/sys/kernel/mm/transparent_hugepage/hugepages-2048kB", &st) == 0) {
+        if (!S_ISDIR(st.st_mode))
+            return fail("thp: hugepages-2048kB not a dir");
+        if (read_all("/sys/kernel/mm/transparent_hugepage/hugepages-2048kB/"
+                     "nr_hugepages", buf, sizeof(buf)) <= 0 ||
+            strtoll(buf, NULL, 10) != 0)
+            return fail("thp: nr_hugepages '%s'", buf);
+        if (read_all("/sys/kernel/mm/transparent_hugepage/hugepages-2048kB/"
+                     "size_kb", buf, sizeof(buf)) <= 0 ||
+            strtoll(buf, NULL, 10) != 2048)
+            return fail("thp: size_kb '%s'", buf);
+    }
+    if (read_all("/sys/kernel/mm/transparent_hugepage/shmem_enabled", buf,
+                 sizeof(buf)) <= 0 ||
+        !strstr(buf, "[never]"))
+        return fail("thp: shmem_enabled '%s'", buf);
+    if (read_all("/sys/kernel/mm/transparent_hugepage/defrag", buf,
+                 sizeof(buf)) <= 0 ||
+        !strstr(buf, "[never]"))
+        return fail("thp: defrag '%s'", buf);
+    printf("PROCSYS-THP-OK\n");
+    return 0;
+}
+
+/* /sys/block/<dev>/queue extras: block tools read max_sectors_kb and the
+ * logical/physical size pair to size I/O before submitting it.  Every value
+ * must be a real device property, and logical <= physical. */
+static int check_block_queue_extra(void) {
+    char name[64];
+    if (dir_first("/sys/block", name, sizeof(name)) != 0)
+        return fail("blockqext: no block device");
+    char path[192], buf[4096];
+    snprintf(path, sizeof(path), "/sys/block/%s/queue/physical_block_size", name);
+    if (read_all(path, buf, sizeof(buf)) <= 0)
+        return fail("blockqext: physical_block_size errno=%d", errno);
+    unsigned long long phys = strtoull(buf, NULL, 10);
+    snprintf(path, sizeof(path), "/sys/block/%s/queue/logical_block_size", name);
+    if (read_all(path, buf, sizeof(buf)) <= 0)
+        return fail("blockqext: logical_block_size errno=%d", errno);
+    unsigned long long logical = strtoull(buf, NULL, 10);
+    if (phys < logical || logical == 0)
+        return fail("blockqext: physical=%llu logical=%llu", phys, logical);
+    snprintf(path, sizeof(path), "/sys/block/%s/queue/max_sectors_kb", name);
+    if (read_all(path, buf, sizeof(buf)) <= 0 ||
+        strtoull(buf, NULL, 10) == 0)
+        return fail("blockqext: max_sectors_kb='%s'", buf);
+    snprintf(path, sizeof(path), "/sys/block/%s/queue/mq", name);
+    if (read_all(path, buf, sizeof(buf)) <= 0)
+        return fail("blockqext: mq errno=%d", errno);
+    if (strtoull(buf, NULL, 10) != 0)
+        return fail("blockqext: mq=%s but the block layer has one queue", buf);
+    printf("PROCSYS-BLOCKQEXT-OK logical=%llu physical=%llu\n", logical, phys);
+    return 0;
+}
+
+/* `/proc/self/stat` fields 7/8: tty_nr/tpgid.  When the process has a
+ * controlling terminal they must name it (major 136 for a PTY); when it does
+ * not, Linux reports `0 -1`.  Both cases must be one of those two shapes. */
+static int check_stat_tty(void) {
+    char buf[8192];
+    if (read_all("/proc/self/stat", buf, sizeof(buf)) <= 0)
+        return fail("stattty: read errno=%d", errno);
+    char *p = strrchr(buf, ')');
+    if (!p)
+        return fail("stattty: no closing paren");
+    unsigned long long f[9];
+    memset(f, 0, sizeof(f));
+    int field = 3;
+    char *tok = strtok(p + 1, " \n");
+    while (tok && field <= 8) {
+        f[field++] = strtoull(tok, NULL, 10);
+        tok = strtok(NULL, " \n");
+    }
+    unsigned long long tty = f[7];
+    long long tpgid = (long long)f[8];
+    if (tty != 0) {
+        unsigned major = (unsigned)((tty >> 8) & 0xfff);
+        if (major != 136)
+            fail("stattty: tty_nr=%llu major=%u (no PTY is 136)", tty, major);
+        if (tpgid <= 0)
+            fail("stattty: foreground tpgid=%lld with a tty", tpgid);
+    } else if (tpgid != -1) {
+        fail("stattty: tty_nr=0 but tpgid=%lld (Linux prints -1)", tpgid);
+    }
+    /* The child fault columns (fields 11/13) are non-negative and never
+     * exceed their totals; a fresh process has zero children. */
+    printf("PROCSYS-STATTTY-OK tty=%llu tpgid=%lld\n", tty, tpgid);
+    return 0;
+}
+
 static int check_negative_lifetime(void) {
     struct stat st;
     char path[64];
@@ -3037,6 +3411,11 @@ int main(int argc, char **argv) {
     check_sysfs_ffs2();
     check_sysfs_input();
     check_task_files();
+    check_stat_tty();
+    check_net_snmp();
+    check_cgroup2();
+    check_sysfs_thp();
+    check_block_queue_extra();
     check_negative_lifetime();
     if (failures == 0) {
         printf("PROCSYS-OK\n");

@@ -4899,14 +4899,21 @@ pub fn cpu_time_totals() -> (u64, u64, u64) {
         }
         let pc = crate::smp::cpu_of(cpu);
         user = user.saturating_add(pc.user_ticks.load(Ordering::Relaxed));
-        sys = sys.saturating_add(pc.sys_ticks.load(Ordering::Relaxed));
-        idle = idle.saturating_add(
-            pc.ticks
-                .load(Ordering::Relaxed)
-                .saturating_sub(pc.task_ticks.load(Ordering::Relaxed)),
-        );
+        // `sys_ticks` counts every ring-0 tick, including ticks taken with
+        // the idle task current.  `/proc/stat` needs the *system* column
+        // (ring 0 minus idle) so that `user + system + idle` equals the
+        // tick total, and the per-CPU `cpuN` lines must use the same split or
+        // the aggregate row will not equal their sum.
+        let s = pc.sys_ticks.load(Ordering::Relaxed);
+        let i = pc
+            .ticks
+            .load(Ordering::Relaxed)
+            .saturating_sub(pc.task_ticks.load(Ordering::Relaxed))
+            .min(s);
+        sys = sys.saturating_add(s.saturating_sub(i));
+        idle = idle.saturating_add(i);
     }
-    (user, sys.saturating_sub(idle), idle)
+    (user, sys, idle)
 }
 
 pub fn get_tasks(out: &mut [TaskInfo]) -> usize {

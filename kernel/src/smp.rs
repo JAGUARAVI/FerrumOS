@@ -197,10 +197,15 @@ pub fn cpu_tick_split(cpu: usize) -> (u64, u64, u64) {
     let pc = &CPUS[cpu];
     let ticks = pc.ticks.load(Ordering::Relaxed);
     let busy = pc.task_ticks.load(Ordering::Relaxed);
+    let idle = ticks.saturating_sub(busy);
+    let sys = pc.sys_ticks.load(Ordering::Relaxed);
+    // Same split as `sched::cpu_time_totals`: the system column excludes
+    // idle ticks so `user + system + idle` is the CPU's tick total and the
+    // aggregate `/proc/stat` row equals the sum of the `cpuN` rows.
     (
         pc.user_ticks.load(Ordering::Relaxed),
-        pc.sys_ticks.load(Ordering::Relaxed),
-        ticks.saturating_sub(busy),
+        sys.saturating_sub(idle.min(sys)),
+        idle,
     )
 }
 
