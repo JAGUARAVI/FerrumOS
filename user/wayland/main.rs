@@ -365,7 +365,7 @@ fn main() {
             poll(
                 polled.as_mut_ptr(),
                 polled.len(),
-                server.poll_timeout_ms() as c_int,
+                server.poll_timeout_c(),
             )
         };
         if n < 0 {

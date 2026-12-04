@@ -95,7 +95,7 @@ const MAX_CONSTRAINTS: usize = 4;
 const COMPOSITOR_VERSION: u32 = 4;
 const SHM_VERSION: u32 = 1;
 const SEAT_VERSION: u32 = 5;
-const OUTPUT_VERSION: u32 = 3;
+const OUTPUT_VERSION: u32 = 4;
 /// xdg-shell stable version advertised to clients.
 ///
 /// The implementation is protocol-complete through v5:
@@ -1396,6 +1396,9 @@ pub struct Server {
     // ---- desktop protocol objects ---------------------------------------
     layer_surfaces: Vec<(usize, u32)>,
     primary_selection: Option<PrimarySelection>,
+    /// MIME lists registered per `zwp_primary_selection_source_v1` object,
+    /// accumulated before the source is made the selection.
+    primary_source_mimes: Vec<(SourceKey, Vec<String>)>,
     activation_tokens: Vec<ActivationRequest>,
     activation_seq: u32,
     foreign_handles: Vec<ForeignHandle>,
@@ -1543,6 +1546,7 @@ impl Server {
             stats_flip_requests: 0,
             layer_surfaces: Vec::new(),
             primary_selection: None,
+            primary_source_mimes: Vec::new(),
             activation_tokens: Vec::new(),
             activation_seq: 0,
             foreign_handles: Vec::new(),
@@ -12097,13 +12101,70 @@ impl Server {
     }
 
     // ---- zxdg_decoration_manager_v1 (server-side fallback) ---------------
-    fn req_decoration_manager(&mut self, _ci: usize, id: u32, opcode: u16, r: &mut Reader) -> PResult<bool> {
+    fn req_decoration_manager(&mut self, ci: usize, id: u32, opcode: u16, r: &mut Reader) -> PResult<bool> {
         match opcode {
             0 => {
                 if !r.done() {
                     return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "decoration manager destroy trailing data"));
                 }
                 Ok(false)
+            }
+            1 => {
+                let new_id = r.u32()?;
+                let toplevel = r.u32()?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "get_toplevel_decoration trailing data"));
+                }
+                // The target must be a live xdg_toplevel, and a toplevel may
+                // have at most one decoration object.
+                let surface = match self
+                    .clients
+                    .get(ci)
+                    .and_then(|c| c.as_ref())
+                    .and_then(|c| c.objects.get(&toplevel))
+                {
+                    Some(Obj::XdgToplevel(t)) => t.surface,
+                    _ => {
+                        return Err(ProtoError::new(
+                            id,
+                            DISPLAY_INVALID_OBJECT,
+                            "decoration for an unknown xdg_toplevel",
+                        ))
+                    }
+                };
+                let already = self.clients.get(ci).and_then(|c| c.as_ref()).map_or(false, |c| {
+                    c.objects.values().any(|o| match o {
+                        Obj::XdgToplevelDecoration { toplevel: t, .. } => *t == toplevel,
+                        _ => false,
+                    })
+                });
+                if already {
+                    return Err(ProtoError::new(
+                        id,
+                        protocols::XDG_DECORATION_ERR_ALREADY_CONSTRUCTED,
+                        "toplevel already has a decoration",
+                    ));
+                }
+                self.add_object(
+                    ci,
+                    new_id,
+                    Obj::XdgToplevelDecoration { toplevel, mode: 0, configured: false },
+                )?;
+                if let Some(Obj::Surface(s)) = self
+                    .clients
+                    .get_mut(ci)
+                    .and_then(|c| c.as_mut())
+                    .and_then(|c| c.objects.get_mut(&surface))
+                {
+                    s.decoration = Some(new_id);
+                }
+                logline!(
+                    "WAYLAND-DECORATION-NEW client={} object={} toplevel={}",
+                    ci,
+                    new_id,
+                    toplevel
+                );
+                Ok(true)
             }
             _ => Err(ProtoError::new(id, DISPLAY_INVALID_METHOD, "unknown zxdg_decoration_manager_v1 request")),
         }
@@ -12705,36 +12766,39 @@ impl Server {
     }
 
     // ---- zwp_primary_selection_device_manager_v1 -------------------------
-    fn req_primary_selection_manager(&mut self, _ci: usize, id: u32, opcode: u16, r: &mut Reader) -> PResult<bool> {
+    fn req_primary_selection_manager(&mut self, ci: usize, id: u32, opcode: u16, r: &mut Reader) -> PResult<bool> {
+        // Protocol order: create_source=0, get_device=1, destroy=2.  (The
+        // manager object's destroy is the last request, not the first.)
         match opcode {
             0 => {
-                if !r.done() {
-                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "primary manager destroy trailing data"));
-                }
-                Ok(false)
-            }
-            1 => {
                 let new_id = r.u32()?;
                 if !r.done() {
                     return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "primary create_source trailing data"));
                 }
-                self.add_object(_ci, new_id, Obj::PrimarySelectionSource)?;
+                self.add_object(ci, new_id, Obj::PrimarySelectionSource)?;
                 Ok(true)
             }
-            2 => {
+            1 => {
                 let new_id = r.u32()?;
                 let seat = r.u32()?;
                 if !r.done() {
                     return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "primary get_device trailing data"));
                 }
                 if !matches!(
-                    self.clients.get(_ci).and_then(|c| c.as_ref()).and_then(|c| c.objects.get(&seat)),
+                    self.clients.get(ci).and_then(|c| c.as_ref()).and_then(|c| c.objects.get(&seat)),
                     Some(Obj::Seat { .. })
                 ) {
                     return Err(ProtoError::new(id, DISPLAY_INVALID_OBJECT, "primary device needs a wl_seat"));
                 }
-                self.add_object(_ci, new_id, Obj::PrimarySelectionDevice { seat })?;
+                self.add_object(ci, new_id, Obj::PrimarySelectionDevice { seat })?;
+                logline!("WAYLAND-PRIMARY-DEVICE client={} object={} seat={}", ci, new_id, seat);
                 Ok(true)
+            }
+            2 => {
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "primary manager destroy trailing data"));
+                }
+                Ok(false)
             }
             _ => Err(ProtoError::new(id, DISPLAY_INVALID_METHOD, "unknown zwp_primary_selection_device_manager_v1 request")),
         }
@@ -12750,9 +12814,20 @@ impl Server {
                 if mime.as_bytes().len() > MAX_MIME_LEN {
                     return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "primary mime too long"));
                 }
-                if let Some(sel) = self.primary_selection.as_mut() {
-                    if sel.mimes.len() < MAX_PRIMARY_MIMES && !sel.mimes.iter().any(|m| m == &mime) {
-                        sel.mimes.push(mime.clone());
+                let key = SourceKey { client: _ci, object: id };
+                if let Some(entry) = self.primary_source_mimes.iter_mut().find(|(k, _)| *k == key) {
+                    if entry.1.len() < MAX_PRIMARY_MIMES && !entry.1.iter().any(|m| m == &mime) {
+                        entry.1.push(mime.clone());
+                    }
+                } else if self.primary_source_mimes.len() < MAX_CLIENTS * 4 {
+                    self.primary_source_mimes.push((key, alloc::vec![mime.clone()]));
+                }
+                // A source that is already the selection grows its list too.
+                if self.primary_selection.as_ref().and_then(|s| s.source) == Some(key) {
+                    if let Some(sel) = self.primary_selection.as_mut() {
+                        if sel.mimes.len() < MAX_PRIMARY_MIMES && !sel.mimes.iter().any(|m| m == &mime) {
+                            sel.mimes.push(mime.clone());
+                        }
                     }
                 }
                 logline!("WAYLAND-PRIMARY-MIME client={} source={} mime=\"{}\"", _ci, id, mime);
@@ -12783,7 +12858,7 @@ impl Server {
                 {
                     return Err(ProtoError::new(id, DISPLAY_INVALID_OBJECT, "primary set_selection unknown source"));
                 }
-                self.set_primary_selection(ci, source, serial);
+                self.set_primary_selection(ci, source, serial, id);
                 Ok(true)
             }
             1 => {
@@ -12825,7 +12900,7 @@ impl Server {
         }
     }
 
-    fn set_primary_selection(&mut self, ci: usize, source: u32, serial: u32) {
+    fn set_primary_selection(&mut self, ci: usize, source: u32, serial: u32, self_dev: u32) {
         if source == 0 {
             self.primary_selection = None;
             self.broadcast_primary_null();
@@ -12833,13 +12908,19 @@ impl Server {
             return;
         }
         let key = SourceKey { client: ci, object: source };
+        let mimes = self
+            .primary_source_mimes
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, m)| m.clone())
+            .unwrap_or_default();
         self.primary_selection = Some(PrimarySelection {
             source: Some(key),
-            mimes: Vec::new(),
+            mimes,
             serial,
         });
         logline!("WAYLAND-PRIMARY-SET client={} source={} serial={}", ci, source, serial);
-        self.broadcast_primary_offer(ci, key);
+        self.broadcast_primary_offer(ci, key, self_dev);
     }
 
     fn broadcast_primary_null(&mut self) {
@@ -12868,7 +12949,31 @@ impl Server {
         }
     }
 
-    fn broadcast_primary_offer(&mut self, owner: usize, key: SourceKey) {
+    fn broadcast_primary_offer(&mut self, owner: usize, key: SourceKey, self_dev: u32) {
+        // The device object that triggered set_selection is removed from the
+        // object table for the duration of its own dispatch; re-insert a
+        // placeholder so this client is included in the broadcast.
+        let placeholder = self_dev != 0
+            && !self
+                .clients
+                .get(owner)
+                .and_then(|c| c.as_ref())
+                .map(|c| c.objects.contains_key(&self_dev))
+                .unwrap_or(false);
+        if placeholder {
+            let seat = self
+                .clients
+                .get(owner)
+                .and_then(|c| c.as_ref())
+                .and_then(|c| {
+                    c.objects.values().find_map(|o| match o {
+                        Obj::PrimarySelectionDevice { seat } => Some(*seat),
+                        _ => None,
+                    })
+                })
+                .unwrap_or(0);
+            let _ = self.add_object(owner, self_dev, Obj::PrimarySelectionDevice { seat });
+        }
         let mimes = self
             .primary_selection
             .as_ref()
@@ -12892,6 +12997,7 @@ impl Server {
                     .unwrap_or_default()
             })
             .collect();
+        logline!("WAYLAND-PRIMARY-DEVICES n={}", devices.len());
         for (ci, dev) in devices {
             // data_offer(new_id) is server-allocated.
             let Some(offer_id) = self.alloc_server_id(ci) else { continue };
@@ -12917,6 +13023,11 @@ impl Server {
             sel.u32(offer_id);
             self.emit(ci, &mut sel);
             let _ = owner;
+        }
+        if placeholder {
+            if let Some(c) = self.clients.get_mut(owner).and_then(|c| c.as_mut()) {
+                c.objects.remove(&self_dev);
+            }
         }
         logline!(
             "WAYLAND-PRIMARY-OFFER source_client={} source={} mimes={}",
@@ -13032,7 +13143,7 @@ impl Server {
                 {
                     return Err(ProtoError::new(id, protocols::DATA_CONTROL_ERR_USED_SOURCE, "set_primary unknown source"));
                 }
-                self.set_primary_selection(ci, source, 0);
+                self.set_primary_selection(ci, source, 0, id);
                 Ok(true)
             }
             _ => Err(ProtoError::new(id, DISPLAY_INVALID_METHOD, "unknown ext_data_control_device_v1 request")),
@@ -13613,12 +13724,17 @@ impl Server {
 
     /// Poll timeout for the main loop.  With a frame clock the loop wakes on
     /// the flip event; without one it keeps the historical 20 ms tick.
-    pub fn poll_timeout_ms(&self) -> c_int {
+    pub fn poll_timeout_ms(&self) -> i64 {
         if self.frame_interval_ms > 0 {
             -1
         } else {
             20
         }
+    }
+
+    /// Same timeout as a C `int`, for the Linux-ABI frontend's `poll(2)`.
+    pub fn poll_timeout_c(&self) -> c_int {
+        self.poll_timeout_ms() as c_int
     }
 
     pub fn client_slot_for_fd(&self, fd: c_int) -> Option<usize> {
