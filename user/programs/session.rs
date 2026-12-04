@@ -114,6 +114,10 @@ struct Desktop {
     bus: String,
     bus_socket: String,
     runtime_dir: String,
+    /// Directory the nested compositor's Wayland socket lives in.  Kept
+    /// separate from `runtime_dir` (XDG_RUNTIME_DIR) because the AF_UNIX
+    /// sun_path limit makes the two contracts different.
+    socket_dir: String,
     display: String,
     x11: bool,
     x11_server: String,
@@ -987,8 +991,21 @@ fn start_session(session_in: &Desktop, dry_run: bool, no_parent: bool, no_compos
                  inherit_display: bool, parent_display: &str, runtime_dir: &str,
                  extra_env: &[String]) -> i32 {
     let mut owned = session_in.clone();
+    // `--runtime-dir` names the per-login directory the nested compositor
+    // puts its Wayland socket in.  It is deliberately short because an AF_UNIX
+    // sun_path is 108 bytes.  XDG_RUNTIME_DIR is a different contract: the
+    // display manager supplies the per-user directory (`/run/user/<uid>`) and
+    // clients derive their own files from it (Hyprland's IPC socket is
+    // $XDG_RUNTIME_DIR/hypr/<sig>/.socket.sock, which overflows sun_path when
+    // the 26-char socket dir is reused).  Keep an inherited per-user
+    // XDG_RUNTIME_DIR; only fall back to the socket directory when the caller
+    // did not supply one.
+    let inherited_runtime = env_value("XDG_RUNTIME_DIR")
+        .filter(|v| v.starts_with("/run/user/"))
+        .unwrap_or_else(|| runtime_dir.to_string());
     if !runtime_dir.is_empty() {
-        owned.runtime_dir = runtime_dir.to_string();
+        owned.runtime_dir = inherited_runtime.clone();
+        owned.socket_dir = runtime_dir.to_string();
         if !owned.compositor.is_empty() && !owned.compositor.contains("--socket") {
             owned.compositor_socket = {
                 let mut s = runtime_dir.to_string();
@@ -1019,13 +1036,32 @@ fn start_session(session_in: &Desktop, dry_run: bool, no_parent: bool, no_compos
         }
     }
     if !session.runtime_dir.is_empty() {
-        let _ = mkdir(session.runtime_dir.as_bytes());
-        let _ = chmod(session.runtime_dir.as_bytes(), 0o700);
-        // A display-manager login supplies a per-login runtime directory
-        // through --runtime-dir.  The session client must see that directory,
-        // not the launcher's generic /tmp/xdg fallback: PAM/logind consumers
-        // (Wayland clients, PipeWire, portals) address it as XDG_RUNTIME_DIR.
-        set_env(&mut env, "XDG_RUNTIME_DIR", &session.runtime_dir);
+        // A display-manager login supplies the freedesktop per-user runtime
+        // directory (/run/user/<uid>) and dm already created it with the
+        // account credentials.  The direct root-shell path has no DM, so fall
+        // back to the short socket directory when the per-user one cannot be
+        // created.  The client must never see a directory it cannot write.
+        let mut ok = if session.runtime_dir.starts_with("/run/user/") {
+            let _ = mkdir(b"/run/user");
+            let _ = mkdir(session.runtime_dir.as_bytes());
+            let _ = chmod(session.runtime_dir.as_bytes(), 0o700);
+            path_exists(&session.runtime_dir)
+        } else {
+            false
+        };
+        if !ok {
+            let _ = mkdir(session.runtime_dir.as_bytes());
+            let _ = chmod(session.runtime_dir.as_bytes(), 0o700);
+            ok = path_exists(&session.runtime_dir);
+        }
+        if !ok && !session.socket_dir.is_empty() {
+            // The caller's --runtime-dir is the writable short directory.
+            let _ = mkdir(session.socket_dir.as_bytes());
+            let _ = chmod(session.socket_dir.as_bytes(), 0o700);
+            set_env(&mut env, "XDG_RUNTIME_DIR", &session.socket_dir);
+        } else {
+            set_env(&mut env, "XDG_RUNTIME_DIR", &session.runtime_dir);
+        }
     }
     let has_compositor = !no_compositor && !session.compositor.is_empty();
     let display = if has_compositor {
@@ -1050,8 +1086,8 @@ fn start_session(session_in: &Desktop, dry_run: bool, no_parent: bool, no_compos
         if found.is_empty() { "/run/wayland-0".to_string() } else { found }
     } else if !session.display.is_empty() {
         session.display.clone()
-    } else if !session.runtime_dir.is_empty() {
-        let mut s = session.runtime_dir.clone();
+    } else if !session.socket_dir.is_empty() {
+        let mut s = session.socket_dir.clone();
         s.push_str("/wayland-1");
         s
     } else if !session.compositor_socket.is_empty() {
@@ -1092,8 +1128,13 @@ fn start_session(session_in: &Desktop, dry_run: bool, no_parent: bool, no_compos
         // path, so relay the broker to that well-known path only when this is
         // a user session (the DM's root system bus is never replaced).
         let mut sock = declared.clone();
-        if !session.runtime_dir.is_empty() && declared.starts_with("/run/dbus/") {
-            let mut p = session.runtime_dir.clone();
+        let bus_root = if !session.socket_dir.is_empty() {
+            session.socket_dir.clone()
+        } else {
+            session.runtime_dir.clone()
+        };
+        if !bus_root.is_empty() && declared.starts_with("/run/dbus/") {
+            let mut p = bus_root.clone();
             p.push_str("/bus");
             sock = p;
         }
@@ -1190,15 +1231,18 @@ fn start_session(session_in: &Desktop, dry_run: bool, no_parent: bool, no_compos
 
     if !no_compositor && !session.compositor.is_empty() {
         // A nested compositor connects to the parent display, not to the
-        // socket it is about to create.
+        // socket it is about to create.  Hyprland creates its nested Wayland
+        // socket under XDG_RUNTIME_DIR using the name we passed, so this
+        // environment keeps the short socket directory; the *client*
+        // below keeps the per-user directory.
         let mut cenv = env.clone();
-        if !session.runtime_dir.is_empty() {
+        if !session.socket_dir.is_empty() {
             for e in cenv.iter_mut() {
                 if e.starts_with("XDG_RUNTIME_DIR=") {
                     *e = {
                         let mut s = String::new();
                         s.push_str("XDG_RUNTIME_DIR=");
-                        s.push_str(&session.runtime_dir);
+                        s.push_str(&session.socket_dir);
                         s
                     };
                 }

@@ -1,0 +1,95 @@
+/* hypr-session: FerrumOS Hyprland session helper (Linux ABI).
+ *
+ * A real Hyprland session starts more than one client: a terminal, a status
+ * bar and the session shell.  Hyprland's own `exec`/`exec-once` run
+ * `/bin/sh -c`, and /bin/sh on FerrumOS is the native shell, so a Linux-ABI
+ * Hyprland cannot use them to start Linux-ABI clients.  This helper starts
+ * the additional clients directly, then replaces itself with the GTK session
+ * client.  All children keep the session launcher's environment
+ * (WAYLAND_DISPLAY, XDG_RUNTIME_DIR, HYPRLAND_INSTANCE_SIGNATURE).
+ *
+ * Markers:
+ *   HYPR-SESSION-TERMINAL pid=N
+ *   HYPR-SESSION-TERMINAL2 pid=N
+ *   HYPR-SESSION-BAR pid=N
+ *   HYPR-SESSION-CLIENT pid=N
+ * A missing optional client (bar) logs HYPR-SESSION-SKIP and does not abort
+ * the session.
+ */
+#include <errno.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+
+#define TERMINAL "/disk/bin/foot"
+#define TERM_TITLE "FERRUM TERMINAL"
+#define BAR "/disk/bin/waybar"
+#define BAR_CONFIG "/disk/etc/xdg/waybar/config.jsonc"
+#define BAR_STYLE "/disk/etc/xdg/waybar/style.css"
+#define CLIENT "/disk/bin/de-session-client"
+#define TERM_SHELL "/disk/bin/sh"
+
+static pid_t spawn(char *const argv[], const char *what)
+{
+    pid_t pid = fork();
+    if (pid == 0) {
+        execv(argv[0], argv);
+        fprintf(stderr, "hypr-session: exec %s: %s\n", what, strerror(errno));
+        _exit(127);
+    }
+    if (pid < 0) {
+        fprintf(stderr, "hypr-session: fork %s: %s\n", what, strerror(errno));
+        return -1;
+    }
+    printf("HYPR-SESSION-%s pid=%d\n", what, (int)pid);
+    fflush(stdout);
+    return pid;
+}
+
+int main(void)
+{
+    /* Two terminals tile under `layout = master`: with a single tiled
+     * client there is no stack, so the Super+J master/stack swap would be
+     * unobservable.  Both are real foot clients with a Linux-ABI shell. */
+    char *term1[] = {
+        (char *)TERMINAL,
+        (char *)"-T", (char *)TERM_TITLE,
+        (char *)"-a", (char *)"foot",
+        (char *)"-w", (char *)"600x360",
+        (char *)"-H",
+        NULL,
+    };
+    spawn(term1, "TERMINAL");
+    char *term2[] = {
+        (char *)TERMINAL,
+        (char *)"-T", (char *)"FERRUM TERMINAL 2",
+        (char *)"-a", (char *)"foot",
+        (char *)"-w", (char *)"600x360",
+        (char *)"-H",
+        NULL,
+    };
+    spawn(term2, "TERMINAL2");
+
+    if (access(BAR, X_OK) == 0) {
+        char *bar[] = {
+            (char *)BAR,
+            (char *)"-c", (char *)BAR_CONFIG,
+            (char *)"-s", (char *)BAR_STYLE,
+            NULL,
+        };
+        spawn(bar, "BAR");
+    } else {
+        printf("HYPR-SESSION-SKIP bar=%s\n", BAR);
+        fflush(stdout);
+    }
+
+    /* The session client is the process the launcher reaps and the DM logs
+     * out; replace this helper so its exit status is the client's. */
+    dup2(STDOUT_FILENO, STDERR_FILENO);
+    char *args[] = { (char *)CLIENT, NULL };
+    execv(CLIENT, args);
+    fprintf(stderr, "hypr-session: exec %s: %s\n", CLIENT, strerror(errno));
+    return 127;
+}

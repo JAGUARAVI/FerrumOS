@@ -262,6 +262,46 @@ def package_hyprland(out: str, stage_root: str) -> str:
     if os.path.exists(hyprctl):
         add_binary(stage, hyprctl, "bin/hyprctl", libs=False)
         collect_hypr_runtime(hyprctl)
+    # Native-ABI IPC probe: Hyprland's own state, queryable from the session
+    # shell without hyprctl's C++/hyprutils dynamic closure.  Built from
+    # user/programs/hyprprobe.rs by the gate's build_components step.
+    probe = os.path.join(BUILD, "hyprprobe")
+    if os.path.exists(probe):
+        add_binary(stage, probe, "bin/hyprprobe", libs=False)
+    else:
+        raise SystemExit("hyprprobe missing: " + probe +
+                         " (run the Hyprland gate build step)")
+    # One client per class, all real Wayland clients:
+    #   * foot -- a terminal (the Linux-ABI shell is BusyBox sh below);
+    #   * de-layer-bar -- a wlr-layer-shell top bar (a compact real bar, not a
+    #     waybar closure: waybar's GTKmm/ICU/PipeWire deps are ~51 MiB);
+    #   * hypr-session -- the session helper that starts the terminal and bar
+    #     and then execs the GTK proof client.
+    add_binary(stage, "/usr/bin/foot", "bin/foot")
+    busybox = "/bin/busybox"
+    if os.path.exists(busybox):
+        add_binary(stage, busybox, "bin/sh", libs=False)
+    else:
+        raise SystemExit("busybox missing; the session terminal needs a "
+                         "Linux-ABI /bin/sh")
+    bar = os.path.join(BUILD, "de-layer-bar")
+    if os.path.exists(bar):
+        add_binary(stage, bar, "bin/de-layer-bar", libs=False)
+    else:
+        raise SystemExit("de-layer-bar missing: " + bar +
+                         " (run the Hyprland gate build step)")
+    helper = os.path.join(BUILD, "hypr-session")
+    if os.path.exists(helper):
+        add_binary(stage, helper, "bin/hypr-session", libs=False)
+    else:
+        raise SystemExit("hypr-session missing: " + helper +
+                         " (run the Hyprland gate build step)")
+    copy_into(stage,
+              os.path.join(ROOT, "system/hyprland/bar-config.jsonc"),
+              "etc/xdg/waybar/config.jsonc")
+    copy_into(stage,
+              os.path.join(ROOT, "system/hyprland/bar-style.css"),
+              "etc/xdg/waybar/style.css")
     share = os.path.join(HYPR_PREFIX, "share", "hyprland")
     if os.path.isdir(share):
         copy_into(stage, share, "share/hyprland")

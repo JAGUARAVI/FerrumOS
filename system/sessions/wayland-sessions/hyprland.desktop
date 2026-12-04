@@ -1,7 +1,7 @@
 [Desktop Entry]
 Name=Hyprland
 Comment=Hyprland 0.42 + Aquamarine nested on the native wl_shm compositor
-Exec=/disk/bin/de-session-client
+Exec=/disk/bin/hypr-session
 TryExec=/disk/bin/Hyprland
 Type=Application
 DesktopNames=Hyprland

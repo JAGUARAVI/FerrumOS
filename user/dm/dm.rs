@@ -1299,7 +1299,20 @@ fn build_session_env(
     env_set(&mut env, "XDG_SESSION_DESKTOP", &desc.id);
     env_set(&mut env, "XDG_CURRENT_DESKTOP", desc.current_desktop());
     env_set(&mut env, "DESKTOP_SESSION", &desc.id);
-    env_set(&mut env, "XDG_RUNTIME_DIR", "/tmp/ferrum-dm-session");
+    // Per-login runtime directory owned by the account.  Linux uses
+    // /run/user/<uid>; Hyprland derives its IPC socket path from
+    // $XDG_RUNTIME_DIR/hypr/<instance signature>/.socket.sock and the
+    // sun_path limit is 108 bytes.  A nested path under
+    // /tmp/ferrum-dm-session/run-<pid> (26 chars) already overflows it, so
+    // the compositor logs "IPC will not work" and hyprctl cannot talk to the
+    // session.  /run/user/<uid> is short, per-user and the documented
+    // freedesktop location; dm creates and owns it before the credential
+    // switch.  The session launcher opens the compositor socket through the
+    // inherited WAYLAND_DISPLAY, so it does not depend on this directory.
+    let mut rdir = String::new();
+    rdir.push_str("/run/user/");
+    rdir.push_str(&auth.uid.to_string());
+    env_set(&mut env, "XDG_RUNTIME_DIR", &rdir);
     env_set(&mut env, "WAYLAND_DISPLAY", socket);
     env_set(&mut env, "WAYLAND_SOCKET", socket);
     env_set(&mut env, "HOME", &auth.home);
@@ -1402,6 +1415,42 @@ fn run_session(dm: &mut Dm, auth: &Auth, desc: &SessionDesc) {
     publish_usr_links(desc);
     let pam_session = auth.session_id.clone();
     ensure_dir(SESSION_DIR, auth.uid, auth.gid);
+    // Per-user runtime directory.  The session's XDG_RUNTIME_DIR is
+    // /run/user/<uid> (see build_session_env); create it here while dm still
+    // has the root credential and hand it to the account.  The nested
+    // compositor socket still lives under /tmp/ferrum-dm-session/run-<pid>,
+    // which is named by WAYLAND_DISPLAY, so this only affects clients that
+    // derive their own per-user files (Hyprland IPC, portals, PipeWire).
+    let mut user_run = [0u8; 32];
+    {
+        let mut n = 0usize;
+        for b in b"/run/user/" {
+            user_run[n] = *b;
+            n += 1;
+        }
+        let mut digits = [0u8; 20];
+        let mut d = 0usize;
+        let mut v = auth.uid;
+        if v == 0 {
+            digits[0] = b'0';
+            d = 1;
+        } else {
+            while v > 0 {
+                digits[d] = b'0' + (v % 10) as u8;
+                v /= 10;
+                d += 1;
+            }
+        }
+        while d > 0 {
+            d -= 1;
+            if n < user_run.len() {
+                user_run[n] = digits[d];
+                n += 1;
+            }
+        }
+        let _ = mkdir(b"/run/user");
+        ensure_dir(&user_run[..n], auth.uid, auth.gid);
+    }
     if dm.comp == 0 || dm.socket_len == 0 {
         dm_log!("DM-SESSION-FAIL no-compositor");
         release_auth(auth);

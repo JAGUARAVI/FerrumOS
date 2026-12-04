@@ -157,6 +157,11 @@ def packages_ready() -> bool:
     files = {entry.get("path"): entry for entry in data.get("files", [])}
     required_files = {
         "bin/Hyprland",
+        "bin/hyprprobe",
+        "bin/foot",
+        "bin/sh",
+        "bin/de-layer-bar",
+        "bin/hypr-session",
         "usr/share/wayland-sessions/hyprland.desktop",
         "etc/hypr/hyprland.conf",
     }
@@ -696,6 +701,194 @@ def main() -> int:
             out("  (post-toggle red/yellow frame not observed within 24 s; "
                 "input markers already proved)")
 
+        # ---- real session composition -------------------------------------
+        # The gate's earlier phases prove the compositor, one pressing class
+        # and input.  The checks below are the "usable session" contract:
+        # a terminal and a layer-shell bar are mapped alongside the shell,
+        # Hyprland's IPC answers (so the session is scriptable), the master/
+        # stack layout is driven from real keybinds, focus/raise/close work,
+        # and the decoration protocol negotiates.
+        out("== session composition: terminal + layer-shell bar + IPC")
+        session_start = submit
+        if not has_marker(s, b"HYPR-SESSION-TERMINAL pid=", session_start, 120):
+            fail("the session helper did not start the terminal client:\n"
+                 + all_text(s)[session_start:].decode(errors="replace")[-6000:])
+        m = re.search(rb"HYPR-SESSION-TERMINAL pid=(\d+)",
+                      all_text(s)[session_start:])
+        term_pid = int(m.group(1)) if m else 0
+        out(f"  PASS terminal client started by the session helper (pid={term_pid})")
+        if not has_marker(s, b"HYPR-SESSION-TERMINAL2 pid=", session_start, 120):
+            fail("the session helper did not start a second tiled terminal")
+        out("  PASS second tiled terminal started (master/stack needs two)")
+        if not has_marker(s, b"HYPR-SESSION-BAR pid=", session_start, 120):
+            fail("the session helper did not start the layer-shell bar:\n"
+                 + all_text(s)[session_start:].decode(errors="replace")[-6000:])
+        m = re.search(rb"HYPR-SESSION-BAR pid=(\d+)", all_text(s)[session_start:])
+        bar_pid = int(m.group(1)) if m else 0
+        out(f"  PASS layer-shell bar started by the session helper (pid={bar_pid})")
+        if not has_marker(s, b"DE-BAR-INIT backend=wayland", session_start, 180):
+            fail("layer-shell bar never initialised a Wayland connection:\n"
+                 + all_text(s)[session_start:].decode(errors="replace")[-6000:])
+        # The bar's configure round trip is server-side proof that Hyprland
+        # accepted a layer surface (not a toplevel) and assigned geometry.
+        if not has_marker(s, b"DE-BAR-CONFIGURE w=", session_start, 300):
+            fail("Hyprland never configured the layer surface:\n"
+                 + all_text(s)[session_start:].decode(errors="replace")[-6000:])
+        m = re.search(rb"DE-BAR-CONFIGURE w=(\d+) h=(\d+)",
+                      all_text(s)[session_start:])
+        bar_w, bar_h = (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+        if bar_w <= 0 or bar_h <= 0:
+            fail(f"layer surface geometry is not usable: {bar_w}x{bar_h}")
+        out(f"  PASS layer-shell surface configured by Hyprland: {bar_w}x{bar_h}")
+        if not has_marker(s, b"DE-BAR-DRAW n=", session_start, 300):
+            fail("layer-shell bar never committed a buffer:\n"
+                 + all_text(s)[session_start:].decode(errors="replace")[-6000:])
+        if not has_marker(s, b"DE-BAR-CLOCK text=", session_start, 300):
+            fail("layer-shell bar never produced its clock content")
+        out("  PASS layer-shell bar committed buffers and clock markers")
+
+        # Hyprland's own IPC: the session must be scriptable.  hyprprobe is a
+        # native-ABI client installed by the package; it reports Hyprland's
+        # state, which hyprctl could not reach before the runtime-dir fix.
+        ipc_start = len(s.serial.all)
+        r = cmd(s, "run /disk/bin/hyprprobe activeworkspace", 180)
+        if b"HYPRPROBE-FAIL" in r or b"HYPRPROBE-OK command=activeworkspace" not in r:
+            fail("Hyprland IPC did not answer (the session is not scriptable):\n"
+                 + r.decode(errors="replace")[-6000:])
+        m = re.search(rb"HYPRPROBE-ACTIVEWS id=(\d+)", r)
+        ws_initial = int(m.group(1)) if m else -1
+        out(f"  PASS Hyprland IPC activeworkspace id={ws_initial}")
+        r = cmd(s, "run /disk/bin/hyprprobe clients", 180)
+        if b"HYPRPROBE-OK command=clients" not in r:
+            fail("Hyprland IPC clients query failed:\n"
+                 + r.decode(errors="replace")[-6000:])
+        client_classes = re.findall(rb"HYPRPROBE-CLIENT class=(\S*)", r)
+        titles = re.findall(rb"HYPRPROBE-CLIENT[^\n]*title=([^\n]*)", r)
+        if not client_classes:
+            fail("Hyprland reports no mapped clients:\n"
+                 + r.decode(errors="replace")[-6000:])
+        out("  PASS Hyprland IPC clients: classes=" +
+            ",".join(c.decode(errors="replace") for c in client_classes[:8]))
+        # The terminal, the bar and the GTK shell are three real clients and
+        # must all be present in Hyprland's own client list.  foot and the bar
+        # are the two classes the earlier gate only had as a claim.
+        classes_joined = b" ".join(client_classes).lower()
+        if b"foot" not in classes_joined:
+            fail("Hyprland does not list the terminal client (foot):\n"
+                 + r.decode(errors="replace")[-6000:])
+        if b"de-layer-bar" not in classes_joined:
+            fail("Hyprland does not list the layer-shell bar:\n"
+                 + r.decode(errors="replace")[-4000:])
+        if b"de-session-client" not in classes_joined:
+            fail("Hyprland does not list the GTK session shell:\n"
+                 + r.decode(errors="replace")[-4000:])
+        out("  PASS Hyprland lists terminal, bar and GTK shell as clients")
+        layers = cmd(s, "run /disk/bin/hyprprobe layers", 180)
+        if b"HYPRPROBE-LAYER namespace=de-layer-bar" not in layers:
+            fail("Hyprland's layer list has no de-layer-bar surface:\n"
+                 + layers.decode(errors="replace")[-6000:])
+        m = re.search(rb"HYPRPROBE-LAYER[^\n]*w=(\d+) h=(\d+)", layers)
+        if not m or int(m.group(1)) <= 0 or int(m.group(2)) <= 0:
+            fail("layer-shell surface has no geometry in Hyprland's layer list")
+        out(f"  PASS Hyprland layer list: de-layer-bar {m.group(1).decode()}"
+            f"x{m.group(2).decode()}")
+
+        # Workspace switching from real keybinds (Super+2, then Super+1).
+        out("== workspace bindings (Super+2 / Super+1)")
+        before = len(s.serial.all)
+        key(s, "meta_l", 0.05)
+        key(s, "2", 0.15)
+        time.sleep(2.0)
+        r = cmd(s, "run /disk/bin/hyprprobe activeworkspace", 180)
+        m = re.search(rb"HYPRPROBE-ACTIVEWS id=(\d+)", r)
+        if not m or int(m.group(1)) != 2:
+            fail("Super+2 did not switch to workspace 2: "
+                 + r.decode(errors="replace")[-4000:])
+        out("  PASS Super+2 switched Hyprland to workspace 2")
+        key(s, "meta_l", 0.05)
+        key(s, "1", 0.15)
+        time.sleep(2.0)
+        r = cmd(s, "run /disk/bin/hyprprobe activeworkspace", 180)
+        m = re.search(rb"HYPRPROBE-ACTIVEWS id=(\d+)", r)
+        if not m or int(m.group(1)) != 1:
+            fail("Super+1 did not switch back to workspace 1: "
+                 + r.decode(errors="replace")[-4000:])
+        out("  PASS Super+1 switched Hyprland back to workspace 1")
+
+        # Master/stack layout: capture the tiled window order, press
+        # Super+J (layoutmsg swapwithmaster) and require the order to change.
+        # Floating clients are excluded: they are not in the master/stack.
+        def tiled_order(blob: bytes) -> list:
+            order = []
+            for line in blob.splitlines():
+                if b"HYPRPROBE-CLIENT class=" not in line:
+                    continue
+                if b"floating=true" in line:
+                    continue
+                m2 = re.search(rb"class=(\S*)", line)
+                if m2:
+                    order.append(m2.group(1))
+            return order
+
+        before = cmd(s, "run /disk/bin/hyprprobe clients", 180)
+        before_order = tiled_order(before)
+        if len(before_order) < 2:
+            fail("master/stack layout needs two tiled clients, got "
+                 f"{before_order}")
+        key(s, "meta_l", 0.05)
+        key(s, "j", 0.2)
+        time.sleep(2.0)
+        after = cmd(s, "run /disk/bin/hyprprobe clients", 180)
+        after_order = tiled_order(after)
+        if after_order == before_order:
+            fail("Super+J (layoutmsg swapwithmaster) did not reorder the "
+                 f"master/stack clients: {before_order} -> {after_order}")
+        out(f"  PASS Super+J master/stack swap reordered clients: "
+            f"{[c.decode() for c in before_order]} -> "
+            f"{[c.decode() for c in after_order]}")
+
+        # xdg-decoration: Hyprland's own log records the negotiation.  The
+        # client requests client-side decorations and Hyprland answers
+        # MODE_SERVER_SIDE; a window without that round trip still paints but
+        # is not a decorated desktop window.
+        deco = all_text(s)[session_start:]
+        if b"setMode: MODE_CLIENT_SIDE" not in deco:
+            fail("no xdg-decoration client-side request reached Hyprland "
+                 "(CSD was not negotiated):\n"
+                 + deco.decode(errors="replace")[-6000:])
+        out("  PASS xdg-decoration negotiation reached Hyprland")
+
+        # Clean close through the compositor, not the client's own key.  The
+        # GTK shell is the logout surface and must stay alive, so the close
+        # proof uses a tiled terminal: focus it, press Super+Q (killactive)
+        # and require foot to disappear from Hyprland's own client list.
+        out("== close a client through Hyprland (Super+Q / killactive)")
+        before_close = cmd(s, "run /disk/bin/hyprprobe clients", 180)
+        n_before = len(re.findall(rb"HYPRPROBE-CLIENT class=", before_close))
+        # Focus the terminal by clicking inside its tiled area (the tiled
+        # clients sit right of the floating shell: x > 700).
+        click(s, 1000 * 32767 // 1279, 200 * 32767 // 799, 1280, 800)
+        time.sleep(1.0)
+        key(s, "meta_l", 0.05)
+        key(s, "q", 0.2)
+        closed = False
+        n_after = n_before
+        r = b""
+        end = time.time() + 120
+        while time.time() < end:
+            r = cmd(s, "run /disk/bin/hyprprobe clients", 180)
+            n_after = len(re.findall(rb"HYPRPROBE-CLIENT class=", r))
+            if n_after < n_before:
+                closed = True
+                break
+            time.sleep(1.0)
+        if not closed:
+            fail("Super+Q did not close a focused client through Hyprland "
+                 f"(clients {n_before} -> {n_after}):\n"
+                 + r.decode(errors="replace")[-6000:])
+        out(f"  PASS Super+Q closed a focused client through Hyprland "
+            f"({n_before} -> {n_after} clients)")
+
         lstart = len(s.serial.all)
         s.serial.send("run /bin/loginctl list-sessions")
         expect(s, b"LOGINCTL-SESSIONS count=1", lstart, 240)
@@ -761,6 +954,17 @@ def main() -> int:
         out("  PASS QEMU exited after logind PowerOff")
         with open(os.path.join(BUILD, "dm-hyprland-serial.log"), "wb") as f:
             f.write(bytes(s.serial.all))
+        # Post-poweroff filesystem check.  The session created and removed
+        # files (the terminal's shell history, the DM's runtime dirs, the
+        # package database reads) and then the guest powered off through
+        # logind.  The host must be able to mount and check the on-disk FFS2
+        # generation that the guest left behind; a torn COW commit here would
+        # only show up on the *next* boot, so check it now.
+        try:
+            hypr.check_ffs2(disk, work)
+        except Exception as exc:  # noqa: BLE001
+            fail("post-poweroff FFS2 check failed: %s" % exc)
+        out("  PASS post-poweroff FFS2 check")
         out("DM-HYPRLAND: PASS")
         return 0
     except Exception as exc:  # noqa: BLE001

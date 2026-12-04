@@ -161,6 +161,50 @@ def build_components(skip_packages: bool) -> None:
         run(["gcc", "-O2", "-Wall", "-Wextra", *cflags,
              os.path.join(ROOT, "tests/desktop/de_session_client.c"),
              "-o", CLIENT, *libs])
+    # Native-ABI Hyprland IPC probe, installed by the ferrum-hyprland package.
+    # It is rebuilt unconditionally: it is small and a stale probe would make
+    # the session-state assertions silently test the wrong protocol.
+    out("  build native Hyprland IPC probe")
+    run(["rustc", *RUST_FLAGS, os.path.join(ROOT, "user/programs/hyprprobe.rs"),
+         "-o", os.path.join(BUILD, "hyprprobe")], env=env)
+    # Layer-shell top bar.  Its protocol stubs come from the pinned Hyprland
+    # source (the same wlr-layer-shell XML Hyprland generates its server side
+    # from), so the client and server agree on the protocol generation.
+    out("  build layer-shell bar")
+    xml = os.environ.get(
+        "FERRUM_LAYER_SHELL_XML",
+        "/home/ubuntu/my_own_os/build/hyprland-src/Hyprland-0.42.0/"
+        "protocols/wlr-layer-shell-unstable-v1.xml")
+    if not os.path.exists(xml):
+        raise Fail("missing " + xml + " (run tests/desktop/hyprland/build.sh)")
+    scanner = shutil.which("wayland-scanner")
+    if not scanner:
+        raise Fail("wayland-scanner missing; install libwayland-dev")
+    hdr = os.path.join(BUILD, "wlr-layer-shell-unstable-v1-client.h")
+    proto = os.path.join(BUILD, "wlr-layer-shell-unstable-v1-protocol.c")
+    run([scanner, "client-header", xml, hdr])
+    run([scanner, "private-code", xml, proto])
+    xdg = "/usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml"
+    xdg_proto = os.path.join(BUILD, "xdg-shell-protocol.c")
+    if os.path.exists(xdg) and not os.path.exists(xdg_proto):
+        run([scanner, "private-code", xdg, xdg_proto])
+    wayland_cflags = subprocess.run(["pkg-config", "--cflags", "wayland-client"],
+                                    capture_output=True, text=True,
+                                    check=True).stdout.split()
+    wayland_libs = subprocess.run(["pkg-config", "--libs", "wayland-client"],
+                                  capture_output=True, text=True,
+                                  check=True).stdout.split()
+    bar_srcs = [os.path.join(ROOT, "tests/desktop/de_layer_bar.c"), proto]
+    if os.path.exists(xdg_proto):
+        bar_srcs.append(xdg_proto)
+    run(["gcc", "-O2", "-Wall", "-Wextra", "-D_GNU_SOURCE",
+         "-I" + BUILD, *wayland_cflags, *bar_srcs, "-o",
+         os.path.join(BUILD, "de-layer-bar"), *wayland_libs])
+    # Session helper: starts the terminal and bar, then execs the GTK client.
+    if not os.path.exists(os.path.join(BUILD, "hypr-session")):
+        run(["gcc", "-O2", "-Wall", "-Wextra", "-static", "-no-pie",
+             os.path.join(ROOT, "tests/desktop/hypr_session.c"),
+             "-o", os.path.join(BUILD, "hypr-session")])
     if not skip_packages:
         out("  build .fpkg packages (including Hyprland)")
         run([sys.executable, os.path.join(ROOT, "tests/desktop/de_packages.py"),
