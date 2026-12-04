@@ -67,6 +67,8 @@ fn usage() -> &'static str {
        cat PATH              write file bytes to stdout\n\
        stat PATH             print inode fields\n\
        xattr PATH            list extended attributes and values\n\
+       quota                 list quota records (tree 10)\n\
+       statfs                total/free blocks and live inode count\n\
        extents PATH          list extents for a file\n\
        tree                  list root-tree entries\n\
        hash NAME             print the volume's directory hash for NAME\n\
@@ -202,7 +204,7 @@ fn print_super(image: &str, vol: &Volume<'_, FileDevice>) -> AppResult<()> {
     }
     println!("flags: 0x{:x} {}", sb.flags, flags.join(","));
     println!(
-        "trees: root={} inode={} extent={} dir={} free={} checksum={} refcount={} xattr={}",
+        "trees: root={} inode={} extent={} dir={} free={} checksum={} refcount={} xattr={} snapshot={} quota={}",
         sb.root_tree,
         vol.roots.inode.block,
         vol.roots.extent.block,
@@ -212,6 +214,14 @@ fn print_super(image: &str, vol: &Volume<'_, FileDevice>) -> AppResult<()> {
         vol.roots.refcount.block,
         vol.roots
             .xattr
+            .map(|r| r.block.to_string())
+            .unwrap_or_else(|| "-".to_string()),
+        vol.roots
+            .snapshot
+            .map(|r| r.block.to_string())
+            .unwrap_or_else(|| "-".to_string()),
+        vol.roots
+            .quota
             .map(|r| r.block.to_string())
             .unwrap_or_else(|| "-".to_string())
     );
@@ -728,6 +738,74 @@ fn print_xattrs<D: BlockDevice>(
     Ok(())
 }
 
+/// Filesystem-wide counters: total blocks, blocks listed in the free tree,
+/// and the live inode count.  This is the host-side reference for the kernel
+/// `statfs`/`df` numbers and for sparse-accounting checks.
+fn print_statfs<D: BlockDevice>(vol: &mut Volume<'_, D>) -> AppResult<()> {
+    let seed = vol.sb.checksum_seed;
+    let total = vol.sb.total_blocks;
+    let mut free_blocks = 0u64;
+    let mut free_ranges = 0u64;
+    ffs2_core::btree::iterate(vol.dev, ffs2_core::key::TREE_FREE, &vol.roots.free, seed,
+                              &mut |key, _value| {
+        let (_g, len, _start) = ffs2_core::key::decode_free_key(key)?;
+        free_blocks += len as u64;
+        free_ranges += 1;
+        Ok(())
+    })?;
+    let mut inodes = 0u64;
+    ffs2_core::btree::iterate(vol.dev, ffs2_core::key::TREE_INODE, &vol.roots.inode, seed,
+                              &mut |_k, _v| {
+        inodes += 1;
+        Ok(())
+    })?;
+    println!(
+        "statfs: block_size={} total={} free={} free_ranges={} inodes={}",
+        ffs2_core::BLOCK_SIZE, total, free_blocks, free_ranges, inodes
+    );
+    Ok(())
+}
+
+fn print_quotas<D: BlockDevice>(vol: &mut Volume<'_, D>) -> AppResult<()> {
+    let root = match vol.roots.quota {
+        Some(root) => root,
+        None => {
+            println!("ffs2-read: 0 quota records (no tree 10)");
+            return Ok(());
+        }
+    };
+    let seed = vol.sb.checksum_seed;
+    let mut count = 0usize;
+    ffs2_core::btree::iterate(vol.dev, ffs2_core::key::TREE_QUOTA, &root, seed, &mut |key, value| {
+        let (quota_type, id) = ffs2_core::key::decode_quota_key(key)?;
+        if value.len() != ffs2_core::quota::QUOTA_RECORD_SIZE {
+            return Err(ffs2_core::Error::Corrupt("quota value size"));
+        }
+        let mut buf = [0u8; ffs2_core::quota::QUOTA_RECORD_SIZE];
+        buf.copy_from_slice(value);
+        let rec = ffs2_core::quota::QuotaRecord::decode(&buf)?;
+        let kind = match quota_type {
+            0 => "user",
+            1 => "group",
+            2 => "project",
+            _ => return Err(ffs2_core::Error::Corrupt("quota type")),
+        };
+        println!(
+            "{kind}\t{id}\t{}\t{}\t{}\t{}\t{}\t{}",
+            rec.used_bytes,
+            rec.used_inodes,
+            rec.soft_bytes,
+            rec.hard_bytes,
+            rec.soft_inodes,
+            rec.hard_inodes
+        );
+        count += 1;
+        Ok(())
+    })?;
+    println!("ffs2-read: {count} quota record(s)");
+    Ok(())
+}
+
 fn run() -> AppResult<()> {
     let (image, snapshot, command, arg) = parse()?;
     let mut dev = FileDevice::open_read(&image).map_err(|e| format!("cannot open {image}: {e}"))?;
@@ -744,6 +822,12 @@ fn run() -> AppResult<()> {
     if command == "hash" {
         let name = arg.ok_or("hash needs a name")?;
         return print_hash(&vol, &name);
+    }
+    if command == "quota" {
+        return print_quotas(&mut vol);
+    }
+    if command == "statfs" {
+        return print_statfs(&mut vol);
     }
     if let Some(label) = snapshot {
         let rec = find_snapshot(&mut vol, &label)?;

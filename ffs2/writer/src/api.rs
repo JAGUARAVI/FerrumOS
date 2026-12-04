@@ -65,6 +65,13 @@ impl<D: BlockDevice> Writer<D> {
         &self.state
     }
 
+    /// Mutable state for quota administration.  A caller that changes the
+    /// quota map must call `commit()` afterwards; the quota tree is rebuilt
+    /// from `dirty_quotas` like xattrs.
+    pub fn state_mut(&mut self) -> &mut State {
+        &mut self.state
+    }
+
     pub fn device_mut(&mut self) -> &mut D {
         &mut self.dev
     }
@@ -109,6 +116,10 @@ impl<D: BlockDevice> Writer<D> {
 
     pub fn fallocate(&mut self, path: &str, offset: u64, len: u64) -> WResult<()> {
         ops::fallocate(&mut self.state, &mut self.dev, path, offset, len)
+    }
+
+    pub fn punch_hole(&mut self, path: &str, offset: u64, len: u64) -> WResult<()> {
+        ops::punch_hole(&mut self.state, &mut self.dev, path, offset, len)
     }
 
     pub fn unlink(&mut self, path: &str) -> WResult<()> {

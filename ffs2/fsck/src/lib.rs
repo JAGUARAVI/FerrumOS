@@ -27,9 +27,9 @@ use ffs2_core::host::FileDevice;
 use ffs2_core::inode::{Inode, INODE_RECORD_SIZE};
 use ffs2_core::key::{
     cmp_keys, decode_checksum_key, decode_directory_key, decode_extent_key, decode_inode_key,
-    decode_root_key, decode_snapshot_key, decode_xattr_key, tree_name, TREE_CHECKSUM,
-    TREE_DIRECTORY, TREE_EXTENT, TREE_FREE, TREE_INODE, TREE_REFCOUNT, TREE_ROOT, TREE_SNAPSHOT,
-    TREE_XATTR,
+    decode_quota_key, decode_root_key, decode_snapshot_key, decode_xattr_key, tree_name,
+    TREE_CHECKSUM, TREE_DIRECTORY, TREE_EXTENT, TREE_FREE, TREE_INODE, TREE_QUOTA, TREE_REFCOUNT,
+    TREE_ROOT, TREE_SNAPSHOT, TREE_XATTR,
 };
 use ffs2_core::mem::MemDevice;
 use ffs2_core::node::NodeView;
@@ -73,6 +73,7 @@ pub struct Summary {
     pub checksums: usize,
     pub snapshots: usize,
     pub xattrs: usize,
+    pub quotas: usize,
 }
 
 impl Summary {
@@ -108,11 +109,11 @@ impl Summary {
             ));
         }
         out.push(format!(
-            "fsck.ffs2: trees: root inode extent directory free checksum refcount xattr ({} tree blocks)",
+            "fsck.ffs2: trees: root inode extent directory free checksum refcount xattr snapshot quota ({} tree blocks)",
             self.tree_blocks
         ));
         out.push(format!(
-            "fsck.ffs2: inodes {}, directories {}, extents {}, data blocks {}, free blocks {}, refcounts {}, checksums {}, snapshots {}, xattrs {}",
+            "fsck.ffs2: inodes {}, directories {}, extents {}, data blocks {}, free blocks {}, refcounts {}, checksums {}, snapshots {}, xattrs {}, quotas {}",
             self.inodes,
             self.directories,
             self.extents,
@@ -121,7 +122,8 @@ impl Summary {
             self.refcounts,
             self.checksums,
             self.snapshots,
-            self.xattrs
+            self.xattrs,
+            self.quotas
         ));
         out.push("fsck.ffs2: clean".to_string());
         out
@@ -609,6 +611,7 @@ fn check_device<D: BlockDevice>(
                 | TREE_REFCOUNT
                 | TREE_XATTR
                 | TREE_SNAPSHOT
+                | TREE_QUOTA
         ) {
             return err(format!("root tree lists unsupported tree id {id}"));
         }
@@ -668,6 +671,18 @@ fn check_device<D: BlockDevice>(
         )?;
         tree_items.insert(TREE_XATTR, items);
     }
+    if let Some(entry) = roots.get(&TREE_QUOTA).copied() {
+        let items = walk_tree(
+            dev,
+            &ctx,
+            TREE_QUOTA,
+            entry.root,
+            entry.generation,
+            &mut visited,
+            &mut tree_blocks,
+        )?;
+        tree_items.insert(TREE_QUOTA, items);
+    }
 
     // ---- snapshots --------------------------------------------------------
     // Tree 8 records are live metadata.  Decode them, reject duplicates and
@@ -725,6 +740,42 @@ fn check_device<D: BlockDevice>(
         }
         for b in pins.written_data {
             pinned_written.insert(b);
+        }
+    }
+
+    // ---- quota records ----------------------------------------------------
+    // Tree 10 records must decode, use a known type, and their usage must not
+    // exceed their own hard limits.  fsck does not demand that the stored
+    // `used_*` equals the current inode-tree usage: a crash between a data
+    // commit and the quota record update leaves the record stale-but-sane,
+    // and the mount heals it.  A stored usage above a hard limit is an
+    // accounting bug and is rejected.
+    let mut quota_count = 0usize;
+    if let Some(items) = tree_items.get(&TREE_QUOTA) {
+        let mut seen: HashSet<(u8, u64)> = HashSet::new();
+        for (key, value) in items {
+            quota_count += 1;
+            let (quota_type, id) =
+                decode_quota_key(key).map_err(|e| CheckError(e.to_string()))?;
+            if ffs2_core::quota::QuotaType::from_u8(quota_type).is_none() {
+                return err(format!("quota: unknown type {quota_type}"));
+            }
+            if !seen.insert((quota_type, id)) {
+                return err(format!("quota: duplicate {quota_type}/{id}"));
+            }
+            if value.len() != ffs2_core::quota::QUOTA_RECORD_SIZE {
+                return err(format!("quota {quota_type}/{id}: record size {}", value.len()));
+            }
+            let mut buf = [0u8; ffs2_core::quota::QUOTA_RECORD_SIZE];
+            buf.copy_from_slice(value);
+            let rec = ffs2_core::quota::QuotaRecord::decode(&buf)
+                .map_err(|e| CheckError(format!("quota {quota_type}/{id}: {e}")))?;
+            if rec.over_hard() {
+                return err(format!(
+                    "quota {quota_type}/{id}: stored usage {}B/{}i exceeds a hard limit {}B/{}i",
+                    rec.used_bytes, rec.used_inodes, rec.hard_bytes, rec.hard_inodes
+                ));
+            }
         }
     }
 
@@ -1397,6 +1448,7 @@ fn check_device<D: BlockDevice>(
         checksums: checksum_items.len(),
         snapshots: snapshot_records.len(),
         xattrs: xattr_count,
+        quotas: quota_count,
     })
 }
 

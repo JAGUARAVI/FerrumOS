@@ -32,5 +32,8 @@ python3 tests/ffs2/test_write.py
 echo "== Python bounded fsck --repair suite (dry-run, atomic replace, refusals) =="
 python3 tests/ffs2/test_repair.py
 
+echo "== Python quota tree + fallocate/punch suite =="
+python3 tests/ffs2/test_quota.py
+
 echo "== Host-only performance sanity (64 MiB + 10k files) =="
 python3 tests/ffs2/perf.py

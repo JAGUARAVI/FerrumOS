@@ -577,6 +577,39 @@ fn check_small(base: &[u8]) -> Result<(), isize> {
     Ok(())
 }
 
+/// 4Kn NVMe volume: same root/nested/big layout as `check_small`, proving a
+/// 4096-byte boot-sector NTFS volume mounts over the 4096-byte device path
+/// (every LCN, MFT record and INDX block is addressed in bytes).
+fn check_4kn(base: &[u8]) -> Result<(), isize> {
+    let mut p = [0u8; 240];
+    tick(51);
+    mount_line(base, NTFS_MOUNT_KIND)?;
+    expect_count(base, 3)?;
+    let n = join(base, b"/hello.txt", &mut p).unwrap();
+    expect_at(&p[..n], 0, HELLO)?;
+    hash_file(&p[..n])?;
+    let n = join(base, b"/big.bin", &mut p).unwrap();
+    let big = &p[..n];
+    let m = stat_line(big)?;
+    if m.size != BIG_SIZE {
+        return Err(-1);
+    }
+    pattern_at(big, 0, b'B', 512, 512)?;
+    pattern_at(big, 39, b'B', 512, 32)?;
+    hash_file(big)?;
+    let n = join(base, b"/dir/nested.txt", &mut p).unwrap();
+    expect_at(&p[..n], 0, NESTED)?;
+    hash_file(&p[..n])?;
+    let n = join(base, b"/dir", &mut p).unwrap();
+    expect_count(&p[..n], 1)?;
+    // The volume is read-only: a mutator must fail.
+    let mut mp = [0u8; 240];
+    let mn = join(base, b"/hello.txt", &mut mp).unwrap();
+    expect_erofs(b"unlink", unlink(&mp[..mn]))?;
+    tick(52);
+    Ok(())
+}
+
 fn check_dirty(base: &[u8]) -> Result<(), isize> {
     let mut p = [0u8; 240];
     tick(41);
@@ -599,7 +632,7 @@ fn check_dirty(base: &[u8]) -> Result<(), isize> {
 pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
     let base = unsafe { argv_get(argc, argv, 1) }.unwrap_or(b"");
     if base.is_empty() {
-        println!("usage: ntfs_probe <mountpoint> main|frag|small|dirty");
+        println!("usage: ntfs_probe <mountpoint> main|frag|small|dirty|4kn");
         return 2;
     }
     let mode = unsafe { argv_get(argc, argv, 2) }.unwrap_or(b"main");
@@ -608,6 +641,7 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
         b"frag" => check_frag(base),
         b"small" => check_small(base),
         b"dirty" => check_dirty(base),
+        b"4kn" => check_4kn(base),
         _ => {
             println!("ntfs_probe: unknown mode");
             return 2;
