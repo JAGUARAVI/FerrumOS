@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=QuickShell
+Comment=QtQuick Wayland shell (FerrumOS)
+Exec=env QT_QPA_PLATFORM=wayland quickshell -p /disk/share/quickshell/endpoint
+TryExec=/disk/bin/quickshell
+Type=Application
+DesktopNames=Hyprland
+X-Ferrum-Abi=linux
+X-Ferrum-Shell-Config=/disk/share/quickshell/endpoint
