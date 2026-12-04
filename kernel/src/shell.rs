@@ -676,6 +676,10 @@ fn execute(text: &str) {
             let failures = crate::net::tcp_selftest();
             crate::kprintln!("TCPSELFTEST-RC failures={}", failures);
         }
+        "netselftest" => {
+            let failures = crate::net::net_maturity_selftest();
+            crate::kprintln!("NETSELFTEST-RC failures={}", failures);
+        }
         "ipv4fragselftest" => {
             let failures = crate::net::ipv4_frag_selftest();
             crate::kprintln!("IPV4-FRAG-SELFTEST-RC failures={}", failures);
@@ -735,6 +739,40 @@ fn execute(text: &str) {
                 crate::kprintln!("usage: resolve <hostname>");
             }
         }
+        "resolve6" => {
+            if n > 1 {
+                match crate::net::resolve_v6(args[1]) {
+                    Ok(a) => {
+                        let mut buf = [0u8; 64];
+                        let len = crate::net::ipv6_to_string(&a, &mut buf);
+                        crate::kprintln!(
+                            "resolve6: {} -> {}",
+                            args[1],
+                            core::str::from_utf8(&buf[..len]).unwrap_or("?")
+                        );
+                    }
+                    Err(e) => crate::kprintln!("resolve6: {}: {}", args[1], e),
+                }
+            } else {
+                crate::kprintln!("usage: resolve6 <hostname>");
+            }
+        }
+        "dhcp6" => match crate::net::dhcp6(3000) {
+            Ok(srv) => {
+                let mut buf = [0u8; 64];
+                let len = crate::net::ipv6_to_string(&srv, &mut buf);
+                crate::kprintln!(
+                    "dhcp6: lease from {} ok",
+                    core::str::from_utf8(&buf[..len]).unwrap_or("?")
+                );
+            }
+            Err(e) => crate::kprintln!("dhcp6: {}", e),
+        },
+        "ipv6status" => crate::net::ipv6_status_cmd(),
+        // tc-netem-like software loss/reorder injector:
+        //   netem on <loss%> <dup%> <reorder%> <delay_ms> [seed]
+        //   netem off | netem status
+        "netem" => netem_cmd(&args[1..n]),
         "http" => {
             if n > 1 {
                 http_cmd(args[1]);
@@ -2685,6 +2723,78 @@ fn print_offload() {
         off.rx_csum_unknown,
         off.tx_csum_offload,
         off.tx_csum_fallback
+    );
+}
+
+/// `netem`: control the in-kernel software loss/reorder injector.
+fn netem_cmd(args: &[&str]) {
+    let Some(sub) = args.first() else {
+        crate::kprintln!("usage: netem on <loss%> <dup%> <reorder%> <delay_ms> [seed] | off | status");
+        return;
+    };
+    match *sub {
+        "off" => {
+            crate::net::netem_disable();
+            crate::kprintln!("netem: disabled");
+        }
+        "status" => netem_print(),
+        "on" => {
+            let parse = |i: usize| -> Option<u32> {
+                args.get(i).and_then(|v| v.parse::<u32>().ok())
+            };
+            let (Some(loss), Some(dup), Some(reorder), Some(delay)) =
+                (parse(1), parse(2), parse(3), parse(4))
+            else {
+                crate::kprintln!("usage: netem on <loss%> <dup%> <reorder%> <delay_ms> [seed]");
+                return;
+            };
+            let seed = parse(5).unwrap_or(0x1234_5678);
+            crate::net::netem_set(
+                true,
+                loss.min(100) as u8,
+                dup.min(100) as u8,
+                reorder.min(100) as u8,
+                delay,
+                seed,
+            );
+            crate::kprintln!(
+                "netem: on loss={}% dup={}% reorder={}% delay={}ms seed={:#x}",
+                loss.min(100),
+                dup.min(100),
+                reorder.min(100),
+                delay,
+                seed
+            );
+        }
+        _ => crate::kprintln!("usage: netem on <loss%> <dup%> <reorder%> <delay_ms> [seed] | off | status"),
+    }
+}
+
+fn netem_print() {
+    let s = crate::net::netem_stats();
+    crate::kprintln!(
+        "netem: {} loss={}% dup={}% reorder={}% delay={}ms seed={:#x}",
+        if s.enabled { "on" } else { "off" },
+        s.loss_pct,
+        s.dup_pct,
+        s.reorder_pct,
+        s.delay_ms,
+        s.seed
+    );
+    crate::kprintln!(
+        "netem: passed={} dropped={} duplicated={} reordered={}",
+        s.passed,
+        s.dropped,
+        s.duplicated,
+        s.reordered
+    );
+    crate::kprintln!(
+        "NETEM-STATUS enabled={} passed={} dropped={} duplicated={} reordered={}",
+        s.enabled as u8,
+        s.passed,
+        s.dropped,
+        s.duplicated,
+        s.reordered
     );
 }
 

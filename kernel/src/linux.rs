@@ -14073,9 +14073,15 @@ const IP_PASSSEC: u64 = 18;
 const IP_TRANSPARENT: u64 = 19;
 const TCP_NODELAY: u64 = 1;
 const TCP_MAXSEG: u64 = 2;
+const TCP_CORK: u64 = 3;
 const TCP_KEEPIDLE: u64 = 4;
 const TCP_KEEPINTVL: u64 = 5;
 const TCP_KEEPCNT: u64 = 6;
+const TCP_SYNCNT: u64 = 7;
+// Linux IPV6_* values (include/uapi/linux/in6.h); they deliberately differ
+// from the IPPROTO_IP numbers above.
+const IPV6_RECVPKTINFO: u64 = 49;
+const IPV6_PKTINFO: u64 = 50;
 
 fn socket_type(t: u64) -> Result<(u8, bool, bool), i32> {
     let base = (t & 0xf) as u8;
@@ -15612,9 +15618,59 @@ fn sys_recvmsg(r: &LinuxRegs) -> i64 {
                     }
                 }
                 if mh.control != 0 {
-                    // No IP control messages are generated yet; an empty
-                    // control buffer is the honest result, not stale bytes.
-                    if write_user(pml4, r.rsi + 40, &0u64.to_le_bytes()).is_err() {
+                    // IP_PKTINFO/IPV6_PKTINFO: report the local destination
+                    // address and the ingress interface.  The cmsg carries a
+                    // struct in_pktinfo (12 bytes: ifindex, spec_dst, addr)
+                    // or struct in6_pktinfo (20 bytes: addr, ifindex), with
+                    // the standard 16-byte cmsghdr prefix.
+                    let mut control: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+                    if crate::net::socket_wants_pktinfo(id) {
+                        if family == Some(AF_INET6 as u8) {
+                            if let Some((addr, ifidx)) = crate::net::socket_last_dst_v6(id) {
+                                let mut payload = [0u8; 20];
+                                payload[0..16].copy_from_slice(&addr);
+                                payload[16..20].copy_from_slice(&(ifidx as u32).to_le_bytes());
+                                control.extend_from_slice(&36u64.to_le_bytes());
+                                control
+                                    .extend_from_slice(&(IPPROTO_IPV6 as i32).to_le_bytes());
+                                control.extend_from_slice(&(IPV6_PKTINFO as i32).to_le_bytes());
+                                control.extend_from_slice(&payload);
+                            }
+                        } else if let Some((dst, ifidx)) = crate::net::socket_last_dst(id) {
+                            let mut payload = [0u8; 12];
+                            payload[0..4].copy_from_slice(&(ifidx as u32).to_le_bytes());
+                            payload[4..8].copy_from_slice(&dst.to_be_bytes());
+                            payload[8..12].copy_from_slice(&dst.to_be_bytes());
+                            control.extend_from_slice(&28u64.to_le_bytes());
+                            control.extend_from_slice(&(IPPROTO_IP as i32).to_le_bytes());
+                            control.extend_from_slice(&(IP_PKTINFO as i32).to_le_bytes());
+                            control.extend_from_slice(&payload);
+                        }
+                    }
+                    if !control.is_empty() {
+                        let space = mh.controllen as usize;
+                        let take = control.len().min(space);
+                        if take > 0 && write_user(pml4, mh.control, &control[..take]).is_err() {
+                            return EFAULT as i64;
+                        }
+                        let copied = if take == control.len() {
+                            take as u64
+                        } else {
+                            // Linux sets MSG_CTRUNC when the control buffer
+                            // is too small to hold a whole message.
+                            0
+                        };
+                        if write_user(pml4, r.rsi + 40, &copied.to_le_bytes()).is_err() {
+                            return EFAULT as i64;
+                        }
+                        if take < control.len() {
+                            let flags = MSG_CTRUNC;
+                            if write_user(pml4, r.rsi + 48, &flags.to_le_bytes()).is_err() {
+                                return EFAULT as i64;
+                            }
+                            return got as i64;
+                        }
+                    } else if write_user(pml4, r.rsi + 40, &0u64.to_le_bytes()).is_err() {
                         return EFAULT as i64;
                     }
                 }
@@ -15868,64 +15924,133 @@ fn sys_setsockopt(r: &LinuxRegs) -> i64 {
                 fdtable::open_put(open);
                 return ret;
             }
+            // Read one integer option value, or fail like Linux does for a
+            // missing/short buffer.
+            let read_i32 = |pml4: u64| -> Result<i32, i64> {
+                if optlen < 4 || r.r10 == 0 {
+                    return Err(EINVAL as i64);
+                }
+                let mut b = [0u8; 4];
+                if copy_from_user(pml4, r.r10, &mut b).is_err() {
+                    return Err(EFAULT as i64);
+                }
+                Ok(i32::from_le_bytes(b))
+            };
+            // `apply` maps an option onto the net-module matrix and turns a
+            // protocol mismatch into ENOPROTOOPT: a knob that is silently
+            // accepted but does nothing is worse than a truthful error.
+            let apply = |opt: crate::net::SockOpt| -> i64 {
+                match crate::net::socket_set_option(id, opt) {
+                    None => EBADF as i64,
+                    Some(true) => 0,
+                    Some(false) => ENOPROTOOPT as i64,
+                }
+            };
             let ret = if level == SOL_SOCKET {
                 match optname {
-                    SO_REUSEADDR | SO_REUSEPORT | SO_KEEPALIVE => {
-                        if optlen < 4 || r.r10 == 0 {
+                    SO_REUSEADDR => match read_i32(pml4) {
+                        Ok(v) => apply(crate::net::SockOpt::ReuseAddr(v != 0)),
+                        Err(e) => e,
+                    },
+                    SO_REUSEPORT => match read_i32(pml4) {
+                        Ok(v) => apply(crate::net::SockOpt::ReusePort(v != 0)),
+                        Err(e) => e,
+                    },
+                    SO_KEEPALIVE => match read_i32(pml4) {
+                        Ok(v) => apply(crate::net::SockOpt::KeepAlive(v != 0)),
+                        Err(e) => e,
+                    },
+                    SO_SNDBUF => match read_i32(pml4) {
+                        Ok(v) => apply(crate::net::SockOpt::SndBuf(v.max(0) as u32)),
+                        Err(e) => e,
+                    },
+                    SO_RCVBUF => match read_i32(pml4) {
+                        Ok(v) => apply(crate::net::SockOpt::RcvBuf(v.max(0) as u32)),
+                        Err(e) => e,
+                    },
+                    SO_LINGER => {
+                        // struct linger { int l_onoff; int l_linger; }
+                        if optlen < 8 || r.r10 == 0 {
                             EINVAL as i64
                         } else {
-                            let mut b = [0u8; 4];
+                            let mut b = [0u8; 8];
                             if copy_from_user(pml4, r.r10, &mut b).is_err() {
                                 EFAULT as i64
                             } else {
-                                let on = i32::from_le_bytes(b) != 0;
-                                let ok = match optname {
-                                    SO_REUSEADDR => crate::net::socket_set_reuseaddr(id, on),
-                                    SO_REUSEPORT => crate::net::socket_set_reuseport(id, on),
-                                    _ => true,
-                                };
-                                if ok { 0 } else { EBADF as i64 }
+                                let on = i32::from_le_bytes(b[0..4].try_into().unwrap());
+                                let secs = i32::from_le_bytes(b[4..8].try_into().unwrap());
+                                apply(crate::net::SockOpt::Linger(
+                                    on != 0,
+                                    secs.max(0) as u32,
+                                ))
                             }
                         }
                     }
-                    SO_SNDBUF | SO_RCVBUF | SO_BROADCAST | SO_PRIORITY | SO_RCVLOWAT
-                    | SO_SNDLOWAT | SO_LINGER | SO_RCVTIMEO | SO_SNDTIMEO => 0,
+                    SO_BROADCAST | SO_PRIORITY | SO_RCVLOWAT | SO_SNDLOWAT | SO_RCVTIMEO
+                    | SO_SNDTIMEO => 0,
                     _ => ENOPROTOOPT as i64,
                 }
             } else if level == IPPROTO_TCP {
                 match optname {
-                    TCP_NODELAY | TCP_MAXSEG | TCP_KEEPIDLE | TCP_KEEPINTVL | TCP_KEEPCNT => 0,
+                    TCP_NODELAY => match read_i32(pml4) {
+                        Ok(v) => apply(crate::net::SockOpt::NoDelay(v != 0)),
+                        Err(e) => e,
+                    },
+                    TCP_CORK => match read_i32(pml4) {
+                        Ok(v) => apply(crate::net::SockOpt::Cork(v != 0)),
+                        Err(e) => e,
+                    },
+                    TCP_KEEPIDLE => match read_i32(pml4) {
+                        Ok(v) => apply(crate::net::SockOpt::KeepIdle(v.max(1) as u32)),
+                        Err(e) => e,
+                    },
+                    TCP_KEEPINTVL => match read_i32(pml4) {
+                        Ok(v) => apply(crate::net::SockOpt::KeepIntvl(v.max(1) as u32)),
+                        Err(e) => e,
+                    },
+                    TCP_KEEPCNT => match read_i32(pml4) {
+                        Ok(v) => apply(crate::net::SockOpt::KeepCnt(v.max(1) as u32)),
+                        Err(e) => e,
+                    },
+                    TCP_MAXSEG => match read_i32(pml4) {
+                        Ok(v) => apply(crate::net::SockOpt::MaxSeg(v.max(0) as u32)),
+                        Err(e) => e,
+                    },
+                    TCP_SYNCNT => match read_i32(pml4) {
+                        Ok(v) => apply(crate::net::SockOpt::SynCnt(v.max(1) as u32)),
+                        Err(e) => e,
+                    },
                     _ => ENOPROTOOPT as i64,
                 }
             } else if level == IPPROTO_IPV6 {
                 match optname {
-                    IPV6_V6ONLY => {
-                        if optlen < 4 || r.r10 == 0 {
-                            EINVAL as i64
-                        } else {
-                            let mut b = [0u8; 4];
-                            if copy_from_user(pml4, r.r10, &mut b).is_err() {
-                                EFAULT as i64
-                            } else if i32::from_le_bytes(b) != 0 {
-                                // AF_INET6 sockets are v6-only; accepting
-                                // zero would promise mapped-address support.
-                                0
-                            } else {
-                                EOPNOTSUPP as i64
-                            }
-                        }
-                    }
+                    IPV6_V6ONLY => match read_i32(pml4) {
+                        Ok(v) => apply(crate::net::SockOpt::V6Only(v != 0)),
+                        Err(e) => e,
+                    },
+                    IPV6_RECVPKTINFO | IPV6_PKTINFO => match read_i32(pml4) {
+                        Ok(v) => apply(crate::net::SockOpt::PktInfo(v != 0)),
+                        Err(e) => e,
+                    },
                     _ => ENOPROTOOPT as i64,
                 }
             } else if level == IPPROTO_IP {
-                // Common IP-level knobs are accepted as no-ops.  glibc's
-                // resolver sets IP_RECVERR on its DNS socket; rejecting it
-                // makes getaddrinfo fail before the query is sent.  Multicast
-                // membership options are deliberately not claimed.
                 match optname {
-                    IP_TOS | IP_TTL | IP_PKTINFO | IP_MTU_DISCOVER | IP_RECVERR
-                    | IP_RECVTTL | IP_RECVTOS | IP_MTU | IP_FREEBIND | IP_PASSSEC
-                    | IP_TRANSPARENT => 0,
+                    IP_PKTINFO => match read_i32(pml4) {
+                        Ok(v) => apply(crate::net::SockOpt::PktInfo(v != 0)),
+                        Err(e) => e,
+                    },
+                    IP_MTU_DISCOVER => match read_i32(pml4) {
+                        Ok(v) => apply(crate::net::SockOpt::MtuDiscover(v.max(0) as u8)),
+                        Err(e) => e,
+                    },
+                    // TOS/TTL, RECVERR/RECVTTL/RECVTOS, FREEBIND, PASSSEC and
+                    // TRANSPARENT are accepted as documented no-ops: this
+                    // stack has one priority class, records no TTL and has no
+                    // raw sockets.  glibc's resolver needs IP_RECVERR to be
+                    // accepted or getaddrinfo fails before sending.
+                    IP_TOS | IP_TTL | IP_RECVERR | IP_RECVTTL | IP_RECVTOS | IP_MTU
+                    | IP_FREEBIND | IP_PASSSEC | IP_TRANSPARENT => 0,
                     _ => ENOPROTOOPT as i64,
                 }
             } else {
@@ -15994,10 +16119,14 @@ fn sys_getsockopt(r: &LinuxRegs) -> i64 {
             let cap = u32::from_le_bytes(cb) as usize;
             let mut out = [0u8; 16];
             let reuse = crate::net::socket_reuse_flags(id).unwrap_or((false, false));
+            let proto_is_tcp = proto == Some(crate::net::SOCK_TCP);
+            let get = |opt: crate::net::SockOpt| -> Option<crate::net::SockOptValue> {
+                crate::net::socket_get_option(id, opt)
+            };
             let n = if r.rsi == IPPROTO_IP {
                 match r.rdx {
-                    IP_TOS | IP_MTU_DISCOVER | IP_RECVERR | IP_RECVTTL | IP_RECVTOS
-                    | IP_FREEBIND | IP_PASSSEC | IP_TRANSPARENT => {
+                    IP_TOS | IP_RECVERR | IP_RECVTTL | IP_RECVTOS | IP_FREEBIND
+                    | IP_PASSSEC | IP_TRANSPARENT => {
                         out[0..4].copy_from_slice(&0i32.to_le_bytes());
                         4
                     }
@@ -16006,18 +16135,101 @@ fn sys_getsockopt(r: &LinuxRegs) -> i64 {
                         4
                     }
                     IP_MTU => {
-                        out[0..4].copy_from_slice(&1500i32.to_le_bytes());
+                        // Report the connection's current PMTU when the socket
+                        // has learned a smaller one; otherwise the link MTU.
+                        let v = match get(crate::net::SockOpt::MaxSeg(0)) {
+                            Some(x) if proto_is_tcp && x.value > 0 => {
+                                x.value + 20 + 20
+                            }
+                            _ => 1500,
+                        };
+                        out[0..4].copy_from_slice(&v.to_le_bytes());
                         4
                     }
+                    IP_MTU_DISCOVER => match get(crate::net::SockOpt::MtuDiscover(0)) {
+                        Some(x) => {
+                            out[0..4].copy_from_slice(&x.value.to_le_bytes());
+                            4
+                        }
+                        None => return EBADF as i64,
+                    },
+                    IP_PKTINFO => match get(crate::net::SockOpt::PktInfo(false)) {
+                        Some(x) => {
+                            out[0..4].copy_from_slice(&x.value.to_le_bytes());
+                            4
+                        }
+                        None => return EBADF as i64,
+                    },
+                    _ => return ENOPROTOOPT as i64,
+                }
+            } else if r.rsi == IPPROTO_TCP {
+                match r.rdx {
+                    TCP_NODELAY => match get(crate::net::SockOpt::NoDelay(false)) {
+                        Some(x) => {
+                            out[0..4].copy_from_slice(&x.value.to_le_bytes());
+                            4
+                        }
+                        None => return EBADF as i64,
+                    },
+                    TCP_CORK => match get(crate::net::SockOpt::Cork(false)) {
+                        Some(x) => {
+                            out[0..4].copy_from_slice(&x.value.to_le_bytes());
+                            4
+                        }
+                        None => return EBADF as i64,
+                    },
+                    TCP_KEEPIDLE => match get(crate::net::SockOpt::KeepIdle(0)) {
+                        Some(x) => {
+                            out[0..4].copy_from_slice(&x.value.to_le_bytes());
+                            4
+                        }
+                        None => return EBADF as i64,
+                    },
+                    TCP_KEEPINTVL => match get(crate::net::SockOpt::KeepIntvl(0)) {
+                        Some(x) => {
+                            out[0..4].copy_from_slice(&x.value.to_le_bytes());
+                            4
+                        }
+                        None => return EBADF as i64,
+                    },
+                    TCP_KEEPCNT => match get(crate::net::SockOpt::KeepCnt(0)) {
+                        Some(x) => {
+                            out[0..4].copy_from_slice(&x.value.to_le_bytes());
+                            4
+                        }
+                        None => return EBADF as i64,
+                    },
+                    TCP_MAXSEG => match get(crate::net::SockOpt::MaxSeg(0)) {
+                        Some(x) => {
+                            out[0..4].copy_from_slice(&x.value.to_le_bytes());
+                            4
+                        }
+                        None => return EBADF as i64,
+                    },
                     _ => return ENOPROTOOPT as i64,
                 }
             } else if r.rsi == IPPROTO_IPV6 {
                 match r.rdx {
                     IPV6_V6ONLY => {
-                        // This stack has no mapped-address/dual-stack
-                        // semantics, so every AF_INET6 socket is v6-only.
-                        out[0..4].copy_from_slice(&1i32.to_le_bytes());
-                        4
+                        // Truthful: the default (0) means a v4-mapped
+                        // destination is accepted, which this stack now
+                        // implements.
+                        match get(crate::net::SockOpt::V6Only(false)) {
+                            Some(x) => {
+                                out[0..4].copy_from_slice(&x.value.to_le_bytes());
+                                4
+                            }
+                            None => return EBADF as i64,
+                        }
+                    }
+                    IPV6_PKTINFO | IPV6_RECVPKTINFO => {
+                        match get(crate::net::SockOpt::PktInfo(false)) {
+                            Some(x) => {
+                                out[0..4].copy_from_slice(&x.value.to_le_bytes());
+                                4
+                            }
+                            None => return EBADF as i64,
+                        }
                     }
                     _ => return ENOPROTOOPT as i64,
                 }
@@ -16035,7 +16247,9 @@ fn sys_getsockopt(r: &LinuxRegs) -> i64 {
                     4
                 }
                 SO_ERROR => {
-                    out[0..4].copy_from_slice(&0i32.to_le_bytes());
+                    // A pending ICMP-derived error is consumed by this read.
+                    let e = crate::net::socket_take_error(id);
+                    out[0..4].copy_from_slice(&e.to_le_bytes());
                     4
                 }
                 SO_DOMAIN => {
@@ -16055,27 +16269,46 @@ fn sys_getsockopt(r: &LinuxRegs) -> i64 {
                     out[0..4].copy_from_slice(&(reuse.1 as i32).to_le_bytes());
                     4
                 }
-                SO_KEEPALIVE | SO_BROADCAST | SO_PRIORITY | SO_RCVLOWAT | SO_SNDLOWAT => {
+                SO_KEEPALIVE => match get(crate::net::SockOpt::KeepAlive(false)) {
+                    Some(x) => {
+                        out[0..4].copy_from_slice(&x.value.to_le_bytes());
+                        4
+                    }
+                    None => return EBADF as i64,
+                },
+                SO_BROADCAST | SO_PRIORITY | SO_RCVLOWAT | SO_SNDLOWAT => {
                     out[0..4].copy_from_slice(&0i32.to_le_bytes());
                     4
                 }
-                SO_LINGER => 8,
+                SO_LINGER => {
+                    // struct linger { int l_onoff; int l_linger; }
+                    let (on, secs) = match get(crate::net::SockOpt::Linger(false, 0)) {
+                        Some(x) => (x.value, x.value2),
+                        None => return EBADF as i64,
+                    };
+                    out[0..4].copy_from_slice(&on.to_le_bytes());
+                    out[4..8].copy_from_slice(&secs.to_le_bytes());
+                    8
+                }
                 SO_RCVTIMEO | SO_SNDTIMEO => 16,
-                // Report the buffers the socket really has.  This used to be a
-                // hardcoded 8192 for both, while the receive ring is 96 KiB and
-                // the TCP send queue 24 KiB, so a caller sizing its reads from
-                // `getsockopt(SO_RCVBUF)` under-read by an order of magnitude.
-                // Linux doubles these values to account for per-buffer
-                // bookkeeping; a program that compares them only needs the
-                // real figure, so report it directly.
-                SO_SNDBUF => {
-                    out[0..4].copy_from_slice(&(crate::net::TCP_SNDBUF as i32).to_le_bytes());
-                    4
-                }
-                SO_RCVBUF => {
-                    out[0..4].copy_from_slice(&(crate::net::SOCK_RX as i32).to_le_bytes());
-                    4
-                }
+                // Report the buffer the socket really has, honouring a
+                // successful SO_RCVBUF/SO_SNDBUF request.  Linux doubles these
+                // values for per-buffer bookkeeping; a caller that sizes its
+                // reads from this only needs a truthful figure.
+                SO_SNDBUF => match get(crate::net::SockOpt::SndBuf(0)) {
+                    Some(x) => {
+                        out[0..4].copy_from_slice(&x.value.to_le_bytes());
+                        4
+                    }
+                    None => return EBADF as i64,
+                },
+                SO_RCVBUF => match get(crate::net::SockOpt::RcvBuf(0)) {
+                    Some(x) => {
+                        out[0..4].copy_from_slice(&x.value.to_le_bytes());
+                        4
+                    }
+                    None => return EBADF as i64,
+                },
                 _ => return ENOPROTOOPT as i64,
                 }
             };

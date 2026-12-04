@@ -124,6 +124,19 @@ pub struct Iface {
     pub ipv6_ra_ms: u32,
     pub ipv6_dad_active: bool,
     pub ipv6_dad_conflict: bool,
+    /// DHCPv6 stateful address lease (RFC 8415): DUID, server, IA_NA address,
+    /// preferred/valid lifetimes and the T1/T2 renewal timers.  Zero
+    /// `dhcp6_server` means no lease.
+    pub dhcp6_server: [u8; 16],
+    pub dhcp6_addr: [u8; 16],
+    pub dhcp6_preferred_lt: u32,
+    pub dhcp6_valid_lt: u32,
+    pub dhcp6_t1: u32,
+    pub dhcp6_t2: u32,
+    pub dhcp6_lease_start_ms: u32,
+    /// RDNSS server installed from an RA/RDNSS option (RFC 8106); `::` means
+    /// none.  This is the resolver an AAAA lookup uses when it is set.
+    pub ipv6_dns: [u8; 16],
     pub ndp: [NdpEntry; NDP_ENTRIES],
     pub ndp_next: usize,
     /// Logical packet counters.  A VLAN frame is counted on the VLAN
@@ -177,6 +190,14 @@ impl Iface {
             ipv6_ra_ms: 0,
             ipv6_dad_active: false,
             ipv6_dad_conflict: false,
+            dhcp6_server: [0; 16],
+            dhcp6_addr: [0; 16],
+            dhcp6_preferred_lt: 0,
+            dhcp6_valid_lt: 0,
+            dhcp6_t1: 0,
+            dhcp6_t2: 0,
+            dhcp6_lease_start_ms: 0,
+            ipv6_dns: [0; 16],
             ndp: [NdpEntry::empty(); NDP_ENTRIES],
             ndp_next: 0,
             rx_packets: 0,
