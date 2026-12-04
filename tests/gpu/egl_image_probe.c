@@ -697,14 +697,21 @@ int main(int argc, char **argv)
                     ok("GBM-WINDOW-SURFACE");
                     EGLint si = 0;
                     // Mesa's EGL_DRM (GBM) platform has no swap-interval
-                    // extension (eglSwapInterval -> EGL_BAD_MATCH), and its
-                    // swap-interval range is [1,1] (no unsynced mode).  Query
-                    // the range and record both facts honestly.  Swap interval
-                    // is per-context, so this belongs after the context.
-                    if (eglQuerySurface(gd, ws, EGL_MIN_SWAP_INTERVAL, &si))
-                        printf("EGLIMG-GBM-MIN-SWAP-INTERVAL %d\n", si);
-                    if (eglQuerySurface(gd, ws, EGL_MAX_SWAP_INTERVAL, &si))
-                        printf("EGLIMG-GBM-MAX-SWAP-INTERVAL %d\n", si);
+                    // extension (eglSwapInterval -> EGL_BAD_MATCH) and does
+                    // not answer EGL_MIN/MAX_SWAP_INTERVAL either; record the
+                    // exact result instead of assuming a range.  Swap
+                    // interval is per-context, so this belongs after the
+                    // context exists.
+                    int min_ok =
+                        eglQuerySurface(gd, ws, EGL_MIN_SWAP_INTERVAL, &si) ==
+                        EGL_TRUE;
+                    printf("EGLIMG-GBM-MIN-SWAP-INTERVAL %s\n",
+                           min_ok ? "present" : "absent");
+                    int max_ok =
+                        eglQuerySurface(gd, ws, EGL_MAX_SWAP_INTERVAL, &si) ==
+                        EGL_TRUE;
+                    printf("EGLIMG-GBM-MAX-SWAP-INTERVAL %s\n",
+                           max_ok ? "present" : "absent");
                     EGLContext gctx = eglCreateContext(gd, wcfg, EGL_NO_CONTEXT,
                                                        ca2);
                     if (gctx != EGL_NO_CONTEXT &&
@@ -713,12 +720,15 @@ int main(int argc, char **argv)
                                              &si))
                             si = 0;
                         printf("EGLIMG-GBM-CONTEXT client_version=%d\n", si);
-                        if (eglSwapInterval(gd, 1))
+                        if (eglSwapInterval(gd, 1)) {
                             ok("GBM-SWAP-INTERVAL-1");
-                        else
+                            printf("EGLIMG-GBM-SWAP-INTERVAL-SUPPORTED\n");
+                        } else {
                             printf("EGLIMG-GBM-SWAP-INTERVAL-REJECTED egl=0x%x"
                                    " (Mesa EGL_DRM has no swap-interval "
                                    "extension; recorded)\n", eglGetError());
+                            printf("EGLIMG-GBM-SWAP-INTERVAL-UNSUPPORTED\n");
+                        }
                         draw_quadrants();
                         PFNEGLSWAPBUFFERSWITHDAMAGEKHRPROC swap_damage =
                             (PFNEGLSWAPBUFFERSWITHDAMAGEKHRPROC)

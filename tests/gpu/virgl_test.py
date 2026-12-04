@@ -838,8 +838,16 @@ def run_egl_image_gate(args, caps: dict) -> None:
             ("gbm-swap-interval",
              ("EGLIMG-GBM-SWAP-INTERVAL-1 OK" in clean or
               "EGLIMG-GBM-SWAP-INTERVAL-REJECTED" in clean)),
+            # The GBM platform may not implement swap-interval at all; the
+            # gate accepts either a working interval 1 or an explicitly
+            # recorded rejection, and requires the range query to be answered
+            # or recorded absent by name.
             ("gbm-swap-interval-range",
-             "EGLIMG-GBM-MAX-SWAP-INTERVAL" in clean),
+             ("EGLIMG-GBM-MAX-SWAP-INTERVAL present" in clean or
+              "EGLIMG-GBM-MAX-SWAP-INTERVAL absent" in clean)),
+            ("gbm-swap-interval-recorded",
+             ("EGLIMG-GBM-SWAP-INTERVAL-SUPPORTED" in clean or
+              "EGLIMG-GBM-SWAP-INTERVAL-UNSUPPORTED" in clean)),
             ("gbm-swap", "EGLIMG-GBM-SWAP OK" in clean),
             ("gbm-front-pixels", "EGLIMG-GBM-FRONT-PIXELS OK" in clean),
             ("result", "EGLIMG-PASS" in clean and
