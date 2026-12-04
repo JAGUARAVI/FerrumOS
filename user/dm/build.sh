@@ -102,4 +102,16 @@ echo "  sddm: sddm-greeter (Breeze-shaped theme client)"
 [ -s "$OUT/sddm-greeter.build.log" ] && echo "    (warnings: $OUT/sddm-greeter.build.log)"
 FERRUM_MAX_ELF_SIZE=$((2 * 1024 * 1024)) "$VALIDATE" "$OUT/sddm-greeter"
 
-echo "dm: greeter + ferrum-session + dm-auth + dm + sddm + sddm-greeter OK -> $OUT"
+echo "  gdm: gdm (static GDM-shaped manager)"
+"$RUSTC" "${STATIC[@]}" "$ROOT/user/dm/gdm.rs" -o "$OUT/gdm" \
+    2>"$OUT/gdm.build.log"
+[ -s "$OUT/gdm.build.log" ] && echo "    (warnings: $OUT/gdm.build.log)"
+FERRUM_MAX_ELF_SIZE=$((2 * 1024 * 1024)) "$VALIDATE" "$OUT/gdm"
+
+echo "  gdm: gdm-greeter (GDM-shaped theme client)"
+"$RUSTC" "${STATIC[@]}" "$ROOT/user/dm/gdm_greeter.rs" -o "$OUT/gdm-greeter" \
+    2>"$OUT/gdm-greeter.build.log"
+[ -s "$OUT/gdm-greeter.build.log" ] && echo "    (warnings: $OUT/gdm-greeter.build.log)"
+FERRUM_MAX_ELF_SIZE=$((2 * 1024 * 1024)) "$VALIDATE" "$OUT/gdm-greeter"
+
+echo "dm: greeter + ferrum-session + dm-auth + dm + sddm + sddm-greeter + gdm + gdm-greeter OK -> $OUT"

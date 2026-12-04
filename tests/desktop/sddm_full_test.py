@@ -74,6 +74,7 @@ SURFACE0 = (0x16, 0x1B, 0x28)
 SURFACE1 = (0x1D, 0x23, 0x33)
 MANTLE = (0x10, 0x14, 0x1F)
 BASE = (0x0B, 0x0E, 0x16)
+ACCENT_DIM = (0x3D, 0x4F, 0x80)
 
 PASS1 = "ferrum"
 PASS2 = "desktop2"
@@ -223,8 +224,7 @@ def make_image(work: str) -> str:
                  "libpam_keyinit.so", "libpam_gnome_keyring.so"):
         files.append((os.path.join(PAM, name), "/lib/" + name))
     # The real SDDM PAM stack plus its includes.
-    for name in ("sddm", "common-auth", "common-account", "common-password",
-                 "common-session"):
+    for name in ("ferrum-sddm",):
         files.append((os.path.join(ROOT, "tests", "pam", "pam.d", name),
                       "/etc/pam.d/" + name))
     files += [
@@ -242,10 +242,10 @@ def make_image(work: str) -> str:
          "/usr/share/sddm/themes/ferrum-breeze/metadata.desktop"),
     ]
     files += package_files(work)
-    flag = os.path.join(work, "dm.enabled")
+    flag = os.path.join(work, "sddm.enabled")
     with open(flag, "w", encoding="ascii") as f:
         f.write("1\n")
-    files.append((flag, "/etc/ferrum/dm.enabled"))
+    files.append((flag, "/etc/sddm.enabled"))
 
     list_path = os.path.join(work, "puts.txt")
     with open(list_path, "w", encoding="utf-8") as f:
@@ -368,12 +368,11 @@ def greeter_pixels(s, stage: str):
     check(px, sw, sh, g["button"][0] + 12, g["button"][1] + 12, ACCENT, "Sign in button")
     # The account list is its own pane: one pixel inside the list body.
     check(px, sw, sh, g["list"][0] + 8, g["list"][1] + 8, BASE, "account list body")
-    check(px, sw, sh, g["list"][0] + 12, g["list"][1] + 14, ACCENT_DIM, "selected account row")
+    # First row avatar tile: inside the circle, left of the centred initial.
+    check(px, sw, sh, g["list"][0] + 15, g["list"][1] + 20, ACCENT,
+          "selected account avatar")
     out(f"  PASS greeter pixels ({stage}): card={card[:4]} users_list={g['list'][:4]}")
     return sw, sh, g
-
-
-ACCENT_DIM = (0x3D, 0x4F, 0x80)
 
 
 def login(s, sw, sh, g, username: str, password: str, uid: int):
@@ -408,8 +407,8 @@ def run(work: str, image: str, keep: bool) -> tuple[bool, str, bytes]:
             raise w.Fail("kernel did not boot")
         out("  booted")
         start = 0
-        if not has_marker(s, b"dm: autostart enabled", 0, 600):
-            s.serial.send("spawn /disk/bin/sddm")
+        if not has_marker(s, b"sddm: autostart enabled", 0, 600):
+            s.serial.send("sddm")
             start = len(s.serial.all)
         expect(s, b"SDDM-READY", start, 900)
         expect(s, b"SDDM-LOGIND-READY", start, 900)
@@ -479,11 +478,25 @@ def run(work: str, image: str, keep: bool) -> tuple[bool, str, bytes]:
         # Lock with a live session: logind LockSessions must succeed.
         kstart = len(s.serial.all)
         s.serial.send("run /bin/loginctl lock-sessions")
-        expect(s, b"LOGINCTL-REPLY", kstart, 240)
+        expect(s, b"LOGINCTL-LOCK-SESSIONS-OK", kstart, 240)
         kt = bytes(s.serial.all)[kstart:]
         if b"AccessDenied" in kt:
             fail("LockSessions was refused for root: " + repr(kt[-1500:]))
         out("  PASS logind LockSessions with a live session")
+        # LockedHint must show on the session object afterwards.
+        m = re.search(rb"SESSION id=(\S+) uid=1000", lt)
+        if not m:
+            fail("cannot resolve the live session id for the lock check")
+        sid = m.group(1).decode()
+        sstart = len(s.serial.all)
+        s.serial.send(f"run /bin/loginctl session-status {sid}")
+        expect(s, b"SESSION id=", sstart, 240)
+        stt = bytes(s.serial.all)[sstart:]
+        if b"locked=true" not in stt:
+            fail("session LockedHint did not become true: " + repr(stt[-2000:]))
+        out("  PASS logind session LockedHint=true after LockSessions")
+        s.serial.send("run /bin/loginctl unlock-sessions")
+        expect(s, b"LOGINCTL-UNLOCK-SESSIONS-OK", sstart, 240)
 
         # Logout with the session's own q binding.
         end_start = len(s.serial.all)

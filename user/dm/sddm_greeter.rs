@@ -1333,8 +1333,11 @@ fn handle_button(g: &mut Greeter, x: i32, y: i32) -> bool {
     }
     if l.lock.contains(x, y) {
         slog!("SDDM-GREETER-LOCK-REQUEST");
-        let _ = write_all(0, b"LOCK\n");
-        g.set_error(b"Session lock requested (no active session on the greeter)");
+        if write_all(0, b"LOCK\n") != 5 {
+            g.set_error(b"cannot reach the login service");
+            return true;
+        }
+        g.clear_error();
         return true;
     }
     if l.user_list.contains(x, y) {

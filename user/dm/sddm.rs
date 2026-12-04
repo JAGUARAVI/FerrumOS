@@ -79,10 +79,10 @@ const GREETER_SOCK: &[u8] = b"/tmp/ferrum-dm-greeter/greeter.sock";
 const SESSION_SOCK: &[u8] = b"/tmp/ferrum-dm-session/session.sock";
 const DBUS_ADDR: &[u8] = b"/run/dbus/system_bus_socket";
 
-/// SDDM's own PAM service (the seed already ships `/etc/pam.d/sddm` with the
-/// GNOME-shaped common-* stack).  The old `ferrum-dm` service remains for the
-/// legacy `/bin/dm`; the packaged SDDM greeter uses the SDDM stack.
-const PAM_SERVICE: &[u8] = b"sddm";
+/// SDDM's own PAM service.  It is the GNOME/SDDM-shaped stack with
+/// `pam_systemd kernel=0 type=wayland` (the worker registers logind, sddm
+/// creates the kernel session leader itself).  `/bin/dm` keeps `ferrum-dm`.
+const PAM_SERVICE: &[u8] = b"ferrum-sddm";
 const SDDM_CONF: &[u8] = b"/disk/etc/sddm.conf";
 const SDDM_STATE: &[u8] = b"/disk/etc/sddm/state";
 const SDDM_STATE_DIR: &[u8] = b"/disk/etc/sddm";

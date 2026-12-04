@@ -43,6 +43,25 @@ pub extern "C" fn run() -> ! {
         crate::kprintln!("dm: autostart enabled by /disk/etc/ferrum/dm.enabled");
         start_dm();
     }
+    // Packaged SDDM is a separate boot service: `/disk/etc/sddm.enabled`
+    // selects `/bin/sddm` instead of the legacy native `/bin/dm`.  Both are
+    // display managers; the flag decides which one owns the seat so a test
+    // can never accidentally start two.
+    if !path_exists("/disk/etc/ferrum/dm.enabled")
+        && path_exists("/disk/etc/sddm.enabled")
+        && path_exists("/disk/bin/sddm")
+    {
+        crate::kprintln!("sddm: autostart enabled by /disk/etc/sddm.enabled");
+        start_sddm();
+    }
+    if !path_exists("/disk/etc/ferrum/dm.enabled")
+        && !path_exists("/disk/etc/sddm.enabled")
+        && path_exists("/disk/etc/gdm.enabled")
+        && path_exists("/disk/bin/gdm")
+    {
+        crate::kprintln!("gdm: autostart enabled by /disk/etc/gdm.enabled");
+        start_gdm();
+    }
 
     let mut line = [0u8; MAX_LINE];
     loop {
@@ -507,6 +526,12 @@ fn execute(text: &str) {
         // it for this session.
         "dm" => {
             start_dm();
+        }
+        "sddm" => {
+            start_sddm();
+        }
+        "gdm" => {
+            start_gdm();
         }
         "gui" | "desktop" | "startx" | "wayland" => {
             let mut want = settings_tiling();
@@ -3108,6 +3133,32 @@ fn wait_for_path(path: &str, timeout_ms: u64) -> bool {
 
 /// Start the display manager as a background service.  dm owns the greeter
 /// and session lifecycle; the shell keeps its serial management console.
+fn start_gdm() {
+    const GDM: &str = "/disk/bin/gdm";
+    if !path_exists(GDM) {
+        crate::kprintln!("gdm: {} is not in this image", GDM);
+        return;
+    }
+    let parent = sched::current_pid();
+    match unsafe { crate::user::spawn(GDM, &["gdm"], parent) } {
+        Ok(pid) => crate::kprintln!("gdm: pid {} (greeter owns the display)", pid),
+        Err(e) => crate::kprintln!("gdm: cannot start {}: {}", GDM, e),
+    }
+}
+
+fn start_sddm() {
+    const SDDM: &str = "/disk/bin/sddm";
+    if !path_exists(SDDM) {
+        crate::kprintln!("sddm: {} is not in this image", SDDM);
+        return;
+    }
+    let parent = sched::current_pid();
+    match unsafe { crate::user::spawn(SDDM, &["sddm"], parent) } {
+        Ok(pid) => crate::kprintln!("sddm: pid {} (greeter owns the display)", pid),
+        Err(e) => crate::kprintln!("sddm: cannot start {}: {}", SDDM, e),
+    }
+}
+
 fn start_dm() {
     const DM: &str = "/disk/bin/dm";
     if !path_exists(DM) {
