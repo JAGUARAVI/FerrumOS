@@ -6748,6 +6748,10 @@ fn sys_mmap_inner(r: &LinuxRegs) -> i64 {
         // object/pager yet) but is still tracked so fork refcounts it.
         let lazy_anon = anon && !anon_shared && flags & MAP_POPULATE == 0;
         if let Some(id) = dmabuf {
+            crate::sprintln!(
+                "linux: mmap dmabuf id={} fsize={:#x} len={:#x} off={:#x}",
+                id, file_size, len, off
+            );
             let r = unsafe { crate::drm::mmap_dmabuf((*t).pml4, id, base, len, off, writable) };
             drop(keep_file);
             return r;
