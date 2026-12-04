@@ -18,6 +18,11 @@
 #   build/pam/libpam_pwquality.so  password quality checks
 #   build/pam/libpam_keyinit.so    honest no-keyring session marker
 #   build/pam/libpam_gnome_keyring.so  honest no-secret-service marker
+#   build/pam/libpam_access.so     access.conf policy
+#   build/pam/libpam_time.so       time.conf policy
+#   build/pam/libpam_group.so      group.conf supplementary groups
+#   build/pam/libpam_faildelay.so  real failed-auth delay
+#   build/pam/libpam_mkhomedir.so  create the account home directory
 #   build/pam/pamtest              real dynamically linked C PAM client
 #
 # No dlopen: modules are separate ET_DYN objects linked as DT_NEEDED
@@ -83,6 +88,11 @@ build_dso libpam_faillock.so "$ROOT/user/pam/modules/faillock.rs"
 build_dso libpam_pwquality.so "$ROOT/user/pam/modules/pwquality.rs"
 build_dso libpam_keyinit.so "$ROOT/user/pam/modules/keyinit.rs"
 build_dso libpam_gnome_keyring.so "$ROOT/user/pam/modules/gnome_keyring.rs"
+build_dso libpam_access.so "$ROOT/user/pam/modules/access.rs"
+build_dso libpam_time.so "$ROOT/user/pam/modules/time.rs"
+build_dso libpam_group.so "$ROOT/user/pam/modules/group.rs"
+build_dso libpam_faildelay.so "$ROOT/user/pam/modules/faildelay.rs"
+build_dso libpam_mkhomedir.so "$ROOT/user/pam/modules/mkhomedir.rs"
 
 # libpam itself: references every descriptor, so the linker records the six
 # module DSOs as DT_NEEDED.  The native loader recursively loads them.
@@ -104,6 +114,11 @@ MODULE_DEPS=(
     -C link-arg=-l:libpam_pwquality.so
     -C link-arg=-l:libpam_keyinit.so
     -C link-arg=-l:libpam_gnome_keyring.so
+    -C link-arg=-l:libpam_access.so
+    -C link-arg=-l:libpam_time.so
+    -C link-arg=-l:libpam_group.so
+    -C link-arg=-l:libpam_faildelay.so
+    -C link-arg=-l:libpam_mkhomedir.so
 )
 echo "  pam: libpam.so.0"
 "$RUSTC" "${COMMON[@]}" "${MODULE_DEPS[@]}" --crate-type cdylib \

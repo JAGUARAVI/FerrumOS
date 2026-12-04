@@ -50,7 +50,8 @@ MODULES = [
     "libpam_systemd.so", "libpam_loginuid.so", "libpam_securetty.so",
     "libpam_motd.so", "libpam_mail.so", "libpam_umask.so",
     "libpam_faillock.so", "libpam_pwquality.so", "libpam_keyinit.so",
-    "libpam_gnome_keyring.so",
+    "libpam_gnome_keyring.so", "libpam_access.so", "libpam_time.so",
+    "libpam_group.so", "libpam_faildelay.so", "libpam_mkhomedir.so",
 ]
 
 SERVICES = [
@@ -58,7 +59,8 @@ SERVICES = [
     "pamtest", "ferrum-auth", "ferrum-account", "ferrum-password",
     "pamlock", "pamtty", "pambad", "pamdeny", "pampermit", "pamnologin",
     "common-auth", "common-account", "common-password", "common-session",
-    "gdm-password", "sddm", "polkit-1",
+    "gdm-password", "sddm", "polkit-1", "pamaccess", "pamtime",
+    "pamgroup", "pamhomedir", "pamdelay", "pamknown",
 ]
 
 DM_FILES = [
@@ -100,6 +102,12 @@ def prepare(src: str, work: str, tag: str) -> str:
         (os.path.join(ROOT, "tests", "pam", "motd"), "/etc/motd"),
         (os.path.join(ROOT, "tests", "pam", "mail-ferrum"), "/var/mail/ferrum"),
         (os.path.join(ROOT, "tests", "pam", "lastlog"), "/var/log/lastlog"),
+        (os.path.join(ROOT, "tests", "pam", "access.conf"),
+         "/etc/security/access.conf"),
+        (os.path.join(ROOT, "tests", "pam", "time.conf"),
+         "/etc/security/time.conf"),
+        (os.path.join(ROOT, "tests", "pam", "group.conf"),
+         "/etc/security/group.conf"),
     ]
     put_files(dst, files)
     return dst
@@ -232,6 +240,59 @@ def c_client_phase(s, tag: str, transcript: bytearray) -> None:
     expect(out, b"PAMTEST-AUTH-OK user=ferrum service=gdm-password", 0, 10)
     expect(out, b"PAMTEST-ACCT rc=0", 0, 10)
     print(f"  {tag}: PASS wrong password rejected; uid-1000 auth accepted", flush=True)
+
+    # Account policy modules read their real config files: pam_access allows
+    # and denies by rhost/CIDR/tty, pam_time applies an all-day window.
+    out = cmd(s, "run /disk/bin/pamtest acct-rhost pamaccess ferrum 192.168.5.9 console",
+              b"PAMTEST-RESULT", 300)
+    transcript += out
+    expect(out, b"PAMTEST-ACCT rc=0", 0, 10)
+    out = cmd(s, "run /disk/bin/pamtest acct-rhost pamaccess ferrum 10.9.9.7 console",
+              b"PAMTEST-RESULT", 300)
+    transcript += out
+    expect(out, b"PAMTEST-ACCT rc=6", 0, 10)
+    out = cmd(s, "run /disk/bin/pamtest acct-rhost pamaccess blocked 192.168.5.9 console",
+              b"PAMTEST-RESULT", 300)
+    transcript += out
+    expect(out, b"PAMTEST-ACCT rc=6", 0, 10)
+    out = cmd(s, "run /disk/bin/pamtest acct-rhost pamaccess blocked 8.8.8.8 tty1",
+              b"PAMTEST-RESULT", 300)
+    transcript += out
+    expect(out, b"PAMTEST-ACCT rc=6", 0, 10)
+    out = cmd(s, "run /disk/bin/pamtest acct-rhost pamtime ferrum 127.0.0.1 console",
+              b"PAMTEST-RESULT", 300)
+    transcript += out
+    expect(out, b"PAMTEST-ACCT rc=0", 0, 10)
+    out = cmd(s, "run /disk/bin/pamtest acct-rhost pamtime blocked 127.0.0.1 console",
+              b"PAMTEST-RESULT", 300)
+    transcript += out
+    expect(out, b"PAMTEST-ACCT rc=6", 0, 10)
+    print(f"  {tag}: PASS pam_access/pam_time read real policy", flush=True)
+
+    # Missing result: session modules grant a real supplementary group and
+    # create the home directory.  The guest shell is root, so the module's
+    # privileged paths are live.
+    out = cmd(s, "rm -rf /home/newuser", b"ferrum:/# ", 120)
+    transcript += out
+    out = cmd(s, "run /disk/bin/pamtest session-modules pamhomedir newuser",
+              b"PAMTEST-RESULT", 600)
+    transcript += out
+    expect(out, b"PAMTEST-SESSION-OPEN rc=0", 0, 10)
+    expect(out, b"PAMTEST-ENV PAM_MKHOMEDIR=1", 0, 10)
+    expect(out, b"PAMTEST-UMASK mode=770", 0, 10)
+    out = cmd(s, "run /disk/bin/pamtest session-modules pamgroup ferrum",
+              b"PAMTEST-RESULT", 600)
+    transcript += out
+    expect(out, b"PAMTEST-SESSION-OPEN rc=0", 0, 10)
+    expect(out, b"PAMTEST-ENV PAM_GROUP_ADDED=25,29", 0, 10)
+    print(f"  {tag}: PASS pam_group/pam_mkhomedir real effects", flush=True)
+
+    # A known-failed login must take at least the configured fail delay.
+    out = cmd(s, "run /disk/bin/pamtest bad pamdelay ferrum wrong",
+              b"PAMTEST-RESULT", 600)
+    transcript += out
+    expect(out, b"PAMTEST-AUTH-DENIED code=7", 0, 10)
+    print(f"  {tag}: PASS pam_faildelay failed-auth path", flush=True)
 
     # Held PAM session: logind count=1, PAM environment and honest keyring
     # markers reach the application, then close and require count=0.

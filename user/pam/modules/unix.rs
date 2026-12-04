@@ -21,13 +21,214 @@ mod authflow;
 
 include!("../module_common.rs");
 
-use crate::auth::argon2;
+use crate::auth::{argon2, phc};
 use crate::auth::ct;
 use crate::auth::shadow;
+use crate::auth::shadow::VerifyState;
 use crate::authflow::*;
 use crate::types::*;
 
 const MAX_PASSWORD: usize = 128;
+
+/// Root-only password history file, Debian `/etc/security/opasswd`-shaped:
+/// `user:hash1,hash2,...` one line per account.  It stores PHC hashes, never
+/// plaintext.
+const OPASSWD: &[u8] = b"/disk/etc/security/opasswd";
+const MAX_OPASSWD: usize = 16 * 1024;
+const MAX_HISTORY: usize = 32;
+
+/// True when `candidate` verifies against the account's current stored hash
+/// or any retained history hash.
+unsafe fn history_reused(user: &[u8], candidate: &[u8], work: &mut [u64]) -> bool {
+    if verify_ok(verify_password(user, candidate, work)) {
+        return true;
+    }
+    let mut buf = [0u8; MAX_OPASSWD];
+    let Some(n) = read_file(OPASSWD, &mut buf) else {
+        return false;
+    };
+    for line in buf[..n].split(|&c| c == b'\n') {
+        let mut f = line.split(|&c| c == b':');
+        if !eq(f.next().unwrap_or(b""), user) {
+            continue;
+        }
+        let list = f.next().unwrap_or(b"");
+        for hash in list.split(|&c| c == b',') {
+            if hash.is_empty() {
+                continue;
+            }
+            let state = verify_hash(candidate, hash, work);
+            if verify_ok(state) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Copy the account's current PHC hash into `out`.
+unsafe fn current_hash(user: &[u8], out: &mut [u8; phc::MAX_PHC_LEN]) -> Option<usize> {
+    let account = lookup_account(user)?;
+    let mut buf = [0u8; 8192];
+    let n = read_first(&SHADOW_PATHS, &mut buf)?;
+    let text = core::str::from_utf8(&buf[..n]).ok()?;
+    let mut entries: [shadow::Entry<'_>; 16] = [shadow::Entry::new("", ""); 16];
+    let count = shadow::parse_file(text.as_bytes(), &mut entries).ok()?;
+    let e = shadow::find(&entries[..count], core::str::from_utf8(account.name()).ok()?)?;
+    let h = e.hash.as_bytes();
+    if h.len() >= out.len() {
+        return None;
+    }
+    out[..h.len()].copy_from_slice(h);
+    Some(h.len())
+}
+
+/// Prepend `hash` to the account's history, keeping at most `remember`
+/// entries.  Best-effort: a failing history write does not roll back a
+/// password the administrator already changed.
+unsafe fn record_history(user: &[u8], hash: &[u8], remember: usize) {
+    if !safe_user(user) || !safe_hash(hash) {
+        return;
+    }
+    let remember = remember.min(MAX_HISTORY);
+    let mut buf = [0u8; MAX_OPASSWD];
+    let n = read_file(OPASSWD, &mut buf).unwrap_or(0);
+    let mut out = [0u8; MAX_OPASSWD];
+    let mut o = 0usize;
+    let mut written = false;
+    for line in buf[..n].split(|&c| c == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let mut f = line.split(|&c| c == b':');
+        let name = f.next().unwrap_or(b"");
+        let list = f.next().unwrap_or(b"");
+        if !eq(name, user) {
+            if o + line.len() + 1 > out.len() {
+                return;
+            }
+            out[o..o + line.len()].copy_from_slice(line);
+            o += line.len();
+            out[o] = b'\n';
+            o += 1;
+            continue;
+        }
+        // Build this account's new list: the replaced hash, then the stored
+        // history, capped at `remember`.
+        let mut entry = [0u8; 48];
+        let el = user.len().min(entry.len());
+        entry[..el].copy_from_slice(&user[..el]);
+        let mut eo = el;
+        entry[eo] = b':';
+        eo += 1;
+        let mut kept = 0usize;
+        macro_rules! add {
+            ($piece:expr) => {{
+                let piece: &[u8] = $piece;
+                if eo + piece.len() + 1 > entry.len() {
+                    return;
+                }
+                if kept > 0 {
+                    entry[eo] = b',';
+                    eo += 1;
+                }
+                entry[eo..eo + piece.len()].copy_from_slice(piece);
+                eo += piece.len();
+                kept += 1;
+                true
+            }};
+        }
+        add!(hash);
+        for old in list.split(|&c| c == b',') {
+            if kept >= remember || old.is_empty() || !safe_hash(old) {
+                break;
+            }
+            add!(old);
+        }
+        if o + eo + 1 > out.len() {
+            return;
+        }
+        out[o..o + eo].copy_from_slice(&entry[..eo]);
+        o += eo;
+        out[o] = b'\n';
+        o += 1;
+        written = true;
+    }
+    if !written && remember > 0 {
+        // No entry yet: append one.
+        let mut entry = [0u8; 64];
+        let el = user.len().min(entry.len());
+        entry[..el].copy_from_slice(&user[..el]);
+        let mut eo = el;
+        entry[eo] = b':';
+        eo += 1;
+        if eo + hash.len() + 1 > entry.len() {
+            return;
+        }
+        entry[eo..eo + hash.len()].copy_from_slice(hash);
+        eo += hash.len();
+        if o + eo + 1 > out.len() {
+            return;
+        }
+        out[o..o + eo].copy_from_slice(&entry[..eo]);
+        o += eo;
+        out[o] = b'\n';
+        o += 1;
+    }
+    if o == 0 {
+        return;
+    }
+    let _ = mkdir(b"/disk/etc/security");
+    let fd = open(OPASSWD, O_WRONLY | O_CREAT | O_TRUNC);
+    if fd < 0 {
+        return;
+    }
+    let mut off = 0usize;
+    while off < o {
+        let w = write(fd as usize, &out[off..o]);
+        if w <= 0 {
+            close(fd as usize);
+            return;
+        }
+        off += w as usize;
+    }
+    close(fd as usize);
+    let _ = chmod(OPASSWD, 0o600);
+    let _ = chown(OPASSWD, 0, 0);
+    for b in out.iter_mut() {
+        *b = 0;
+    }
+}
+
+fn safe_user(user: &[u8]) -> bool {
+    !user.is_empty()
+        && user.len() <= 48
+        && user
+            .iter()
+            .all(|&c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-' || c == b'.')
+}
+
+/// A PHC string is printable and contains no separator/whitespace, so a
+/// malformed history file cannot inject another account's entry.
+fn safe_hash(hash: &[u8]) -> bool {
+    !hash.is_empty()
+        && hash.len() < phc::MAX_PHC_LEN
+        && hash.iter().all(|&c| (0x21..=0x7e).contains(&c) && c != b',' && c != b':')
+}
+
+/// Verify a candidate plaintext against one PHC hash string.  History hashes
+/// are an Argon2id PHC record, the same format `pam_unix` writes.
+unsafe fn verify_hash(candidate: &[u8], hash: &[u8], work: &mut [u64]) -> VerifyState {
+    let Ok(text) = core::str::from_utf8(hash) else {
+        return VerifyState::InvalidHash;
+    };
+    match phc::verify(candidate, text.as_bytes(), work) {
+        Ok(phc::Verify::Ok) => VerifyState::Ok,
+        Ok(phc::Verify::Wrong) => VerifyState::Wrong,
+        Err(phc::Error::WorkTooSmall) => VerifyState::WorkTooSmall,
+        Err(_) => VerifyState::HashError,
+    }
+}
 
 fn nlen(b: &[u8]) -> usize {
     b.iter().position(|&c| c == 0).unwrap_or(b.len())
@@ -402,15 +603,33 @@ pub unsafe extern "C" fn pam_sm_unix_chauthtok(
         say_error(pamh, b"Passwords do not match");
         return PAM_AUTHTOK_ERR;
     }
-    let mut phc_buf = [0u8; auth::phc::MAX_PHC_LEN];
+    // `remember=N`: reject reuse of the current or a recent stored hash.  The
+    // hashes are kept in a root-only opasswd-shaped file; the plaintext is
+    // never stored, a candidate is verified against each history hash with
+    // the same Argon2id profile used for login.
+    let remember = arg(args, b"remember").and_then(parse_u32).unwrap_or(0).min(32) as usize;
+    if remember > 0 {
+        if history_reused(account.name(), &new1[..n1], work_slice) {
+            ct::wipe_bytes(&mut new1);
+            ct::wipe_bytes(&mut new2);
+            argon2::wipe_work(work_slice);
+            munmap(work as usize, bytes);
+            say_error(pamh, b"Password has been used recently");
+            return PAM_AUTHTOK_ERR;
+        }
+    }
+    let mut phc_buf = [0u8; phc::MAX_PHC_LEN];
     let hash = hash_new_password(&new1[..n1], work_slice, &mut phc_buf);
-    argon2::wipe_work(work_slice);
-    munmap(work as usize, bytes);
     let Some(hn) = hash else {
+        argon2::wipe_work(work_slice);
+        munmap(work as usize, bytes);
         ct::wipe_bytes(&mut new1);
         ct::wipe_bytes(&mut new2);
         return PAM_AUTHTOK_ERR;
     };
+    // The hash being replaced becomes the next history entry.
+    let mut previous = [0u8; phc::MAX_PHC_LEN];
+    let previous_len = current_hash(account.name(), &mut previous).unwrap_or(0);
     let ok = update_shadow(account.name(), &phc_buf[..hn]);
     ct::wipe_bytes(&mut phc_buf[..hn]);
     if !ok {
@@ -418,6 +637,12 @@ pub unsafe extern "C" fn pam_sm_unix_chauthtok(
         ct::wipe_bytes(&mut new2);
         return PAM_AUTHTOK_ERR;
     }
+    if remember > 0 && previous_len > 0 {
+        record_history(account.name(), &previous[..previous_len], remember);
+    }
+    ct::wipe_bytes(&mut previous[..previous_len]);
+    argon2::wipe_work(work_slice);
+    munmap(work as usize, bytes);
     let _ = set_item(pamh, PAM_AUTHTOK, &new1[..n1]);
     ct::wipe_bytes(&mut new1);
     ct::wipe_bytes(&mut new2);

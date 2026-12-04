@@ -83,6 +83,18 @@ unsafe extern "C" fn expand(pamh: *mut c_void, src: &[u8], out: &mut [u8]) -> Op
             out[o..o + val.len()].copy_from_slice(val);
             o += val.len();
             i += skip;
+        } else if src[i] == b'@' && i + 2 < src.len() && src[i + 1] == b'{' {
+            // Linux-PAM's `@{NAME}` form is an alias for `${NAME}`; both
+            // appear in real pam_env.conf files.
+            let end = src[i + 2..].iter().position(|&c| c == b'}')?;
+            let name = &src[i + 2..i + 2 + end];
+            let val = getenv(pamh, name).unwrap_or(b"");
+            if o + val.len() > out.len() {
+                return None;
+            }
+            out[o..o + val.len()].copy_from_slice(val);
+            o += val.len();
+            i += end + 3;
         } else {
             if o >= out.len() {
                 return None;
@@ -184,6 +196,24 @@ unsafe extern "C" fn open_session(
     args: *mut *const c_char,
 ) -> c_int {
     let envfile = arg(args, b"envfile").unwrap_or(b"/etc/environment");
+    // User overrides are read first so an administrator file can still win,
+    // matching pam_env's documented order (the module applies files in the
+    // order listed and a later entry wins).
+    if !has_arg(args, b"noupenv") && !has_arg(args, b"user_readenv") {
+        // A user's own `~/.pam_environment` is only honoured when the account
+        // is known and its home exists; there is no `~user` expansion.
+        if let Some(user) = user(pamh) {
+            let mut home = [0u8; 160];
+            if let Some((n, _, _)) = home_for(user, &mut home) {
+                let mut p = [0u8; 192];
+                if n + 16 < p.len() {
+                    p[..n].copy_from_slice(&home[..n]);
+                    p[n..n + 16].copy_from_slice(b"/.pam_environment");
+                    let _ = apply_environment(pamh, &p[..n + 16]);
+                }
+            }
+        }
+    }
     if !has_arg(args, b"readenv") || arg(args, b"readenv") != Some(&b"0"[..]) {
         let mut path = [0u8; 128];
         if envfile.len() < path.len() {
@@ -205,6 +235,33 @@ unsafe extern "C" fn open_session(
         }
     }
     PAM_SUCCESS
+}
+
+/// `(home)` from `/etc/passwd`, for the user environment file.
+unsafe fn home_for(user: &[u8], out: &mut [u8; 160]) -> Option<(usize, u32, u32)> {
+    let mut buf = [0u8; 8192];
+    for path in [&b"/disk/etc/passwd"[..], &b"/etc/passwd"[..]] {
+        let Some(n) = read_file(path, &mut buf) else {
+            continue;
+        };
+        for line in buf[..n].split(|&c| c == b'\n') {
+            let mut f = line.split(|&c| c == b':');
+            if !eq(f.next().unwrap_or(b""), user) {
+                continue;
+            }
+            let _ = f.next();
+            let uid = f.next().and_then(parse_u32)?;
+            let gid = f.next().and_then(parse_u32)?;
+            let _ = f.next();
+            let home = f.next().unwrap_or(b"");
+            if home.is_empty() || home.len() >= out.len() {
+                return None;
+            }
+            out[..home.len()].copy_from_slice(home);
+            return Some((home.len(), uid, gid));
+        }
+    }
+    None
 }
 
 unsafe extern "C" fn ok(

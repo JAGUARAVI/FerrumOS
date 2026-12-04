@@ -1,0 +1,16 @@
+# pamknown: the agreed "real" stack used by the second C client mode.
+# It exercises access + time + group + mkhomedir + faildelay together with
+# the ordinary unix/session modules.
+auth required pam_faildelay.so delay=0
+auth [success=done new_authtok_reqd=done default=ignore] pam_unix.so
+auth required pam_deny.so
+account required pam_unix.so
+account required pam_access.so
+account required pam_time.so
+password requisite pam_pwquality.so minlen=8 difok=2 maxrepeat=3
+password required pam_unix.so
+session required pam_loginuid.so
+session required pam_mkhomedir.so skel=/etc/skel umask=0007 silent
+session required pam_group.so
+session required pam_umask.so umask=0027 silent
+session optional pam_permit.so

@@ -113,6 +113,14 @@ const char *pam_strerror(pam_handle_t *pamh, int errnum);
 int pam_putenv(pam_handle_t *pamh, const char *name_value);
 const char *pam_getenv(pam_handle_t *pamh, const char *name);
 char **pam_getenvlist(pam_handle_t *pamh);
+/* Module-private handle data, the Linux-PAM pam_set_data/pam_get_data pair.
+ * `cleanup` runs at pam_end (or when the entry is replaced) with the status
+ * passed to pam_end. */
+int pam_get_data(const pam_handle_t *pamh, const char *module_data_name,
+                 const void **data);
+int pam_set_data(pam_handle_t *pamh, const char *module_data_name, void *data,
+                 void (*cleanup)(pam_handle_t *pamh, void *data,
+                                 int error_status));
 /* FerrumOS native extension: handle-owned, non-freeing enumeration.  The
  * returned strings must not be freed; Linux-PAM's allocating pam_getenvlist
  * remains unimplemented because the native ABI has no shared free(3). */
