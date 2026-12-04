@@ -4934,6 +4934,15 @@ const VMA_SECRET: u8 = 7;
 const VMA_RA_RANDOM: u8 = 1 << 0;
 /// `madvise(MADV_SEQUENTIAL)`: grow the readahead window eagerly.
 const VMA_RA_SEQ: u8 = 1 << 1;
+/// `madvise(MADV_DONTFORK)` set, `MADV_DOFORK` clear: the mapping is absent
+/// from a `fork` child (`VM_DONTCOPY`).  This is the flag `vfork` and
+/// `io_uring`-style shared buffers rely on: a parent that publishes a
+/// volatile ring through a mapping must not hand a stale copy to a child.
+const VMA_DONTCOPY: u8 = 1 << 2;
+/// `madvise(MADV_WIPEONFORK)`: the child sees zero-filled pages in this
+/// range (`VM_WIPEONFORK`).  glibc and sanitizers use it for memory that
+/// must not leak across `fork`.
+const VMA_WIPEONFORK: u8 = 1 << 3;
 /// Linux's default fault-around cluster: 16 pages = 64 KiB.
 const FAULT_AROUND_PAGES: u64 = 64;
 /// Stop speculative mmap clusters after this many consecutive empty ones.
@@ -7108,9 +7117,19 @@ fn sys_munmap(r: &LinuxRegs) -> i64 {
 
 fn sys_mremap(r: &LinuxRegs) -> i64 {
     let flags = r.r10;
-    if flags & MREMAP_DONTUNMAP != 0 { return EINVAL as i64; }
-    if flags & !(MREMAP_MAYMOVE | MREMAP_FIXED) != 0 { return EINVAL as i64; }
+    // MREMAP_DONTUNMAP (5.7): move the mapping but leave the source range
+    // mapped.  Linux requires MAYMOVE and an unchanged length, and the source
+    // faults fresh pages afterwards (zero for private anonymous, the object
+    // page for a shared mapping).  Verified against the host kernel: without
+    // MAYMOVE, or with a different length, it is EINVAL.
+    let dontunmap = flags & MREMAP_DONTUNMAP != 0;
+    if flags & !(MREMAP_MAYMOVE | MREMAP_FIXED | MREMAP_DONTUNMAP) != 0 {
+        return EINVAL as i64;
+    }
     if flags & MREMAP_FIXED != 0 && flags & MREMAP_MAYMOVE == 0 {
+        return EINVAL as i64;
+    }
+    if dontunmap && flags & MREMAP_MAYMOVE == 0 {
         return EINVAL as i64;
     }
     let Some((src_start, src_end)) = mm_page_range(r.rdi, r.rsi) else {
@@ -7121,6 +7140,9 @@ fn sys_mremap(r: &LinuxRegs) -> i64 {
     };
     if new_len == 0 { return EINVAL as i64; }
     let old_len = src_end - src_start;
+    if dontunmap && new_len != old_len {
+        return EINVAL as i64;
+    }
     if !mm_user_window(src_start, src_end) { return EINVAL as i64; }
     let fixed = flags & MREMAP_FIXED != 0;
     unsafe {
@@ -7287,18 +7309,37 @@ fn sys_mremap(r: &LinuxRegs) -> i64 {
         // mapping now owns the same references (COW/REF counts unchanged).
         // A shorter move releases the source tail it discarded.
         let move_end = src_start + old_len.min(new_len);
-        va = src_start;
-        while va < move_end {
-            let _ = vmm::unmap_page(pml4, va);
-            va += 4096;
-        }
-        if new_len < old_len {
-            mm_unmap_pages(pml4, move_end, src_end);
-        }
-        if vma_src.is_some() {
-            // A move may consume only a prefix; removing the moved source
-            // range trims the tail (with its file offset) or drops it.
-            let _ = vma_remove_range(pml4, src_start, src_end);
+        if dontunmap {
+            // MREMAP_DONTUNMAP leaves the source range mapped: Linux drops
+            // the old pages there so the next access faults fresh ones.  For
+            // a private/anonymous range that is a zero page; for a shared
+            // object the fault re-reads the object's page.  The VMA stays in
+            // place (its kind, offsets and flags are unchanged), so only the
+            // present leaves are released.
+            va = src_start;
+            while va < move_end {
+                if let Some(pte) = vmm::walk(pml4, va) {
+                    let pflags = pte & !ADDR_MASK;
+                    if let Some(pa) = vmm::unmap_page(pml4, va) {
+                        release_user_page(pa, pflags);
+                    }
+                }
+                va += 4096;
+            }
+        } else {
+            va = src_start;
+            while va < move_end {
+                let _ = vmm::unmap_page(pml4, va);
+                va += 4096;
+            }
+            if new_len < old_len {
+                mm_unmap_pages(pml4, move_end, src_end);
+            }
+            if vma_src.is_some() {
+                // A move may consume only a prefix; removing the moved source
+                // range trims the tail (with its file offset) or drops it.
+                let _ = vma_remove_range(pml4, src_start, src_end);
+            }
         }
         if vma_src.is_none() && new_len > old_len {
             let pte = vmm::walk(pml4, dst);
@@ -7312,7 +7353,13 @@ fn sys_mremap(r: &LinuxRegs) -> i64 {
         }
         // A registered range follows the mapping to its new address; the
         // moved prefix keeps its registration, a discarded tail loses it.
-        crate::userfaultfd::move_range(pml4, src_start, src_end, dst, new_len);
+        // DONTUNMAP keeps the source mapping live, so the source range stays
+        // registered as well as the new one.
+        if dontunmap {
+            crate::userfaultfd::copy_range(pml4, src_start, src_end, dst, new_len);
+        } else {
+            crate::userfaultfd::move_range(pml4, src_start, src_end, dst, new_len);
+        }
         dst as i64
     }
 }
@@ -7404,6 +7451,41 @@ unsafe fn vma_apply_ra_flags(pml4: u64, start: u64, end: u64, set: u8, clear: u8
             v.ra_flags = (v.ra_flags & !clear) | set;
         }
     }
+}
+
+/// `madvise(MADV_POPULATE_READ|MADV_POPULATE_WRITE)`: fault every page in the
+/// range in and report the Linux error class for a range that cannot be
+/// fully populated.  A hole is ENOMEM; a protection that forbids the access
+/// (PROT_NONE for read, or a read-only VMA for write) is EINVAL.
+unsafe fn madvise_populate(start: u64, end: u64, write: bool) -> i64 {
+    let pml4 = (*group_task()).pml4;
+    let mut va = start;
+    while va < end {
+        let Some(v) = vma_find(pml4, va) else {
+            return ENOMEM as i64;
+        };
+        if write {
+            if !v.writable {
+                return EINVAL as i64;
+            }
+        } else if !v.readable && !v.writable && !v.exec {
+            return EINVAL as i64;
+        }
+        // Already present: the hw access was proven by the VMA check above.
+        if vmm::walk(pml4, va).is_none() || write {
+            if !fault_in_page(pml4, va, write) {
+                // A private read-only COW page can be read but not written;
+                // a genuine allocation failure is ENOMEM.
+                let pte = vmm::walk(pml4, va);
+                if write && pte.map(|p| p & vmm::WRITE == 0).unwrap_or(false) {
+                    return EINVAL as i64;
+                }
+                return ENOMEM as i64;
+            }
+        }
+        va += 4096;
+    }
+    0
 }
 
 /// `MADV_WILLNEED`: batch-fill the file ranges behind the advised VMAs.
@@ -7695,11 +7777,51 @@ fn sys_madvise(r: &LinuxRegs) -> i64 {
             }
             0
         }
-        // Known and harmless: DONTFORK, DOFORK, MERGEABLE/UNMERGEABLE,
-        // HUGEPAGE/NOHUGEPAGE, DONTDUMP/DODUMP, WIPEONFORK/KEEPONFORK,
-        // COLD, POPULATE_READ/WRITE.
-        10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19
-        | 20 | 22 | 23 => 0,
+        // POPULATE_READ/POPULATE_WRITE (5.14): fault the range in now and
+        // report problems.  Linux returns ENOMEM for an unmapped hole and
+        // EINVAL when the protection does not allow the requested access
+        // (`PROT_NONE` for either, or a read-only VMA for POPULATE_WRITE).
+        // Returning 0 without touching the range was a fake success: the
+        // caller uses this to learn whether a range is fully backed.
+        22 | 23 => unsafe { madvise_populate(start, end, advice == 23) },
+        // DONTFORK/DOFORK: `VM_DONTCOPY`.  The flag is inherited by a fork's
+        // VMA table and the child's copy of the range is dropped there; a
+        // plain "return 0 and keep the mapping in the child" answer silently
+        // gives the child a private copy of memory the parent asked it not to
+        // receive (vfork, shared-ring and JIT arena setup rely on this).
+        10 => {
+            unsafe {
+                let pml4 = (*group_task()).pml4;
+                vma_apply_ra_flags(pml4, start, end, VMA_DONTCOPY, 0);
+            }
+            0
+        }
+        11 => {
+            unsafe {
+                let pml4 = (*group_task()).pml4;
+                vma_apply_ra_flags(pml4, start, end, 0, VMA_DONTCOPY);
+            }
+            0
+        }
+        // WIPEONFORK/KEEPONFORK: `VM_WIPEONFORK`.  The child gets anonymous
+        // zero pages for the range instead of the parent's contents.
+        18 => {
+            unsafe {
+                let pml4 = (*group_task()).pml4;
+                vma_apply_ra_flags(pml4, start, end, VMA_WIPEONFORK, 0);
+            }
+            0
+        }
+        19 => {
+            unsafe {
+                let pml4 = (*group_task()).pml4;
+                vma_apply_ra_flags(pml4, start, end, 0, VMA_WIPEONFORK);
+            }
+            0
+        }
+        // MERGEABLE/UNMERGEABLE, HUGEPAGE/NOHUGEPAGE, DONTDUMP/DODUMP and
+        // COLD are advisory hints this kernel genuinely does not act on.
+        12 | 13 | 14 | 15 | 16 | 17 | 20 => 0,
         4 | 8 => {
             unsafe {
                 let pml4 = (*group_task()).pml4;
@@ -22915,7 +23037,13 @@ fn sys_statx(r: &LinuxRegs) -> i64 {
 fn fill_statx_info(stx: &mut [u8; 256], info: &crate::mount::StatInfo, mnt_id: u64) {
     // STATX_BASIC_STATS plus STATX_MNT_ID (0x1000): modern toolkits and
     // service managers use the mount id to group files by mount.
-    stx[0..4].copy_from_slice(&(0x7ffu32 | 0x1000).to_le_bytes());
+    // STATX_BTIME (0x800) is advertised only when the filesystem really
+    // records a birth time, so a consumer can trust a nonzero stx_btime.
+    let mut mask: u32 = 0x7ff | 0x1000;
+    if info.btime != 0 {
+        mask |= 0x800;
+    }
+    stx[0..4].copy_from_slice(&mask.to_le_bytes());
     stx[4..8].copy_from_slice(&4096u32.to_le_bytes());
     stx[16..20].copy_from_slice(&info.nlink.max(1).to_le_bytes());
     stx[20..24].copy_from_slice(&info.uid.to_le_bytes());
@@ -22930,6 +23058,9 @@ fn fill_statx_info(stx: &mut [u8; 256], info: &crate::mount::StatInfo, mnt_id: u
     };
     stx[48..56].copy_from_slice(&blocks.to_le_bytes());
     stx[64..72].copy_from_slice(&(info.atime as i64).to_le_bytes());
+    // `struct statx` puts btime at offset 80 (sec) / 88 (nsec), mtime at
+    // 112/120 and ctime at 96/104; this layout is ABI, not our choice.
+    stx[80..88].copy_from_slice(&(info.btime as i64).to_le_bytes());
     stx[96..104].copy_from_slice(&(info.ctime as i64).to_le_bytes());
     stx[112..120].copy_from_slice(&(info.mtime as i64).to_le_bytes());
     let (dev_major, dev_minor) = crate::mount::dev_decode(info.dev);
@@ -22954,6 +23085,7 @@ unsafe fn statx_from_fd(pml4: u64, fd: i32, out: u64) -> i64 {
             atime: 0,
             mtime: 0,
             ctime: 0,
+            btime: 0,
             mode: 0o020666,
             uid: 0,
             gid: 0,
@@ -23017,6 +23149,7 @@ unsafe fn statx_from_fd(pml4: u64, fd: i32, out: u64) -> i64 {
             atime: 0,
             mtime: 0,
             ctime: 0,
+            btime: 0,
             mode: 0o020666,
             uid: 0,
             gid: 0,
@@ -27873,6 +28006,14 @@ unsafe fn clone_address_space(src: u64) -> Option<u64> {
         destroy_low_address_space(dst);
         return None;
     }
+    // `MADV_DONTFORK`/`MADV_WIPEONFORK`: the leaf copy above is
+    // address-space-wide, so the two VMA flags are applied here, while the
+    // child table exists but before it is published.  Dropping the leaves
+    // after sharing also undoes exactly the references the share path added.
+    if !clone_fork_flags(src, dst) {
+        destroy_low_address_space(dst);
+        return None;
+    }
     // Shared memfd mappings also carry an object-level mapping reference.
     if !crate::memfd::clone_space_refs(src, dst) {
         destroy_low_address_space(dst);
@@ -27884,6 +28025,49 @@ unsafe fn clone_address_space(src: u64) -> Option<u64> {
         return None;
     }
     Some(dst)
+}
+
+/// Apply `MADV_DONTFORK` (`VM_DONTCOPY`) and `MADV_WIPEONFORK`
+/// (`VM_WIPEONFORK`) to a freshly cloned child address space.
+///
+/// `clone_user_pages` shares every private leaf COW.  Walking the parent's
+/// `DONTFORK` ranges and dropping the corresponding child leaves and VMA
+/// entries makes the mapping disappear from the child, matching Linux.  A
+/// `WIPEONFORK` range keeps its VMA but the child's leaves are dropped so the
+/// first access faults a fresh zero page; the parent's pages are untouched
+/// because the share path either marked them COW or bumped a reference the
+/// child drop releases.
+///
+/// Returns false only when the child's VMA metadata cannot be made coherent;
+/// the caller then destroys the child table.
+unsafe fn clone_fork_flags(src: u64, dst: u64) -> bool {
+    let snap = vma_snapshot(src);
+    if snap.is_empty() {
+        return true;
+    }
+    for v in snap.iter() {
+        let dont = v.ra_flags & VMA_DONTCOPY != 0;
+        let wipe = v.ra_flags & VMA_WIPEONFORK != 0;
+        if !dont && !wipe {
+            continue;
+        }
+        // A leaf that was never installed cannot fault back into the freed
+        // parent range; drop only present child translations.
+        let mut va = v.start;
+        while va < v.end {
+            if let Some(pte) = vmm::walk(dst, va) {
+                let flags = pte & !ADDR_MASK;
+                if let Some(pa) = vmm::unmap_page(dst, va) {
+                    release_user_page(pa, flags);
+                }
+            }
+            va += 4096;
+        }
+        if dont && !vma_remove_range(dst, v.start, v.end) {
+            return false;
+        }
+    }
+    true
 }
 
 fn fork_child_regs(r: &LinuxRegs, child_stack: u64) -> sched::UserRegs {
@@ -33511,6 +33695,14 @@ static mut ROBUST_HEADS: [u64; sched::MAX_TASKS] = [0; sched::MAX_TASKS];
 static mut PERSONALITY: [u32; sched::MAX_TASKS] = [0; sched::MAX_TASKS];
 static mut SCHED_POLICY: [u32; sched::MAX_TASKS] = [0; sched::MAX_TASKS];
 static mut SCHED_FLAGS: [u64; sched::MAX_TASKS] = [0; sched::MAX_TASKS];
+/// Per-task uclamp (`sched_attr.sched_util_min`/`_max`) stored state.
+/// `(0, 1024)` is the Linux boot default: no clamp.  FerrumOS has no capacity
+/// controller, so these bounds do not change scheduling; they are kept
+/// because a supervisor (`systemd`, `udev`, Android-style `SetTaskProfiles`,
+/// `rt-app`) installs a clamp and later reads it back, and a kernel that
+/// echoed a stale value would break that contract.
+static mut UCLAMP: [(u32, u32); sched::MAX_TASKS] =
+    [(0, 1024); sched::MAX_TASKS];
 
 /// Linux `personality` is per task and inherited by clone/fork; exec keeps
 /// the calling task's flags.  The ASLR decision reads this table, so a child
@@ -34602,6 +34794,7 @@ unsafe fn reset_task_proc_state(slot: u32) {
         PERSONALITY[i] = 0;
         SCHED_POLICY[i] = 0;
         SCHED_FLAGS[i] = 0;
+        UCLAMP[i] = (0, 1024);
     }
 }
 
@@ -34765,6 +34958,14 @@ struct SchedAttr {
     flags: u64,
     nice: i32,
     priority: u32,
+    /// `SCHED_FLAG_UTIL_CLAMP_MIN/MAX`: the uclamp clamp bounds.  Linux with
+    /// CONFIG_UCLAMP_TASK stores these per task; FerrumOS has no capacity
+    /// controller, so the values are real stored state that
+    /// `sched_getattr` reads back, not a scheduling promise.  Like
+    /// `ioprio_set`, reporting what was set is honest; silently discarding a
+    /// clamp a supervisor installed would not be.
+    util_min: u32,
+    util_max: u32,
 }
 
 unsafe fn read_sched_attr(pml4: u64, ptr: u64, set: bool) -> Result<SchedAttr, i64> {
@@ -34809,6 +35010,19 @@ unsafe fn read_sched_attr(pml4: u64, ptr: u64, set: bool) -> Result<SchedAttr, i
         flags: u64::from_le_bytes(b[8..16].try_into().unwrap()),
         nice: i32::from_le_bytes(b[16..20].try_into().unwrap()),
         priority: u32::from_le_bytes(b[20..24].try_into().unwrap()),
+        // `sched_util_min`/`sched_util_max` are the last two u32s of the
+        // 56-byte v1 structure (offsets 48 and 52).  A v0 (48-byte) request
+        // simply leaves them zero.
+        util_min: if take >= 52 {
+            u32::from_le_bytes(b[48..52].try_into().unwrap())
+        } else {
+            0
+        },
+        util_max: if take >= 56 {
+            u32::from_le_bytes(b[52..56].try_into().unwrap())
+        } else {
+            0
+        },
     })
 }
 
@@ -34855,19 +35069,51 @@ fn sys_sched_setattr(r: &LinuxRegs) -> i64 {
         if attr.priority != 0 {
             return EINVAL as i64;
         }
+        let slot = (*t).id as usize;
         const RESET_ON_FORK: u64 = 0x01;
-        const UTIL_CLAMP: u64 = 0x20 | 0x40;
-        if attr.flags & !(RESET_ON_FORK) != 0 {
-            if attr.flags & UTIL_CLAMP != 0 {
-                return EOPNOTSUPP as i64;
-            }
+        const UTIL_CLAMP_MIN: u64 = 0x20;
+        const UTIL_CLAMP_MAX: u64 = 0x40;
+        const KEEP_POLICY: u64 = 0x02;
+        const KEEP_PARAMS: u64 = 0x04;
+        const UTIL_CLAMP: u64 = UTIL_CLAMP_MIN | UTIL_CLAMP_MAX;
+        if attr.flags & !(RESET_ON_FORK | UTIL_CLAMP | KEEP_POLICY | KEEP_PARAMS) != 0 {
             return EINVAL as i64;
         }
-        let slot = (*t).id as usize;
+        // KEEP_POLICY/KEEP_PARAMS ask the kernel to leave that half of the
+        // request unchanged; they are mutually meaningful only when the
+        // caller also supplied a full structure.  FerrumOS applies the
+        // explicit fields it understands and ignores the keep bits, which is
+        // what a kernel without a replaceable scheduler class can honour.
+        if attr.flags & UTIL_CLAMP != 0 {
+            // Linux validates a clamp against SCHED_CAPACITY_SCALE (1024), and
+            // the min > max check applies only when both flags are present
+            // (a single-sided request keeps the other side's stored value).
+            // The value is real per-task state read back by sched_getattr, not
+            // a capacity-controller promise.
+            let has_min = attr.flags & UTIL_CLAMP_MIN != 0;
+            let has_max = attr.flags & UTIL_CLAMP_MAX != 0;
+            if has_min && attr.util_min > 1024 {
+                return EINVAL as i64;
+            }
+            if has_max && attr.util_max > 1024 {
+                return EINVAL as i64;
+            }
+            if has_min && has_max && attr.util_min > attr.util_max {
+                return EINVAL as i64;
+            }
+            if has_min {
+                UCLAMP[slot].0 = attr.util_min;
+            }
+            if has_max {
+                UCLAMP[slot].1 = attr.util_max;
+            }
+        }
         let nice = attr.nice.clamp(-20, 19) as i8;
         (*t).nice = nice;
         SCHED_POLICY[slot] = attr.policy;
-        SCHED_FLAGS[slot] = attr.flags;
+        // Linux's `sched_getattr` reports only RESET_ON_FORK; the keep/util
+        // bits are request modifiers and are not echoed back.
+        SCHED_FLAGS[slot] = attr.flags & RESET_ON_FORK;
         // Nice is a real scheduling class bucket (see sys_setpriority), so a
         // queued task must be re-bucketed instead of only recording the value.
         sched::set_task_priority(t, sched::priority_for_nice(nice));
@@ -34898,8 +35144,8 @@ fn sys_sched_getattr(r: &LinuxRegs) -> i64 {
         b[16..20].copy_from_slice(&((*t).nice as i32).to_le_bytes());
         // priority, runtime, deadline, period stay zero for non-RT policies.
         if size >= 48 {
-            b[48..52].copy_from_slice(&0u32.to_le_bytes());
-            b[52..56].copy_from_slice(&1024u32.to_le_bytes());
+            b[48..52].copy_from_slice(&UCLAMP[slot].0.to_le_bytes());
+            b[52..56].copy_from_slice(&UCLAMP[slot].1.to_le_bytes());
         }
         if write_user(pml4, r.rsi, &b[..size]).is_err() {
             return EFAULT as i64;

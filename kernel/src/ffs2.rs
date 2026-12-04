@@ -279,6 +279,9 @@ pub struct Stat {
     pub atime_ns: i64,
     pub mtime_ns: i64,
     pub ctime_ns: i64,
+    /// Inode birth/creation time.  FFS2 writes this once on create
+    /// (`ffs2/core/src/posix.rs`), and `statx` surfaces it as `STATX_BTIME`.
+    pub btime_ns: i64,
     pub is_dir: bool,
     pub nlink: u32,
 }
@@ -1358,6 +1361,7 @@ fn ffs2_op_name(op: u8) -> &'static str {
             atime_ns: inode.atime_ns,
             mtime_ns: inode.mtime_ns,
             ctime_ns: inode.ctime_ns,
+            btime_ns: inode.btime_ns,
             is_dir: inode.is_dir(),
             nlink: inode.nlink,
         })

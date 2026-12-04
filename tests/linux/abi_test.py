@@ -569,6 +569,13 @@ def main() -> int:
              "-o", fileabiprobe],
             check=True,
         )
+        parityprobe = os.path.join(work, "syscall-parity-probe")
+        subprocess.run(
+            ["gcc", "-static", "-O2", "-no-pie",
+             os.path.join(ROOT, "tests", "linux", "syscall_parity_probe.c"),
+             "-o", parityprobe],
+            check=True,
+        )
         uringprobe = os.path.join(work, "io-uring-probe")
         subprocess.run(
             ["gcc", "-static", "-O2", "-pthread",
@@ -650,6 +657,7 @@ def main() -> int:
             (dmprobe, "/bin/data-movement-probe"),
             (nsprobe, "/bin/nsprobe"),
             (fileabiprobe, "/bin/fileabi-probe"),
+            (parityprobe, "/bin/syscall-parity-probe"),
             (uringprobe, "/bin/io-uring-probe"),
             (procabiprobe, "/bin/procabi-probe"),
             (glibcmodern, "/bin/glibcmodern"),
@@ -1651,6 +1659,34 @@ def main() -> int:
                     + out_fileabi.decode("utf-8", "replace")[-2500:])
             if not re.search(rb"linux: pid \d+ exited \(0\)", out_fileabi):
                 failures.append("file ABI probe did not exit 0")
+
+            # Syscall-parity semantics: MADV_DONTFORK/DOFORK,
+            # MADV_WIPEONFORK/KEEPONFORK, MREMAP_DONTUNMAP, STATX_BTIME and
+            # STATX_MNT_ID.  These are behaviours a live dispatch row can
+            # still get wrong (a no-op flag), so they are asserted here.
+            q.send("linux /disk/bin/syscall-parity-probe")
+            out_parity = q.read_until(rb"ferrum:/# ", 300)
+            transcript.append(out_parity)
+            for marker in (
+                b"PARITY-DONTFORK-OK", b"PARITY-DOFORK-OK",
+                b"PARITY-WIPEONFORK-OK", b"PARITY-KEEPONFORK-OK",
+                b"PARITY-DONTUNMAP-FLAGS-OK", b"PARITY-DONTUNMAP-LEN-OK",
+                b"PARITY-DONTUNMAP-OK", b"PARITY-BTIME-OK",
+                b"PARITY-MNTID-OK", b"PARITY-UCLAMP-OK",
+                b"PARITY-POPULATE-NEG-OK", b"PARITY-POPULATE-HOLE-OK",
+                b"PARITY-VMA-OK", b"PARITY-STATX-OK", b"PARITY-OK",
+            ):
+                if marker not in out_parity:
+                    failures.append(
+                        "syscall parity probe: " + marker.decode()
+                        + " missing; got:\n"
+                        + out_parity.decode("utf-8", "replace")[-2500:])
+            if b"PARITY-FAIL" in out_parity or b"PARITY-FAILED" in out_parity:
+                failures.append(
+                    "syscall parity probe reported a failure; got:\n"
+                    + out_parity.decode("utf-8", "replace")[-2500:])
+            if not re.search(rb"linux: pid \d+ exited \(0\)", out_parity):
+                failures.append("syscall parity probe did not exit 0")
 
             # Namespace milestone: UTS/mount/PID/IPC unshare, setns, private
             # mount views, nodename isolation and PID translation.

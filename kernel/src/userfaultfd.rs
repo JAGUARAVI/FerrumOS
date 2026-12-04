@@ -975,12 +975,46 @@ pub unsafe fn move_range(
     wake_pids(&batch);
 }
 
+/// Duplicate a registration onto a second range in the same address space.
+/// `mremap(MREMAP_DONTUNMAP)` keeps the source mapping, so its registration
+/// stays live while the new destination range is registered too.
+pub unsafe fn copy_range(pml4: u64, start: u64, end: u64, new_start: u64, new_len: u64) {
+    if end <= start || new_len == 0 {
+        return;
+    }
+    let _g = UFFD_LOCK.lock();
+    for c in UFFDS.iter_mut() {
+        if !c.used {
+            continue;
+        }
+        let mut pieces = [(0u64, 0u64); RANGES_MAX];
+        let mut n = 0usize;
+        for r in c.ranges.iter() {
+            if !r.used || r.pml4 != pml4 || r.end <= start || r.start >= end {
+                continue;
+            }
+            let s = r.start.max(start);
+            let e = r.end.min(end).min(start.saturating_add(new_len));
+            if e > s && n < RANGES_MAX {
+                pieces[n] = (new_start + (s - start), new_start + (e - start));
+                n += 1;
+            }
+        }
+        for &(s, e) in pieces[..n].iter() {
+            if !range_add(c, pml4, s, e) {
+                crate::kprintln!(
+                    "linux: userfaultfd range table full during mremap DONTUNMAP; registration dropped"
+                );
+            }
+        }
+    }
+}
+
 /// Extend a registration ending exactly at `old_end` when an in-place
 /// `mremap` grows the mapped tail.  This approximates Linux's per-VMA
 /// ownership: a sub-range registration that ends at the VMA boundary grows
 /// with the VMA.
-pub unsafe fn extend_range(pml4: u64, old_start: u64, old_end: u64, new_end: u64) {
-    if new_end <= old_end {
+pub unsafe fn extend_range(pml4: u64, old_start: u64, old_end: u64, new_end: u64) {    if new_end <= old_end {
         return;
     }
     let _g = UFFD_LOCK.lock();
