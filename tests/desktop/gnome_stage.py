@@ -73,6 +73,20 @@ SHMPROBE_SRC = os.path.join(ROOT, "tests", "desktop", "shmprobe.c")
 SHMPROBE = os.path.join(DISKBIN, "shmprobe")
 LAUNCHER_SRC = os.path.join(ROOT, "tests", "desktop", "gnome_launch.c")
 LAUNCHER = os.path.join(DISKBIN, "gnome-launch")
+GNOME_APP_SRC = os.path.join(ROOT, "tests", "desktop", "gnome_app.c")
+GNOME_APP = os.path.join(DISKBIN, "gnome-app")
+GNOME_APP_DESKTOP = os.path.join(BUILD, "gnome-app.desktop")
+GNOME_APP_DESKTOP_TEXT = """[Desktop Entry]
+Type=Application
+Name=Ferrum GNOME App
+Comment=GTK3 test client for GNOME Mutter window management
+Exec=/disk/bin/gnome-app --title "Ferrum GNOME App"
+Icon=applications-utilities
+Terminal=false
+Categories=GNOME;GTK;Utility;
+StartupNotify=true
+X-Ferrum-Abi=linux
+"""
 # The X11 lane's staged Xwayland 24.1.6 (compat/x11/stage.py) is the version
 # its gate proves on the native compositor, and it already carries the
 # /tmp/sh, /tmp/bin/xkbcomp, /disk/share/xkb and /tmp/xkbc string patches.
@@ -479,6 +493,69 @@ def build_launcher() -> None:
     print(f"gnome-stage: built {LAUNCHER} ({os.path.getsize(LAUNCHER)} bytes)")
 
 
+def stage_control_center(files: dict[str, tuple[str, int]]) -> bool:
+    """Stage gnome-control-center (Settings) and its runtime closure.
+
+    Ubuntu 24.04's gnome-control-center 46 compiles every panel into the
+    binary, so the package needs the executable, the GTK4/libadwaita runtime
+    that gnome-shell already links, the panel metadata (`gnome-control-center`
+    data dir), the icon themes and the desktop entries.  Returns False when
+    the host image does not carry the program (the gate then reports Settings
+    as unavailable instead of pretending it launched)."""
+    binary = "/usr/bin/gnome-control-center"
+    if not os.path.exists(binary):
+        print("gnome-stage: gnome-control-center not installed; "
+              "Settings stage unavailable")
+        return False
+    files["/bin/gnome-control-center"] = (os.path.realpath(binary), 0o755)
+    add_closure(files, [binary])
+    data = "/usr/share/gnome-control-center"
+    if os.path.isdir(data):
+        walk(files, data, data)
+    # The panel entries are only useful with the binary; stage the whole
+    # applications directory subset the control center owns.
+    for entry in sorted(glob.glob("/usr/share/applications/gnome-*-panel.desktop")):
+        files["/usr/share/applications/" + os.path.basename(entry)] = (
+            os.path.realpath(entry), 0o644)
+    for src in ("/usr/share/applications/org.gnome.Settings.desktop",):
+        if os.path.exists(src):
+            files["/usr/share/applications/" + os.path.basename(src)] = (
+                os.path.realpath(src), 0o644)
+    # Adwaita/legacy icons the panel rows and the app-grid tile use.
+    for tree in ("/usr/share/icons/hicolor",):
+        if os.path.isdir(tree):
+            walk(files, tree, tree)
+    return True
+
+
+def build_gnome_app() -> str | None:
+    """Build the GTK3 test application and its desktop entry.
+
+    The application is a normal dynamically linked GTK client; the package
+    already carries the GTK3 stack for the shell.  When the host lacks the
+    GTK3 development files the application is skipped (the gate then reports
+    that stage as unavailable rather than pretending it ran)."""
+    require(GNOME_APP_SRC)
+    os.makedirs(DISKBIN, exist_ok=True)
+    if not (os.path.exists(GNOME_APP)
+            and os.path.getmtime(GNOME_APP) >= os.path.getmtime(GNOME_APP_SRC)):
+        pc = run(["pkg-config", "--cflags", "--libs", "gtk+-3.0"])
+        if pc.returncode != 0:
+            print("gnome-stage: gtk+-3.0 development files missing; "
+                  "skipping gnome-app")
+            return None
+        r = run(["gcc", "-O2", "-Wall", "-Wextra", GNOME_APP_SRC,
+                 "-o", GNOME_APP] + pc.stdout.split())
+        if r.returncode != 0:
+            print("gnome-stage: gnome-app build failed; skipping:\n"
+                  + r.stderr[-2000:])
+            return None
+        print(f"gnome-stage: built {GNOME_APP} ({os.path.getsize(GNOME_APP)} bytes)")
+    with open(GNOME_APP_DESKTOP, "w", encoding="utf-8") as f:
+        f.write(GNOME_APP_DESKTOP_TEXT)
+    return GNOME_APP
+
+
 def ensure_mesa() -> None:
     if not os.path.isdir(os.path.join(MESA, "src", "gallium")):
         r = run([sys.executable, STAGE_MESA])
@@ -582,6 +659,18 @@ def stage_tree(include_hyprland: bool = True) -> tuple[dict[str, tuple[str, int]
     add("/bin/gjs", "/usr/bin/gjs-console", 0o755)
     add("/bin/gdbus", "/usr/bin/gdbus", 0o755)
     add("/bin/gnome-launch", LAUNCHER, 0o755)
+    # A real GTK3 application the packaged session can launch from the Shell.
+    # It is a normal Linux-ABI client (four solid quadrants + a title band) and
+    # the desktop gate uses it to prove Mutter window management; the desktop
+    # entry below makes it visible in the app grid.
+    app = build_gnome_app()
+    if app:
+        add("/bin/gnome-app", app, 0o755)
+        add("/usr/share/applications/org.ferrum.GnomeApp.desktop",
+            os.path.join(BUILD, "gnome-app.desktop"), 0o644)
+    # The shell's in-process automation module (test-only control surface).
+    js = os.path.join(ROOT, "tests/desktop/gnome_desktop.js")
+    add("/usr/share/ferrum-gnome/gnome-desktop.js", js, 0o644)
     add("/bin/dbusd", os.path.join(DISKBIN, "dbusd"), 0o755)
     add("/bin/wayland-native", os.path.join(DISKBIN, "wayland-native"), 0o755)
     xwayland = X11_XWAYLAND if os.path.exists(X11_XWAYLAND) else "/usr/bin/Xwayland"
@@ -909,6 +998,25 @@ def stage_tree(include_hyprland: bool = True) -> tuple[dict[str, tuple[str, int]
     walk(files, "/etc/fonts/conf.d", "/etc/fonts/conf.d")
     write_fontconfig(os.path.join(BUILD, "gnome-fonts.conf"))
     add("/etc/fonts/fonts.conf", os.path.join(BUILD, "gnome-fonts.conf"))
+
+    # Application desktop entries the Shell reads for the app grid.  The
+    # Settings entry launches gnome-control-center; it is only staged when the
+    # package carries the control center (the About/Network panels come from
+    # the gnome-control-center package).
+    for entry in ("/usr/share/applications/org.gnome.Settings.desktop",
+                  "/usr/share/applications/gnome-about-panel.desktop",
+                  "/usr/share/applications/gnome-network-panel.desktop"):
+        if os.path.exists(entry):
+            add(entry, os.path.basename(entry), 0o644)
+
+    # --- gnome-control-center ----------------------------------------------
+    # The Settings app the Shell launches from the app grid.  It is a real
+    # GTK4/libadwaita program; its panel code is compiled into the binary
+    # (the Ubuntu 46 build has no panel DSOs), so the runtime closure is the
+    # binary plus its libs and the Adwaita icon data.  When the host does not
+    # have it staged the tree keeps the shell-only desktop and the gate
+    # reports the Settings stage as unavailable.
+    stage_control_center(files)
 
     # Fontconfig's XDG data dir (for font dirs under /usr/share/fonts).
     walk(files, "/usr/share/fontconfig", "/usr/share/fontconfig")

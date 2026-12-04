@@ -131,13 +131,29 @@ static void write_session_settings(void) {
             strerror(errno));
     return;
   }
+  /* The workspace count is pinned to four so the gate can move a window to a
+   * second workspace and switch back deterministically (dynamic workspaces
+   * remove empty ones).  Super+A is the packaged app-grid shortcut; it is the
+   * schema default but stated here so a future schema change is caught.
+   * Screen locking stays off (the gate has no PAM-backed unlock dialog); the
+   * session lock test uses org.gnome.ScreenSaver, which works without the
+   * idle lock. */
   static const char text[] =
       "[org/gnome/desktop/screensaver]\n"
       "lock-enabled=false\n"
       "idle-activation-enabled=false\n"
       "\n"
       "[org/gnome/desktop/session]\n"
-      "idle-delay=uint32 0\n";
+      "idle-delay=uint32 0\n"
+      "\n"
+      "[org/gnome/mutter]\n"
+      "dynamic-workspaces=false\n"
+      "\n"
+      "[org/gnome/desktop/wm/preferences]\n"
+      "num-workspaces=4\n"
+      "\n"
+      "[org/gnome/shell/keybindings]\n"
+      "toggle-application-view=['<Super>a']\n";
   size_t off = 0;
   while (off < sizeof(text) - 1) {
     ssize_t n = write(fd, text + off, sizeof(text) - 1 - off);
@@ -146,6 +162,24 @@ static void write_session_settings(void) {
   }
   close(fd);
   printf("GNOME-LAUNCH-SETTINGS keyfile=%s bytes=%zu\n", path, off);
+}
+
+/* gnome-shell's hidden --automation-script hook imports a JS module into the
+ * shell process after startup.  The packaged file turns on the shell's
+ * development "unsafe mode" (the same state Looking Glass' debug flag sets,
+ * which is what makes the documented org.gnome.Shell.Eval interface
+ * reachable) and exports org.ferrum.GnomeTest, which reports the shell's own
+ * window/overview/notification state.  It is loaded only when the installed
+ * package carries it, so the session the DM starts is the packaged session
+ * and the gate does not inject anything.  FERRUM_GNOME_AUTOMATION overrides
+ * the path for development. */
+static const char *automation_script(void) {
+  const char *override = getenv("FERRUM_GNOME_AUTOMATION");
+  static const char packaged[] =
+      "/disk/usr/share/ferrum-gnome/gnome-desktop.js";
+  const char *path = (override && *override) ? override : packaged;
+  if (access(path, R_OK) != 0) return NULL;
+  return path;
 }
 
 /* GSettings stores the default background as an absolute
@@ -512,10 +546,20 @@ static int run_nested_session(const char *display) {
   printf("GNOME-SESSION-EGLPROBE-OK\n");
   fflush(stdout);
 
-  char *shell_argv[] = {
-    "/disk/bin/gnome-shell", (char *)"--nested", (char *)"--wayland",
-    (char *)"--no-x11", (char *)"--wayland-display=wayland-gnome", NULL
-  };
+  char *shell_argv[10];
+  int sn = 0;
+  shell_argv[sn++] = "/disk/bin/gnome-shell";
+  shell_argv[sn++] = (char *)"--nested";
+  shell_argv[sn++] = (char *)"--wayland";
+  shell_argv[sn++] = (char *)"--no-x11";
+  shell_argv[sn++] = (char *)"--wayland-display=wayland-gnome";
+  const char *automation = automation_script();
+  if (automation) {
+    shell_argv[sn++] = (char *)"--automation-script";
+    shell_argv[sn++] = (char *)automation;
+    printf("GNOME-SESSION-AUTOMATION path=%s\n", automation);
+  }
+  shell_argv[sn] = NULL;
   pid_t shell = spawn_child(shell_argv, NULL);
   if (shell < 0) { stop_child(wm); stop_child(xw); return 1; }
   printf("GNOME-SESSION-SHELL pid=%d\n", (int)shell);
