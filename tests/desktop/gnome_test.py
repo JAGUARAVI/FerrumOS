@@ -408,22 +408,17 @@ def run_glx_diag(s) -> None:
         fail("glvnd libGLX_mesa was not mapped in the GLX client: "
              + [l for l in loads.splitlines() if "GLXPROBE-VENDOR" in l][-1])
     info += loads
-    # Secondary, bounded: the loader's own DSO-init trace.  Recorded, not
-    # required, when it does not fit the TCG budget.
-    dbg = run_blocking(
-        "/usr/bin/timeout 240 /bin/bash -c \"LD_DEBUG=libs "
-        "/disk/bin/gpu-exec -- /disk/bin/glxprobe >/dev/null 2>/tmp/glxld; "
-        "grep -c 'calling init: .*libGLX_mesa' /tmp/glxld \"", 420)
-    lines = [l for l in dbg.splitlines() if l.strip().isdigit()]
-    if lines and lines[-1].strip() == "0":
-        print("  note: LD_DEBUG saw no libGLX_mesa init line", flush=True)
-    elif lines:
-        print(f"  LD_DEBUG: {lines[-1].strip()} libGLX_mesa init line(s)",
-              flush=True)
-    else:
-        print("  note: LD_DEBUG diagnostic exceeded its TCG bound "
-              "(recorded; /proc/self/maps proof above stands)", flush=True)
-    info += dbg
+    # Secondary DSO-init trace.  It is genuinely non-blocking: the guest
+    # shell runs it in the background (`... &`), so even a very slow TCG
+    # LD_DEBUG run can never consume the serial queue or the next client's
+    # turn.  The result is best-effort and is written to /tmp/glxld for a
+    # later inspection; it is never a pass condition.
+    s.serial.send("linux-spawn /bin/bash -c \"LD_DEBUG=libs "
+                  "/disk/bin/gpu-exec -- /disk/bin/glxprobe >/dev/null "
+                  "2>/tmp/glxld\"")
+    time.sleep(5)
+    print("  note: LD_DEBUG DSO trace started in the background "
+          "(/tmp/glxld); /proc/self/maps proof above stands", flush=True)
     print("  PASS real glxinfo: direct DRI3 renderer=virgl; "
           "libGLX_mesa loaded", flush=True)
 
