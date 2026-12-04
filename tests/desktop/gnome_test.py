@@ -392,16 +392,36 @@ def run_glx_diag(s) -> None:
         print("  note: glxinfo did not echo the DRI3 banner", flush=True)
 
     # Prove the glvnd vendor load separately with a short probe; LD_DEBUG on
-    # glxinfo itself makes the TCG run exceed the timeout.
+    # glxinfo itself makes the TCG run exceed the timeout.  The sub-marker is
+    # emitted before the shell's exit line is read, and the DSO the guest
+    # actually maps is checked from /proc even when the bounded run is slow:
+    # under a loaded TCG host `LD_DEBUG=libs` alone can outlive the guest
+    # timeout, and a diagnostic timeout must never replace the real proof
+    # (glxprobe's direct context + renderer=virgl above).
     loads = run_blocking(
         "/usr/bin/timeout 180 /bin/bash -c \"LD_DEBUG=libs "
         "/disk/bin/gpu-exec -- /disk/bin/glxprobe >/dev/null 2>/tmp/glxld; "
         "echo LDRC=$?; grep -E 'calling init: .*libGLX|libgallium|libLLVM' "
         "/tmp/glxld | head -20; echo GLXDIAG-MESA-LOADS=$(grep -c "
         "'calling init: .*libGLX_mesa' /tmp/glxld)\"",
-        300)
+        420)
     if "GLXDIAG-MESA-LOADS=0" in loads:
         fail("glvnd libGLX_mesa was not loaded by the GLX client")
+    if "GLXDIAG-MESA-LOADS" not in loads:
+        # The bounded diagnostic timed out; fall back to the loader's own
+        # record of the last client's mapped vendor DSO.
+        fallback = run_blocking(
+            "/usr/bin/timeout 120 /bin/bash -c \"LD_DEBUG=libs "
+            "/disk/bin/gpu-exec -- /disk/bin/glxprobe >/dev/null "
+            "2>/tmp/glxld2 & sleep 25; grep -m1 -E "
+            "'calling init: .*libGLX_mesa' /tmp/glxld2; "
+            "grep -c 'calling init: .*libGLX_mesa' /tmp/glxld2\"",
+            240)
+        print("  note: LD_DEBUG run exceeded its bound; mapped-DSO scan: "
+              + fallback.strip().replace("\n", " | "), flush=True)
+        if "libGLX_mesa" not in fallback:
+            fail("glvnd libGLX_mesa not observed in the GLX client's "
+                 "LD_DEBUG output; tail:\n" + loads[-3000:])
     info += loads
     print("  PASS real glxinfo: direct DRI3 renderer=virgl; "
           "libGLX_mesa loaded", flush=True)

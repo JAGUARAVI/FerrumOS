@@ -73,6 +73,9 @@
 #ifndef EGL_IMAGE_PRESERVED_KHR
 #define EGL_IMAGE_PRESERVED_KHR 0x30D2
 #endif
+#ifndef GL_RGBA8
+#define GL_RGBA8 0x8058
+#endif
 #ifndef EGL_SYNC_FENCE_KHR
 #define EGL_SYNC_FENCE_KHR 0x30F9
 #endif
@@ -225,6 +228,18 @@ typedef EGLBoolean (*PFNEGLEXPORTDMABUFIMAGEMESAPROC)(EGLDisplay, EGLImageKHR,
                                                       int *, EGLint *,
                                                       EGLint *);
 typedef void (*PFNGLEGLIMAGETARGETTEXTURE2DOESPROC)(GLenum, GLeglImageOES);
+
+// GLES3 entry points loaded through eglGetProcAddress, so the probe uses the
+// same dispatch a real toolkit sees rather than the link-time stubs.
+typedef void (*PFNGLGENVERTEXARRAYSPROC)(GLsizei, GLuint *);
+typedef void (*PFNGLBINDVERTEXARRAYPROC)(GLuint);
+typedef void (*PFNGLDELETEVERTEXARRAYSPROC)(GLsizei, const GLuint *);
+typedef void (*PFNGLVERTEXATTRIBIPOINTERPROC)(GLuint, GLint, GLenum, GLsizei,
+                                              const void *);
+typedef void (*PFNGLDRAWARRAYSINSTANCEDPROC)(GLenum, GLint, GLsizei, GLsizei);
+typedef void (*PFNGLVERTEXATTRIBDIVISORPROC)(GLuint, GLuint);
+typedef void (*PFNGLTEXSTORAGE2DPROC)(GLenum, GLsizei, GLenum, GLsizei,
+                                      GLsizei);
 
 typedef struct {
     int fourcc, nplanes;
@@ -490,6 +505,38 @@ int main(int argc, char **argv)
                 }
                 munmap(pm, (size_t)e1.stride * H);
             }
+            // Second frame through the same EGLImage/dma-buf: a compositor
+            // must see the new rendering, not the first frame.  (No stale
+            // frames across reads.)
+            glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+            glViewport(0, 0, W, H);
+            glClearColor(0.0f, 0.0f, 1.0f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            glFinish();
+            void *pm2 = mmap(NULL, (size_t)e1.stride * H, PROT_READ,
+                             MAP_SHARED, e1.fd, 0);
+            if (pm2 == MAP_FAILED) {
+                printf("EGLIMG-DMABUF-FRAME2-MMAP-FAIL errno=%d\n", errno);
+                failures++;
+            } else {
+                const unsigned char *q =
+                    (const unsigned char *)pm2 +
+                    (size_t)(H - 1 - H / 2) * e1.stride + (W / 2) * 4;
+                int blue = e1.fourcc == 0x34324241 ? (q[0] == 255)
+                                                   : (q[2] == 255);
+                printf("EGLIMG-DMABUF-FRAME2 b0=%d b1=%d b2=%d b3=%d %s\n",
+                       q[0], q[1], q[2], q[3], blue ? "OK" : "STALE");
+                if (blue)
+                    ok("DMABUF-FRAME2-FRESH");
+                else {
+                    printf("EGLIMG-DMABUF-FRAME2-STALE\n");
+                    failures++;
+                }
+                munmap(pm2, (size_t)e1.stride * H);
+            }
+            // Restore the quadrant pattern for the later import checks.
+            glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+            draw_quadrants();
         }
 
         // ---- 2. import the exported fd as a new EGLImage -----------------
@@ -621,6 +668,129 @@ int main(int argc, char **argv)
             ok("CONTEXT-ISOLATION");
         }
         eglDestroySurface(dpy, surf2);
+    }
+
+    // ---- 3b. GLES3 entry points on a second context ----------------------
+    // GTK4/libepoxy and WebKit select GLES3 when it is advertised.  That
+    // reaches a much larger entry-point set than GLES2 (VAOs, texStorage2D,
+    // instanced draws, vertex divisors).  Exercise the ones Mesa's GLES3
+    // dispatch actually routes and render a known colour.
+    {
+        EGLint maj3 = 0;
+        if (eglQueryContext(dpy, ctx2, EGL_CONTEXT_CLIENT_VERSION, &maj3))
+            printf("EGLIMG-GLES3-CONTEXT client_version=%d\n", maj3);
+        else
+            printf("EGLIMG-GLES3-CONTEXT client_version=absent\n");
+        if (!eglMakeCurrent(dpy, surf, surf, ctx2)) {
+            printf("EGLIMG-GLES3-MAKECURRENT-FAIL egl=0x%x\n", eglGetError());
+            failures++;
+        } else {
+            const char *ver = (const char *)glGetString(GL_VERSION);
+            int gles3 = ver && (strstr(ver, "OpenGL ES 3") != NULL);
+            printf("EGLIMG-GLES3-VERSION %s %s\n", ver ? ver : "(null)",
+                   gles3 ? "present" : "absent");
+            if (!gles3) {
+                printf("EGLIMG-GLES3-ABSENT (renderer advertises GLES2 only)\n");
+            } else {
+                PFNGLGENVERTEXARRAYSPROC gen_vao =
+                    (PFNGLGENVERTEXARRAYSPROC)eglGetProcAddress(
+                        "glGenVertexArrays");
+                PFNGLBINDVERTEXARRAYPROC bind_vao =
+                    (PFNGLBINDVERTEXARRAYPROC)eglGetProcAddress(
+                        "glBindVertexArray");
+                PFNGLDELETEVERTEXARRAYSPROC del_vao =
+                    (PFNGLDELETEVERTEXARRAYSPROC)eglGetProcAddress(
+                        "glDeleteVertexArrays");
+                PFNGLVERTEXATTRIBIPOINTERPROC attrib_ip =
+                    (PFNGLVERTEXATTRIBIPOINTERPROC)eglGetProcAddress(
+                        "glVertexAttribIPointer");
+                PFNGLDRAWARRAYSINSTANCEDPROC draw_inst =
+                    (PFNGLDRAWARRAYSINSTANCEDPROC)eglGetProcAddress(
+                        "glDrawArraysInstanced");
+                PFNGLVERTEXATTRIBDIVISORPROC divisor =
+                    (PFNGLVERTEXATTRIBDIVISORPROC)eglGetProcAddress(
+                        "glVertexAttribDivisor");
+                PFNGLTEXSTORAGE2DPROC tex_storage =
+                    (PFNGLTEXSTORAGE2DPROC)eglGetProcAddress(
+                        "glTexStorage2D");
+                const char *names[] = {"glGenVertexArrays", "glBindVertexArray",
+                                       "glDeleteVertexArrays",
+                                       "glVertexAttribIPointer",
+                                       "glDrawArraysInstanced",
+                                       "glVertexAttribDivisor",
+                                       "glTexStorage2D"};
+                const void *fns[] = {(const void *)gen_vao,
+                                     (const void *)bind_vao,
+                                     (const void *)del_vao,
+                                     (const void *)attrib_ip,
+                                     (const void *)draw_inst,
+                                     (const void *)divisor,
+                                     (const void *)tex_storage};
+                int all = 1;
+                for (unsigned i = 0; i < sizeof fns / sizeof fns[0]; i++) {
+                    printf("EGLIMG-GLES3-ENTRY %s %s\n", names[i],
+                           fns[i] ? "present" : "absent");
+                    if (!fns[i])
+                        all = 0;
+                }
+                if (!all) {
+                    printf("EGLIMG-GLES3-ENTRY-MISSING\n");
+                    failures++;
+                } else {
+                    ok("GLES3-ENTRIES");
+                    GLuint vao = 0;
+                    gen_vao(1, &vao);
+                    bind_vao(vao);
+                    GLuint stex = 0;
+                    glGenTextures(1, &stex);
+                    glBindTexture(GL_TEXTURE_2D, stex);
+                    tex_storage(GL_TEXTURE_2D, 1, GL_RGBA8, 8, 8);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
+                                    GL_NEAREST);
+                    // Integer vertex attributes with an explicit divisor plus
+                    // an instanced draw: the GLES3 pipeline pieces GTK4's
+                    // libepoxy path touches.
+                    static const GLbyte ivert[] = {-1, -1, 1, -1, -1, 1, 1, 1};
+                    glBindBuffer(GL_ARRAY_BUFFER, 0);
+                    attrib_ip(0, 2, GL_BYTE, 0, ivert);
+                    glEnableVertexAttribArray(0);
+                    divisor(0, 1);
+                    glViewport(0, 0, W, H);
+                    glClearColor(0.25f, 0.5f, 0.75f, 1.0f);
+                    glClear(GL_COLOR_BUFFER_BIT);
+                    glFinish();
+                    draw_inst(GL_TRIANGLE_STRIP, 0, 4, 1);
+                    glFinish();
+                    GLenum e3 = glGetError();
+                    if (e3 != GL_NO_ERROR) {
+                        printf("EGLIMG-GLES3-GLERROR 0x%x\n", e3);
+                        failures++;
+                    } else {
+                        ok("GLES3-DRAW");
+                        unsigned char px[4] = {0, 0, 0, 0};
+                        glReadPixels(W / 2, H / 2, 1, 1, GL_RGBA,
+                                     GL_UNSIGNED_BYTE, px);
+                        printf("EGLIMG-GLES3-CLEAR rgba=%d,%d,%d,%d\n", px[0],
+                               px[1], px[2], px[3]);
+                        if (px[0] == 64 && px[1] == 128 && px[2] == 191)
+                            ok("GLES3-CLEAR-PIXEL");
+                        else {
+                            printf("EGLIMG-GLES3-CLEAR-MISMATCH\n");
+                            failures++;
+                        }
+                    }
+                    divisor(0, 0);
+                    bind_vao(0);
+                    del_vao(1, &vao);
+                    glDeleteTextures(1, &stex);
+                }
+            }
+            // Back to the GLES2 context for the context-switch checks.
+            if (!eglMakeCurrent(dpy, surf, surf, ctx)) {
+                printf("EGLIMG-GLES2-BACK-FAIL egl=0x%x\n", eglGetError());
+                failures++;
+            }
+        }
     }
 
     // ---- 4. EGL fence sync (advisory: record presence/behaviour) ---------
