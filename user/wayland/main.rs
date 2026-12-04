@@ -19,6 +19,7 @@ mod sys;
 mod compositor;
 mod drm;
 mod input;
+mod protocols;
 mod wire;
 
 use std::os::raw::{c_int, c_void};
@@ -81,6 +82,9 @@ fn usage() -> ! {
     eprintln!("  --tiling-border N    compositor border (default 2)");
     eprintln!("  --tiling-top N       reserved top strip (default 48)");
     eprintln!("  --tiling-master N    master column percent (default 50)");
+    eprintln!("  --output WxH         add a synthetic companion output (multi-output)");
+    eprintln!("  --scale N            first output fractional scale in 1/120 units");
+    eprintln!("  --keymap us|de       seat layout (alternate needs /disk/share/xkb/de.xkb)");
     std::process::exit(2);
 }
 
@@ -123,6 +127,9 @@ fn main() {
     let mut dump_path: Option<String> = None;
     let mut direct_scanout = false;
     let mut tiling = compositor::TilingConfig::default();
+    let mut extra_output: Option<(i32, i32)> = None;
+    let mut output_scale120: u32 = 120;
+    let mut keymap_layout: u8 = 0;
     let args: Vec<String> = std::env::args().collect();
     let mut i = 1;
     while i < args.len() {
@@ -177,6 +184,41 @@ fn main() {
                     "--tiling-border" => tiling.border = n,
                     "--tiling-top" => tiling.top = n,
                     _ => tiling.master = n,
+                }
+            }
+            "--output" => {
+                i += 1;
+                if i >= args.len() {
+                    usage();
+                }
+                let v = &args[i];
+                let (w, h) = v.split_once('x').unwrap_or((v.as_str(), "768"));
+                let w: i32 = w.parse().unwrap_or(0);
+                let h: i32 = h.parse().unwrap_or(0);
+                if w < 64 || h < 64 || w > 4096 || h > 4096 {
+                    eprintln!("wayland: invalid --output size");
+                    std::process::exit(2);
+                }
+                extra_output = Some((w, h));
+            }
+            "--scale" => {
+                i += 1;
+                let n: u32 = args.get(i).and_then(|v| v.parse().ok()).unwrap_or(0);
+                if !(120..=480).contains(&n) {
+                    eprintln!("wayland: --scale must be 120..480 (1/120 units)");
+                    std::process::exit(2);
+                }
+                output_scale120 = n;
+            }
+            "--keymap" => {
+                i += 1;
+                match args.get(i).map(|s| s.as_str()) {
+                    Some("us") => keymap_layout = 0,
+                    Some("de") => keymap_layout = 1,
+                    _ => {
+                        eprintln!("wayland: --keymap us|de");
+                        std::process::exit(2);
+                    }
                 }
             }
             "-h" | "--help" => usage(),
@@ -248,6 +290,25 @@ fn main() {
         compositor::Server::new(kms, width, height, inputs, has_keyboard, has_pointer, has_touch);
     server.set_tiling(tiling);
     server.set_direct_scanout(direct_scanout);
+    server.set_output_scale(output_scale120);
+    if let Some((ow, oh)) = extra_output {
+        server.add_synthetic_output(ow, oh, output_scale120);
+    }
+    server.set_frame_pacing(server.scanout_backend() == "drm");
+    if keymap_layout == 1 {
+        // The alternate layout is only available when its compiled keymap is
+        // staged; otherwise the fallback is the US keymap from Server::new.
+        if let Ok(kfd) = std::fs::File::open("/disk/share/xkb/de.xkb") {
+            use std::os::unix::io::IntoRawFd;
+            let n = std::fs::metadata("/disk/share/xkb/de.xkb").map(|m| m.len() as u32).unwrap_or(0);
+            if n > 0 && n < 1024 * 1024 {
+                server.set_keymap(kfd.into_raw_fd(), n, 1);
+            }
+        } else {
+            logline!("WAYLAND-KEYMAP-LAYOUT layout=de fallback=us reason=missing");
+        }
+    }
+    let mut frame_stats_logged = false;
 
     let fd = unsafe {
         socket(
@@ -304,7 +365,7 @@ fn main() {
             poll(
                 polled.as_mut_ptr(),
                 polled.len(),
-                20,
+                server.poll_timeout_ms() as c_int,
             )
         };
         if n < 0 {
@@ -353,6 +414,8 @@ fn main() {
             // Keep serving; clients are expected to disconnect cleanly.
         }
     }
+    server.log_frame_stats();
+    let _ = frame_stats_logged;
     unsafe {
         close(fd);
     }

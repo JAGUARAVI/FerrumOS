@@ -222,6 +222,7 @@ const DRM_IOCTL_SET_CLIENT_CAP: u8 = 0x0d;
 const DRM_IOCTL_AUTH_MAGIC: u8 = 0x11;
 const DRM_IOCTL_SET_MASTER: u8 = 0x1e;
 const DRM_IOCTL_DROP_MASTER: u8 = 0x1f;
+const DRM_IOCTL_WAIT_VBLANK: u8 = 0x3a;
 const DRM_IOCTL_PRIME_HANDLE_TO_FD: u8 = 0x2d;
 const DRM_IOCTL_PRIME_FD_TO_HANDLE: u8 = 0x2e;
 const DRM_IOCTL_MODE_GETRESOURCES: u8 = 0xa0;
@@ -230,6 +231,8 @@ const DRM_IOCTL_MODE_GETFB: u8 = 0xad;
 const DRM_IOCTL_MODE_ADDFB: u8 = 0xae;
 const DRM_IOCTL_MODE_RMFB: u8 = 0xaf;
 const DRM_IOCTL_MODE_SETCRTC: u8 = 0xa2;
+const DRM_IOCTL_MODE_GETGAMMA: u8 = 0xa4;
+const DRM_IOCTL_MODE_SETGAMMA: u8 = 0xa5;
 const DRM_IOCTL_MODE_GETENCODER: u8 = 0xa6;
 const DRM_IOCTL_MODE_GETCONNECTOR: u8 = 0xa7;
 const DRM_IOCTL_MODE_GETPROPERTY: u8 = 0xaa;
@@ -402,6 +405,7 @@ const ENOMEM: i32 = -12;
 const EACCES: i32 = -13;
 const EFAULT: i32 = -14;
 const EBUSY: i32 = -16;
+const EINTR: i32 = -4;
 const ENODEV: i32 = -19;
 const EINVAL: i32 = -22;
 const ENOTTY: i32 = -25;
@@ -706,7 +710,40 @@ struct GpuState {
     next_syncobj_handle: u32,
     next_fb_id: u32,
     gem_total_bytes: u64,
+    /// Page-flip completion sequence.  Every committed scanout buffer bumps
+    /// it; a blocking `PAGE_FLIP` reports the sequence it completed and a
+    /// `read(2)` on the card node drains the flip events requested with
+    /// `DRM_MODE_PAGE_FLIP_EVENT`.
+    flip_seq: u64,
+    /// `drm_event_vblank` bytes for events requested but not yet read.  The
+    /// queue is a fixed ring: a client that requests a flip event and never
+    /// reads it can never grow kernel memory, and an overrun is simply
+    /// coalesced (the protocol allows dropping intermediate events).
+    flip_events: [[u8; DRM_EVENT_BYTES]; MAX_FLIP_EVENTS],
+    flip_ev_head: u8,
+    flip_ev_tail: u8,
+    flip_ev_count: u8,
+    /// True while the firmware framebuffer, not scanout 0, carries pixels.
+    /// A flip event for a device with no KMS pipeline is never synthesized.
+    gamma_size: u32,
+    /// Skinny LUT last installed by `SETGAMMA` (identity = empty).  gamma is
+    /// accepted only at the connector's real size; this driver reports a
+    /// size of 0 so a gamma client can see it is unsupported instead of
+    /// silently writing a LUT the display engine ignores.
+    gamma_installed: bool,
+    /// One-shot request for a flip-complete event, set by `PAGE_FLIP` with
+    /// `DRM_MODE_PAGE_FLIP_EVENT` and consumed by the next commit.
+    flip_want_event: bool,
+    /// Flips whose event has been requested but not yet reported.
+    flip_pending: u32,
 }
+
+/// `struct drm_event_vblank` is 32 bytes: `struct drm_event` (type u32,
+/// length u32) plus sequence u32, tv_sec u32, tv_usec u32, crtc_id u32.  The
+/// 64-bit user API pads user_data in, which is part of the 32 bytes.
+pub const DRM_EVENT_BYTES: usize = 32;
+const DRM_EVENT_FLIP_COMPLETE: u32 = 2;
+const MAX_FLIP_EVENTS: usize = 16;
 
 impl GpuState {
     const fn empty() -> Self {
@@ -755,6 +792,15 @@ impl GpuState {
             next_syncobj_handle: SYNCOBJ_HANDLE_BASE,
             next_fb_id: 1,
             gem_total_bytes: 0,
+            flip_seq: 0,
+            flip_events: [[0u8; DRM_EVENT_BYTES]; MAX_FLIP_EVENTS],
+            flip_ev_head: 0,
+            flip_ev_tail: 0,
+            flip_ev_count: 0,
+            gamma_size: 0,
+            gamma_installed: false,
+            flip_want_event: false,
+            flip_pending: 0,
         }
     }
 }
@@ -2916,6 +2962,18 @@ unsafe fn commit_buffer(index: usize, fb_id: u32) -> Result<(), i32> {
     } else {
         g.active_fb = fb_id;
     }
+    // The transfer/flush returned, so the pixels this flip names are
+    // complete.  Record the completion sequence and, when a client asked
+    // for an event, queue one `drm_event_vblank`.  See `queue_flip_event`.
+    if g.flip_pending > 0 {
+        g.flip_pending -= 1;
+    }
+    g.flip_seq = g.flip_seq.wrapping_add(1);
+    let usec = (crate::pit::uptime_ms() % 1000) as u32 * 1000;
+    if g.flip_want_event {
+        g.flip_want_event = false;
+        queue_flip_event(g.flip_seq, usec);
+    }
     Ok(())
 }
 
@@ -3564,6 +3622,73 @@ unsafe fn syncobj_set(handle: u32, signaled: bool) -> Result<(), i32> {
     let objs = &mut *ptr::addr_of_mut!(SYNCOBJS);
     objs[index].signaled = signaled;
     Ok(())
+}
+
+// ---- Page-flip completion events -----------------------------------------
+//
+// Legacy `DRM_IOCTL_MODE_PAGE_FLIP` with `DRM_MODE_PAGE_FLIP_EVENT` (and
+// `DRM_IOCTL_WAIT_VBLANK` with `_DRM_VBLANK_EVENT`) queue a
+// `struct drm_event_vblank` on the open description.  A compositor's frame
+// clock drains it with `read(2)`, which is what turns commit -> present into
+// a real per-frame signal instead of a sleep.  The queue is a fixed 16-entry
+// ring: memory is bounded, an unread client coalesces (drops the oldest),
+// and events are only produced for the KMS scanout (the firmware
+// framebuffer does not flip).
+//
+// The virtio-gpu model has no host vblank interrupt of its own, so a
+// committed buffer is complete when its TRANSFER_TO_HOST_2D / RESOURCE_FLUSH
+// pair has returned: the event is queued at that point, ordered after the
+// pixels, with the monotonic time of the commit.  This is a real
+// completion signal for the transfer, not a fabricated refresh-rate timer.
+/// Queue one flip-complete event for the calling client.
+fn queue_flip_event(sequence: u64, tv_usec: u32) {
+    unsafe {
+        let g = &mut *ptr::addr_of_mut!(GPU);
+        if g.flip_ev_count as usize >= MAX_FLIP_EVENTS {
+            // Coalesce: drop the oldest event so the newest frame is the one
+            // a slow reader sees.  The ring never grows.
+            g.flip_ev_head = (g.flip_ev_head + 1) % MAX_FLIP_EVENTS as u8;
+            g.flip_ev_count -= 1;
+        }
+        let tail = g.flip_ev_tail as usize;
+        let ev = &mut g.flip_events[tail];
+        ev[0..4].copy_from_slice(&DRM_EVENT_FLIP_COMPLETE.to_le_bytes());
+        ev[4..8].copy_from_slice(&(DRM_EVENT_BYTES as u32).to_le_bytes());
+        ev[8..12].copy_from_slice(&(sequence as u32).to_le_bytes());
+        let sec = (crate::pit::uptime_ms() / 1000) as u32;
+        ev[12..16].copy_from_slice(&sec.to_le_bytes());
+        ev[16..20].copy_from_slice(&tv_usec.to_le_bytes());
+        ev[20..24].copy_from_slice(&CRTC_ID.to_le_bytes());
+        ev[24..32].copy_from_slice(&(sequence as u32).to_le_bytes()); // user_data
+        g.flip_ev_tail = ((tail + 1) % MAX_FLIP_EVENTS) as u8;
+        g.flip_ev_count += 1;
+    }
+}
+
+/// How many whole flip events are pending.
+pub fn flip_events_pending() -> usize {
+    unsafe { (*ptr::addr_of!(GPU)).flip_ev_count as usize }
+}
+
+/// Pop up to `max` complete flip events into `out`, newest-preserving FIFO.
+/// Returns the number of bytes copied (a multiple of `DRM_EVENT_BYTES`).
+pub fn pop_flip_events(out: &mut [u8], max: usize) -> usize {
+    let mut n = 0usize;
+    unsafe {
+        let g = &mut *ptr::addr_of_mut!(GPU);
+        while n + DRM_EVENT_BYTES <= out.len() && (n / DRM_EVENT_BYTES) < max && g.flip_ev_count > 0 {
+            let head = g.flip_ev_head as usize;
+            out[n..n + DRM_EVENT_BYTES].copy_from_slice(&g.flip_events[head]);
+            g.flip_ev_head = ((head + 1) % MAX_FLIP_EVENTS) as u8;
+            g.flip_ev_count -= 1;
+            n += DRM_EVENT_BYTES;
+        }
+    }
+    n
+}
+
+fn syncobj_signal_handle(handle: u32) -> Result<(), i32> {
+    unsafe { syncobj_set(handle, true) }
 }
 
 // ---- Minimal virgl 3D clear/readback --------------------------------------
@@ -5285,17 +5410,194 @@ fn ioctl_page_flip(pml4: u64, arg: u64) -> i64 {
         Ok(f) => f,
         Err(e) => return e as i64,
     };
-    if f.crtc_id != CRTC_ID || f.flags & (DRM_MODE_PAGE_FLIP_EVENT | DRM_MODE_PAGE_FLIP_ASYNC) != 0 {
+    if f.crtc_id != CRTC_ID || f.flags & DRM_MODE_PAGE_FLIP_ASYNC != 0 {
+        return EINVAL as i64;
+    }
+    if f.flags & !(DRM_MODE_PAGE_FLIP_EVENT | DRM_MODE_PAGE_FLIP_ASYNC) != 0 {
         return EINVAL as i64;
     }
     let (target, fb_id) = match unsafe { resolve_fb(f.fb_id) } {
         Some(t) => t,
         None => return ENOENT as i64,
     };
-    match unsafe { commit_target(target, fb_id) } {
+    let want_event = f.flags & DRM_MODE_PAGE_FLIP_EVENT != 0;
+    unsafe {
+        let g = &mut *ptr::addr_of_mut!(GPU);
+        if want_event {
+            // The event fires when this flip's transfer returns inside
+            // commit_target.  A pending event from an earlier flip that was
+            // never consumed is coalesced by the bounded ring.
+            g.flip_want_event = true;
+            g.flip_pending = g.flip_pending.saturating_add(1);
+        }
+    }
+    let r = unsafe { commit_target(target, fb_id) };
+    if r.is_err() {
+        unsafe {
+            let g = &mut *ptr::addr_of_mut!(GPU);
+            if want_event {
+                g.flip_want_event = false;
+                g.flip_pending = g.flip_pending.saturating_sub(1);
+            }
+        }
+    }
+    match r {
         Ok(()) => 0,
         Err(e) => e as i64,
     }
+}
+
+// ---- vblank waits --------------------------------------------------------
+//
+// `DRM_IOCTL_WAIT_VBLANK` is the legacy vblank UAPI.  A compositor that is
+// not using page-flip events can block here for the next scanout completion;
+// `_DRM_VBLANK_EVENT` asks for the same `drm_event_vblank` a flip event
+// delivers, so both paths share one bounded queue.  The reply carries the
+// current completion sequence and the monotonic time of the last commit.
+#[repr(C)]
+#[derive(Clone, Copy)]
+union DrmWaitVblank {
+    request: DrmWaitVblankRequest,
+    reply: DrmWaitVblankReply,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DrmWaitVblankRequest {
+    type_: u32,
+    sequence: u32,
+    signal: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DrmWaitVblankReply {
+    type_: u32,
+    sequence: u32,
+    tval_sec: i64,
+    tval_usec: i64,
+}
+
+fn ioctl_wait_vblank(pml4: u64, arg: u64) -> i64 {
+    let req = match unsafe { read_struct::<DrmWaitVblankRequest>(pml4, arg) } {
+        Ok(r) => r,
+        Err(e) => return e as i64,
+    };
+    // Only the relative file-descriptor wait is meaningful without separate
+    // CRTC routing; everything else (secondary, high CRTC, signal) is a
+    // legacy feature this device does not have.
+    const VBLANK_EVENT: u32 = 0x4000_0000;
+    const VBLANK_SIGNAL: u32 = 0x4000_0000; // same bit: signal instead of event
+    if req.type_ & VBLANK_SIGNAL != 0 && req.type_ & VBLANK_EVENT == 0 {
+        return EINVAL as i64;
+    }
+    if req.type_ & VBLANK_EVENT != 0 {
+        unsafe {
+            let g = &mut *ptr::addr_of_mut!(GPU);
+            g.flip_want_event = true;
+            g.flip_pending = g.flip_pending.saturating_add(1);
+        }
+        // The event is delivered by the next commit; an EVENT request itself
+        // returns immediately, as in the real UAPI.
+        let reply = DrmWaitVblankReply {
+            type_: req.type_,
+            sequence: 0,
+            tval_sec: 0,
+            tval_usec: 0,
+        };
+        return match unsafe { write_struct(pml4, arg, &reply) } {
+            Ok(()) => 0,
+            Err(e) => e as i64,
+        };
+    }
+    // Relative: wait until the completion sequence advances.  Bounded so a
+    // device that is not presenting (firmware framebuffer, no flips) cannot
+    // spin a caller forever.
+    let start = unsafe { (*ptr::addr_of!(GPU)).flip_seq };
+    let want = req.sequence.max(1) as u64;
+    let deadline = crate::pit::ticks().saturating_add(100);
+    loop {
+        let seq = unsafe { (*ptr::addr_of!(GPU)).flip_seq };
+        if seq.saturating_sub(start) >= want {
+            break;
+        }
+        if crate::pit::ticks() >= deadline {
+            return ETIMEDOUT as i64;
+        }
+        if crate::linux::signal_pending() {
+            return EINTR as i64;
+        }
+        crate::linux::block_ticks(1);
+    }
+    let g = unsafe { &*ptr::addr_of!(GPU) };
+    let reply = DrmWaitVblankReply {
+        type_: req.type_,
+        sequence: g.flip_seq as u32,
+        tval_sec: (crate::pit::uptime_ms() / 1000) as i64,
+        tval_usec: ((crate::pit::uptime_ms() % 1000) as i64) * 1000,
+    };
+    match unsafe { write_struct(pml4, arg, &reply) } {
+        Ok(()) => 0,
+        Err(e) => e as i64,
+    }
+}
+
+// ---- gamma LUT -----------------------------------------------------------
+//
+// `GETGAMMA`/`SETGAMMA` are the legacy gamma UAPI used by
+// wlr-gamma-control-unstable-v1.  virtio-gpu has no gamma pipeline, so the
+// real LUT size is 0.  `GETGAMMA` reporting 0 is how a gamma client learns
+// that `SETGAMMA` would be a no-op; `SETGAMMA` with a non-empty LUT is then
+// rejected with EOPNOTSUPP instead of pretending to apply it.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DrmModeCrtcLut {
+    crtc_id: u32,
+    gamma_size: u32,
+    red: u64,
+    green: u64,
+    blue: u64,
+}
+
+fn ioctl_getgamma(pml4: u64, arg: u64) -> i64 {
+    let mut c: DrmModeCrtcLut = match unsafe { read_struct(pml4, arg) } {
+        Ok(c) => c,
+        Err(e) => return e as i64,
+    };
+    if c.crtc_id != 0 && c.crtc_id != CRTC_ID {
+        return ENOENT as i64;
+    }
+    let g = unsafe { &*ptr::addr_of!(GPU) };
+    c.crtc_id = CRTC_ID;
+    c.gamma_size = g.gamma_size;
+    match unsafe { write_struct(pml4, arg, &c) } {
+        Ok(()) => 0,
+        Err(e) => e as i64,
+    }
+}
+
+fn ioctl_setgamma(pml4: u64, arg: u64) -> i64 {
+    let c: DrmModeCrtcLut = match unsafe { read_struct(pml4, arg) } {
+        Ok(c) => c,
+        Err(e) => return e as i64,
+    };
+    if c.crtc_id != CRTC_ID {
+        return ENOENT as i64;
+    }
+    let g = unsafe { &mut *ptr::addr_of_mut!(GPU) };
+    // A zero-size LUT is the documented way to reset gamma, and is accepted.
+    if c.gamma_size == 0 {
+        g.gamma_installed = false;
+        return 0;
+    }
+    if c.gamma_size != g.gamma_size {
+        return EINVAL as i64;
+    }
+    if c.red == 0 || c.green == 0 || c.blue == 0 {
+        return EFAULT as i64;
+    }
+    // No hardware LUT exists; accepting a non-empty one would be a lie.
+    EOPNOTSUPP as i64
 }
 
 fn ioctl_gpu_info(pml4: u64, arg: u64) -> i64 {
@@ -6449,6 +6751,15 @@ fn ioctl(node: u8, token: u64, cmd: u32, arg: u64, pml4: u64) -> i64 {
                 ioctl_page_flip(pml4, arg)
             }
         }
+        DRM_IOCTL_MODE_GETGAMMA => ioctl_getgamma(pml4, arg),
+        DRM_IOCTL_MODE_SETGAMMA => {
+            if !kms_allowed(token) {
+                EACCES as i64
+            } else {
+                ioctl_setgamma(pml4, arg)
+            }
+        }
+        DRM_IOCTL_WAIT_VBLANK => ioctl_wait_vblank(pml4, arg),
         DRM_IOCTL_MODE_DIRTYFB => {
             if !kms_allowed(token) {
                 EACCES as i64

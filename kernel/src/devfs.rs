@@ -468,7 +468,7 @@ pub fn readiness(id: u16, offset: u64) -> Option<(bool, bool, bool)> {
         ROLE_TTY => (false, false, false),
         ROLE_PTMX => (false, false, false),
         ROLE_EVDEV => (crate::evdev::pending(d.evdev, offset), false, false),
-        ROLE_DRM => (false, false, false),
+        ROLE_DRM => (crate::drm::flip_events_pending() != 0, false, false),
         ROLE_DRM_RENDER => (false, false, false),
         ROLE_AUDIO => (false, crate::hda::writable(), false),
         ROLE_AUDIOCTL => (false, true, false),
@@ -652,6 +652,38 @@ pub unsafe fn read(
         ROLE_SND_PCM => crate::alsa::pcm_read(),
         ROLE_MODULE => crate::module::dev_read(id, offset, nonblock, pml4, ptr, len),
         ROLE_SND_PCM_CAPTURE => crate::alsa::capture_read(pml4, ptr, len, nonblock),
+        ROLE_DRM => {
+            // Page-flip / vblank completion events.  A `read(2)` on the card
+            // node returns whole `struct drm_event_vblank` records, the
+            // documented way a compositor's frame clock learns that a
+            // committed buffer reached the scanout.  No events are
+            // synthesized when the device has no KMS pipeline.
+            if len < crate::drm::DRM_EVENT_BYTES {
+                return EINVAL;
+            }
+            let deadline = crate::pit::ticks().saturating_add(60_000);
+            let mut raw = [0u8; crate::drm::DRM_EVENT_BYTES * 8];
+            loop {
+                let max = (len / crate::drm::DRM_EVENT_BYTES).min(8);
+                let n = crate::drm::pop_flip_events(&mut raw, max);
+                if n != 0 {
+                    if crate::linux::write_user(pml4, ptr, &raw[..n]).is_err() {
+                        return EFAULT;
+                    }
+                    return n as i64;
+                }
+                if nonblock {
+                    return EAGAIN;
+                }
+                if crate::linux::signal_pending() {
+                    return EINTR;
+                }
+                if crate::pit::ticks() >= deadline {
+                    return EAGAIN;
+                }
+                crate::linux::block_ticks(1);
+            }
+        }
         ROLE_TTY => ENXIO,
         _ => EINVAL,
     }
