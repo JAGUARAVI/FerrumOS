@@ -12,6 +12,8 @@ path = "src/main.rs"
 [dependencies]
 # In-tree path wrapper around ffs2/core/src (no crates.io dependency).
 ffs2_core = { path = "ffs2_core", package = "ferrum-ffs2-core" }
+# In-tree path wrapper around gpu/core/src (no crates.io dependency).
+gpu_core = { path = "gpu_core", package = "ferrum-gpu-core" }
 
 [profile.dev]
 panic = "abort"

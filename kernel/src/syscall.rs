@@ -6452,6 +6452,17 @@ unsafe fn sys_mmap_fd(fd: i32, len: usize, prot: u32, flags: u32, offset: u64) -
             user::mmap_arena_release(t, base, len as u64);
             return ENODEV;
         };
+        if d.role == crate::devfs::ROLE_DRM_HW {
+            if !shared {
+                user::mmap_arena_release(t, base, len as u64);
+                return EINVAL;
+            }
+            let r = crate::drm_hw::mmap(pml4, base, len as u64, offset, writable);
+            if r < 0 {
+                user::mmap_arena_release(t, base, len as u64);
+            }
+            return native_err(r);
+        }
         if d.role != crate::devfs::ROLE_DRM {
             user::mmap_arena_release(t, base, len as u64);
             return ENODEV;

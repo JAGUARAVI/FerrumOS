@@ -35,6 +35,7 @@ mod e1000;
 mod diskfs;
 mod dcookie;
 mod drm;
+mod drm_hw;
 mod elf;
 mod evdev;
 mod exfat;
@@ -325,6 +326,9 @@ pub extern "C" fn kernel_main(bi: &BootInfo) -> ! {
     // virtio-gpu is optional: without it the VBE console/desktop path is
     // untouched and devtmpfs simply has no /dev/dri/card0.
     drm::init();
+    // Native AMD/NVIDIA bring-up.  It binds only to a display function whose
+    // VBIOS and firmware are present; otherwise the virtio/VBE console stays.
+    drm_hw::init();
 
     // Intel HDA is likewise optional.  It runs before vfs::init so devtmpfs
     // can decide whether /dev/audio exists; a missing or unusable controller

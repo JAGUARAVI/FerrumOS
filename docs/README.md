@@ -57,6 +57,7 @@ claim of Linux, Firefox, Wayland-desktop or GPU parity.
 | [PACKAGING.md](PACKAGING.md) | `.fpkg` v1 audit, metadata-v2/index design, repository and FFS2 install model, base/optional split, alpha release assets | `tools/mkpkg.py`, `tools/mkpkgindex.py`, `tests/pkg/`, `make test-pkg-host`, `make test-pkg`, `make test-pkg-repo` |
 | [DRIVERS.md](DRIVERS.md) | block (ATA/AHCI/NVMe/virtio), USB (HID/hubs/3.x/storage), HDA audio, input | `kernel/src/{ata,ahci,nvme,virtio*,usb*,hda}.rs`, matching tests |
 | [GRAPHICS.md](GRAPHICS.md) | framebuffer console, virtio-gpu KMS, GEM/PRIME/virgl, Vulkan probes | `kernel/src/{console,drm,frame}.rs`, `tests/{drm,gpu,vulkan}/` |
+| [GRAPHICS_GPU.md](GRAPHICS_GPU.md) | native AMD/NVIDIA drivers, vendor-neutral GPU core, register simulator, physical bring-up checklist | `gpu/core/`, `kernel/src/drm_hw.rs`, `tests/gpu/native_test.py` |
 | [DESKTOP.md](DESKTOP.md) | native desktop toolkit/shell, minimal Wayland core, theme, desktop IPC/clipboard | `user/desktop/`, `user/wayland/`, `tests/desktop/`, `tests/wayland/` |
 | [BROWSER.md](BROWSER.md) | in-tree native browser, DOM/CSS/JS, TLS, HTTP/2, PNG, Blitz reference renderer | `user/browser/`, `third_party/tls`, `tests/browser/`, `tests/blitz/` |
 | [COMPAT.md](COMPAT.md) | Firefox, GTK3/GTK4, external Linux binaries, NSS/profile status | `compat/`, `tests/firefox/`, `tests/gtk/` |

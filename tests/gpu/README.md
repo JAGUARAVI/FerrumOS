@@ -268,3 +268,14 @@ Non-claims: no explicit dma-fence/atomic KMS, no hardware cursor/overlay
 plane, no multi-plane composition, no physical GPU, and QEMU 8.2 cannot
 QMP-capture the GL-texture scanout (the gate records the exact `no surface`
 error and makes no direct-frame pixel claim).
+
+## Native AMD/NVIDIA stack
+
+`native_test.py` (also `make test-gpu-hw`) runs `cargo test` in `gpu/core` —
+the real AMD/NVIDIA driver sequencing against the deterministic register
+model — and boots the guest with and without virtio-gpu to prove the native
+driver declines cleanly when no matching hardware exists.  QEMU 8.2's
+`pci-testdev` rejects a vendor/device override, so a synthetic AMD/NVIDIA PCI
+function cannot be presented here; the test records that as SKIP instead of
+faking enumeration.  See `docs/GRAPHICS_GPU.md` for what is simulated versus
+what a real card must verify.
