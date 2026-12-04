@@ -16,13 +16,15 @@ implemented.
 | FFS2 kernel COW writes, create/mkdir/unlink/rmdir/rename/link/symlink | **Implemented** |
 | FFS2 persistent snapshots | **Implemented**, bounded slice |
 | FFS2 xattrs and POSIX ACLs | **Implemented**; ACL enforcement in the VFS |
+| FFS2 per-uid/gid/project quotas (tree 10) | **Implemented**: persisted limits, enforced hard limits, `fsquota`; soft-grace timer absent |
+| FFS2 `fallocate` (0 / KEEP_SIZE / PUNCH_HOLE) | **Implemented**: real unwritten extents and block release |
 | FAT12/FAT16/FAT32 read/write, VFAT LFN, 4K BPB | **Implemented**, bounded |
 | FAT12/FAT16 fixed root, 12/16-bit FAT write | **Implemented**, fixed root cannot grow |
 | ext2/ext3/ext4 read/write (unjournaled subset) | **Implemented**, bounded; journaled/crc16 volumes read-only |
 | NTFS read-only (M1) | **Implemented**, bounded; no write path, no `$LogFile` replay |
 | 4Kn logical sectors | **Implemented** on NVMe/AHCI paths; AHCI 4Kn not machine-tested here |
-| Journal, in-kernel fsck/repair, quotas, LSM labels | **Not implemented** |
-| Writable snapshots, rollback, kernel reflink, preallocation | **Not implemented** |
+| Journal, in-kernel fsck/repair, LSM labels | **Not implemented** |
+| Writable snapshots, rollback, kernel reflink | **Not implemented** |
 
 QEMU suites run under TCG on this host (no `/dev/kvm`); host-only FFS2 tests run without QEMU.
 
@@ -165,7 +167,7 @@ Kind values are `0` memfs, `1` reserved/retired, `2` FAT32, `3` FerrumFS2, `4` d
 
 Shell commands: `mount`/`mounts`, `mount <source> <dir> [ro] [-t fat32|exfat|ntfs|ffs2|ext4]`, `mount ffs2
 <source>@<snapshot> <dir> ro`, `umount`, `blk`, `disk`, `df`, `sync`, `ffs2stat`, `ffs2snap
-create|list|delete`, `ffs2write`, `ffs2trunc`, and the `/disk`-relative
+create|list|delete`, `fsquota list|get|set|remove|sync`, `ffs2write`, `ffs2trunc`, and the `/disk`-relative
 `dls`/`dcat`/`dwrite`/`dmkdir`/`drm`.
 
 | Condition | errno |
@@ -278,7 +280,8 @@ count, packed key/value offsets, seeded CRC) and variable-length keys ordered nu
 | 6 | checksum | `physical, count, bitmap` | packed CRCs |
 | 7 | refcount | `physical, length` | `u32` count |
 | 8 | snapshot (optional) | `snapshot_id u64` | 320-byte record |
-| 9 / 10 | orphan / quota | format-reserved | refused |
+| 9 | orphan | format-reserved | refused |
+| 10 | quota | `type u8, id u64` | 64-byte quota record (optional) |
 | 11 | root | `tree_id u8` | root + generation |
 
 Required trees are 1, 2, 3, 5, 6 and 7.  Tree 4 exists only when an inode has an xattr; tree 8 only when a
@@ -312,8 +315,11 @@ Linux `namespace.` prefix.  `system.posix_acl_access`/`default` use the Linux v2
 must fit one B-tree node with its key.
 
 Tree 8 records are 320 bytes and capture twelve root descriptors, generation, label, flags, state and delete
-cursor.  Trees 9 and 10 are format-reserved: the codec and fsck refuse them.  The core crate contains
-quota/orphan models for host testing, but no live volume uses them and there is no kernel quota enforcement.
+cursor.  Tree 10 values are 64-byte quota records (version, flags, used/soft/hard bytes, used/soft/hard
+inodes, grace deadline); the key is `(type, id)` with type 0 user, 1 group, 2 project.  Soft and hard limits
+use 0 for unlimited.  The inode tree is the accounting source of truth: a writable mount recomputes every
+record's `used_*` from it at load and on `fsquota sync`, and hard limits are enforced in the kernel write
+path (`EDQUOT`).  Tree 9 (orphan) remains format-reserved and is refused.
 Inode flags for immutable, append-only, casefold, compression and encryption are format fields;
 casefold/compressed/encrypted are refused unless a future incompatible feature implements them, and
 immutable/append-only policy is not enforced.  Device nodes, FIFOs and sockets are not a supported live
@@ -365,8 +371,9 @@ a write mount never silently downgrades to read-only.
 The COW writer supports `replace` (whole-file write at offset 0), `write` at any byte offset, `truncate`
 both directions (including inline <-> extent), `create`, `mkdir`, `unlink`, `rmdir` (`ENOTEMPTY`), `rename`
 with POSIX type checks and empty-directory replacement, `symlink` (target inline up to 80 bytes, extents
-above), `link` for non-directories with `nlink` increments, `chmod`/`chown`, `utimensat`, xattrs and POSIX
-ACL inheritance, and snapshot create/list/delete.
+above), `link` for non-directories with `nlink` increments, `chmod`/`chown`, `utimensat`, xattrs, POSIX
+ACL inheritance, quotas (tree 10), `fallocate` mode 0 / `KEEP_SIZE` / `PUNCH_HOLE` and snapshot
+create/list/delete.
 
 Data writes are COW even when the refcount is one.  The writer reads only the partially covered edge blocks,
 allocates a new physical run (falling back to one-block extents when no run is available), writes interior
@@ -882,8 +889,8 @@ end to end.  USB BOT 4Kn remains rejected; boot loaders and embedded images rema
 | Tool | Function |
 |---|---|
 | `mkfs.ffs2` (`ffs2-mkfs`) | deterministic image, 4 primary + 4 backup slots, fixture root/inode/extent/directory/free/refcount/checksum trees |
-| `ffs2-read` | `super`, `ls`, `cat`, `stat`, `xattr`, `extents`, `tree`, `hash`, `snapshots`; `--snapshot NAME` for `ls`/`cat`/`stat` |
-| `ffs2-write` | host writer: create/mkdir/write/truncate/rename/link/reflink/symlink/xattr/fallocate; `--repair-ring`, `repair-refcounts` |
+| `ffs2-read` | `super`, `ls`, `cat`, `stat`, `xattr`, `extents`, `tree`, `hash`, `snapshots`, `quota`, `statfs`; `--snapshot NAME` for `ls`/`cat`/`stat` |
+| `ffs2-write` | host writer: create/mkdir/write/truncate/rename/link/reflink/symlink/xattr/fallocate/punch, `quota-set`/`quota-remove`/`quota-list`/`quota-sync`; `--repair-ring`, `repair-refcounts` |
 | `fsck.ffs2` | strict `--check`, crash-replay `--check --recover`, bounded `--repair [--dry-run]` |
 
 `mkfs.ffs2 --size-mb 32 --label probe --uuid 00112233-4455-6677-8899-aabbccddeeff` produces 8192 blocks; two
@@ -901,7 +908,8 @@ tree/block/inode context and exit 1.
 Strict `--check` requires all eight slots valid and each primary byte-identical to its backup, then
 validates tree CRCs/structure/cycles, inode CRCs and local invariants, extent ranges/overlaps, directory
 hashes/targets/link counts, free/refcount/checksum accounting and data CRCs.  Tree 4 xattrs and ACL payloads
-are validated; tree 8 snapshots are read for snapshot volumes. `--recover` ignores CRC-invalid/torn slots,
+are validated; tree 8 snapshots are read for snapshot volumes; tree 10 quota records must decode, use a known
+type, keep `soft <= hard`, and hold a usage not above their own hard limit. `--recover` ignores CRC-invalid/torn slots,
 selects the highest valid generation and validates it.  Strict mode never falls back.
 
 `--repair` is bounded derived-metadata repair, not general fsck.  It rewrites non-mirrored/invalid
@@ -981,9 +989,10 @@ Status vocabulary is defined at the top.  FFS2 ring/checksum/COW, kernel
 reads/writes, links, xattrs/ACLs and snapshots are **Implemented** (snapshots
 bounded); FAT32 is **Implemented** and bounded; FAT12/FAT16 are **Implemented**
 read-only; exFAT read/write M1 is **Implemented** and bounded (no TexFAT,
-journal or POSIX metadata); quotas are **Design only**;
-journal, kernel fsck/repair, reflink, preallocation, immutable/append-only
-policy, casefold, compression and encryption are **Not implemented**.
+journal or POSIX metadata); FFS2 quotas and `fallocate` are **Implemented**
+(hard limits enforced; soft-grace timer absent); journal, kernel fsck/repair,
+reflink, immutable/append-only policy, casefold, compression and encryption are
+**Not implemented**.
 
 ## 15. Tests and known gaps
 
@@ -997,6 +1006,8 @@ policy, casefold, compression and encryption are **Not implemented**.
 | `make test-ext4` | ext2/3/4 read-only + read-write (e2fsck/debugfs) |
 | `make test-exfat` | real mkfs.exfat fixtures: recursive read, UTF-16/case-insensitive lookup, contiguous/fragmented/VDL files, EROFS, read-write create/write/append/truncate/rename/unlink/mkdir/rmdir/directory growth, `fsck.exfat -n` + independent host reader, second-boot persistence, dirty and corrupt-boot controls; BIOS |
 | `make test-4kn` | 4Kn NVMe GPT/MBR, FAT32 4K BPB, FFS2 4K blocks, 512-byte FAT rejection, backup GPT |
+| `make test-ffs2-quota` | host tree-10 format/persistence/fsck + unwritten/punch (11 checks) and the guest `fsquota`/EDQUOT/`fallocate`/`statvfs`/sparse/`st_blocks`/truncate path (BIOS) |
+| `make test-ntfs` | NTFS read-only fixtures (main/frag/small/dirty) + a real 4Kn NVMe mount/read (boot 3) |
 | `make test-fat12-16` | read-only FAT12/FAT16 at 512-byte and 4K BPB, 8.3/LFN/nested/200+ entries, arbitrary-offset reads, EROFS (shell + probe), corrupt geometry, hand-crafted FAT-sector straddle, **bare-mount auto-detect of FAT12/16/FAT32/exFAT and of contradictory BPBs**, FAT32 control; BIOS + UEFI |
 | `make test-vfs-dynamic` | >1024 simultaneous live nodes (create/resolve/unlink), open-fd coherence across growth, and >8 simultaneous mounts |
 | `make ffs2-inspect` / `hostfs` / `fs` | host superblock/listing/fsck and image editor |
@@ -1031,14 +1042,19 @@ Known gaps:
   superblock ring.  FAT32 writes FAT copies sequentially with no journal.
 * **No kernel fsck, orphan cleanup or lost+found.**  Host `fsck.ffs2` is the deep checker; `--repair` is
   bounded derived-metadata repair only.
-* **No filesystem quotas, file capabilities, LSM labels or ACL enforcement outside the VFS permission path.**  `security.*`
-  xattrs can be stored by root but no LSM consumes them; `quotactl` is `ENOSYS`.
+* **FFS2 quotas are per-uid/gid/project hard limits; the Linux `quotactl(2)` entry point is still `ENOSYS`** (the
+  native `fsquota` shell command is the live interface), and no soft-limit grace timer is armed.  `security.*`
+  xattrs can be stored by root but no LSM consumes them.
 * **Snapshots are one-way and conservative.**  No rollback, writable snapshot, parent chains, resumable delete
   or per-block generation reclamation. Pinning retains every reachable block, not just blocks born before the
   snapshot.  The host writer refuses snapshot volumes.
-* **No kernel reflink or true preallocation.**  `fallocate(0)` grows sparsely; `PUNCH_HOLE`/`ZERO_RANGE` zero
-  bytes through the write path but do not promise block deallocation; `KEEP_SIZE` alone, `INSERT_RANGE` and
-  `UNSHARE_RANGE` are `EOPNOTSUPP`.  Host tools expose `fallocate`/`reflink`; the kernel does not.
+* **`fallocate` is real on FFS2, not on every filesystem.**  `fallocate(fd, 0, ...)` allocates unwritten
+  extents and grows the size; `KEEP_SIZE` inside EOF reserves blocks without changing the size; and
+  `PUNCH_HOLE|KEEP_SIZE` releases the blocks and leaves a sparse hole.  `KEEP_SIZE` past EOF is
+  `EOPNOTSUPP` because an FFS2 inode cannot describe allocated blocks beyond its size.  `ZERO_RANGE` and
+  `COLLAPSE_RANGE` remain content operations (zero/shift through the write path), and `INSERT_RANGE`/
+  `UNSHARE_RANGE` are `EOPNOTSUPP`.  FAT, exFAT and ext4 mounts return `EOPNOTSUPP` for `fallocate`; there
+  is no kernel reflink.
 * **One transaction per mutation.**  No write-back cache, write coalescing or journal batching.  Every written
   block has a checksum entry and every mutation rebuilds the derived checksum/free/refcount/root trees.
 * **FAT32 is not crash-safe.**  Duplicate FATs are written sequentially, FSInfo is a hint, and there is no

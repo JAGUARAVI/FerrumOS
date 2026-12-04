@@ -902,6 +902,9 @@ pub struct Model {
     pub free: Vec<(u64, u64)>,
     pub refcounts: BTreeMap<u64, u32>,
     pub checksums: BTreeMap<u64, u32>,
+    /// Persisted quota limits and usage, so a crash that tears the quota tree
+    /// is caught by the old-or-new comparison.
+    pub quotas: BTreeMap<(u8, u64), (u64, u64, u64, u64, u64, u64)>,
 }
 
 impl Model {
@@ -978,6 +981,23 @@ impl Model {
         }
         let mut free: Vec<(u64, u64)> = state.final_free().iter().collect();
         free.sort_unstable();
+        let quotas = state
+            .quotas
+            .iter()
+            .map(|(s, r)| {
+                (
+                    (s.quota_type.as_u8(), s.id),
+                    (
+                        r.used_bytes,
+                        r.used_inodes,
+                        r.soft_bytes,
+                        r.hard_bytes,
+                        r.soft_inodes,
+                        r.hard_inodes,
+                    ),
+                )
+            })
+            .collect();
         Ok(Model {
             paths,
             inodes,
@@ -985,6 +1005,7 @@ impl Model {
             free,
             refcounts: state.refs.clone(),
             checksums: state.checksums.clone(),
+            quotas,
         })
     }
 

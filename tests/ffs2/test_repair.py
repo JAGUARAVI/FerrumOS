@@ -772,6 +772,76 @@ def main():
             "writer image with underfull path-copy leaves rebuilt in place; payload and names intact",
         )
 
+        # ---- repair preserves a live quota tree (tree 10) -----------------
+        # The bounded repair rebuilds inode/free/refcount/checksum/directory in
+        # place; a volume whose damage is only in those trees must keep every
+        # tree-10 record byte-identical and fsck must still accept it.  This
+        # is the fault-injection case the quota tree introduced: a repair that
+        # silently drops optional metadata would otherwise pass.
+        qimg = tmp / "quota.img"
+        mkfs(qimg, size_mb=32)
+        qscript = tmp / "quota.script"
+        with open(qscript, "w") as f:
+            f.write("create /q1\n")
+            f.write("write /q1 0 64 3\n")
+            f.write("quota-set user 1000 1048576 4194304 128 512\n")
+            f.write("quota-set group 100 2097152 8388608 64 256\n")
+        r = run([str(BIN / "ffs2-write"), "--image", str(qimg),
+                 "--script", str(qscript), "--quiet"])
+        assert r.returncode == 0, combined(r)
+        r = fsck(qimg)
+        assert r.returncode == 0, combined(r)
+        assert "quotas 2" in r.stdout, r.stdout
+        q_bytes = qimg.read_bytes()
+        q_sb = selected_slot(q_bytes)
+        q_roots = roots_of(q_bytes, q_sb)
+        q_seed = q_sb["checksum_seed"]
+        quota_root = q_roots[10][0]
+        quota_before = q_bytes[quota_root * BLOCK:(quota_root + 1) * BLOCK]
+        quota_rows_before = reader(qimg, "quota").stdout
+
+        # Damage the free tree (a repairable derived tree), then repair.
+        def q_free_overlap(img):
+            lba, _ = q_roots[5]
+            items = tree_items(img, q_sb, q_roots, 5)
+            k = make_tree_key(5, (0, 1, 15))
+            items = [it for it in items if u64(it[0], 12) != 16]
+            items.append((k, struct.pack("<I", 0)))
+            items.sort(key=lambda kv: (u32(kv[0], 4), u32(kv[0], 8), u64(kv[0], 12)))
+            replace_leaf(img, lba, 5, q_roots[5][1], items, q_seed)
+
+        qbad = tmp / "quota-bad.img"
+        qimg_bytes = bytearray(q_bytes)
+        q_free_overlap(qimg_bytes)
+        qbad.write_bytes(qimg_bytes)
+        r = fsck(qbad)
+        assert r.returncode == 1, combined(r)
+        r = fsck(qbad, repair=True)
+        assert r.returncode == 0, combined(r)
+        assert "free tree: rebuilt" in r.stdout, r.stdout
+        r = fsck(qbad)
+        assert r.returncode == 0, combined(r)
+        assert "quotas 2" in r.stdout, r.stdout
+        repaired = qbad.read_bytes()
+        repaired_root = roots_of(repaired, selected_slot(repaired))[10][0]
+        if repaired_root != quota_root:
+            # The repair rewrites only damaged trees, so the quota root node
+            # and its block should be untouched.
+            raise AssertionError(
+                f"quota tree root moved {quota_root} -> {repaired_root} during repair"
+            )
+        if repaired[quota_root * BLOCK:(quota_root + 1) * BLOCK] != quota_before:
+            raise AssertionError("repair changed the quota tree node bytes")
+        quota_rows_after = reader(qbad, "quota").stdout
+        if quota_rows_after != quota_rows_before:
+            raise AssertionError(
+                f"quota records changed across repair: {quota_rows_before!r} -> {quota_rows_after!r}"
+            )
+        pass_(
+            "repair preserves a live quota tree",
+            "tree 10 node byte-identical, records unchanged, fsck quotas 2",
+        )
+
         print()
         print(f"ALL FFS2 REPAIR TESTS PASSED ({len(PASSES)} checks)")
         return 0
