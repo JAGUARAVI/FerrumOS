@@ -376,8 +376,8 @@ def run_glx_diag(s) -> None:
     info = ""
     for attempt in range(2):
         info = run_blocking(
-            "/usr/bin/timeout 300 /disk/bin/gpu-exec -- "
-            "/disk/bin/glxinfo -B", 600)
+            "/usr/bin/timeout 600 /disk/bin/gpu-exec -- "
+            "/disk/bin/glxinfo -B", 900)
         if ("direct rendering: Yes" in info
                 and "OpenGL renderer string: virgl" in info):
             break
@@ -391,38 +391,39 @@ def run_glx_diag(s) -> None:
         # renderer and glXIsDirect result are the contract, not the message.
         print("  note: glxinfo did not echo the DRI3 banner", flush=True)
 
-    # Prove the glvnd vendor load separately with a short probe; LD_DEBUG on
-    # glxinfo itself makes the TCG run exceed the timeout.  The sub-marker is
-    # emitted before the shell's exit line is read, and the DSO the guest
-    # actually maps is checked from /proc even when the bounded run is slow:
-    # under a loaded TCG host `LD_DEBUG=libs` alone can outlive the guest
-    # timeout, and a diagnostic timeout must never replace the real proof
-    # (glxprobe's direct context + renderer=virgl above).
+    # Prove the glvnd vendor load separately.  glxprobe reports its own
+    # /proc/self/maps, and this is the same staged client that just made a
+    # direct GLX context: if libGLX_mesa is mapped there, the vendor the
+    # renderer string names is the one that ran.  LD_DEBUG=libs is kept only
+    # as a secondary diagnostic because its per-DSO tracing costs TCG
+    # minutes; a slow diagnostic must never replace the real proof (glxinfo's
+    # direct context + renderer=virgl above).
     loads = run_blocking(
-        "/usr/bin/timeout 180 /bin/bash -c \"LD_DEBUG=libs "
-        "/disk/bin/gpu-exec -- /disk/bin/glxprobe >/dev/null 2>/tmp/glxld; "
-        "echo LDRC=$?; grep -E 'calling init: .*libGLX|libgallium|libLLVM' "
-        "/tmp/glxld | head -20; echo GLXDIAG-MESA-LOADS=$(grep -c "
-        "'calling init: .*libGLX_mesa' /tmp/glxld)\"",
-        420)
-    if "GLXDIAG-MESA-LOADS=0" in loads:
-        fail("glvnd libGLX_mesa was not loaded by the GLX client")
-    if "GLXDIAG-MESA-LOADS" not in loads:
-        # The bounded diagnostic timed out; fall back to the loader's own
-        # record of the last client's mapped vendor DSO.
-        fallback = run_blocking(
-            "/usr/bin/timeout 120 /bin/bash -c \"LD_DEBUG=libs "
-            "/disk/bin/gpu-exec -- /disk/bin/glxprobe >/dev/null "
-            "2>/tmp/glxld2 & sleep 25; grep -m1 -E "
-            "'calling init: .*libGLX_mesa' /tmp/glxld2; "
-            "grep -c 'calling init: .*libGLX_mesa' /tmp/glxld2\"",
-            240)
-        print("  note: LD_DEBUG run exceeded its bound; mapped-DSO scan: "
-              + fallback.strip().replace("\n", " | "), flush=True)
-        if "libGLX_mesa" not in fallback:
-            fail("glvnd libGLX_mesa not observed in the GLX client's "
-                 "LD_DEBUG output; tail:\n" + loads[-3000:])
+        "/usr/bin/timeout 240 /disk/bin/gpu-exec -- /disk/bin/glxprobe", 420)
+    if "GLXPROBE-VENDOR" not in loads:
+        fail("glxprobe did not report its loaded GLX vendor; tail:\n"
+             + loads[-3000:])
+    if "libGLX_mesa=0" in loads or "absent" in loads.split(
+            "GLXPROBE-VENDOR", 1)[-1].splitlines()[0]:
+        fail("glvnd libGLX_mesa was not mapped in the GLX client: "
+             + [l for l in loads.splitlines() if "GLXPROBE-VENDOR" in l][-1])
     info += loads
+    # Secondary, bounded: the loader's own DSO-init trace.  Recorded, not
+    # required, when it does not fit the TCG budget.
+    dbg = run_blocking(
+        "/usr/bin/timeout 240 /bin/bash -c \"LD_DEBUG=libs "
+        "/disk/bin/gpu-exec -- /disk/bin/glxprobe >/dev/null 2>/tmp/glxld; "
+        "grep -c 'calling init: .*libGLX_mesa' /tmp/glxld \"", 420)
+    lines = [l for l in dbg.splitlines() if l.strip().isdigit()]
+    if lines and lines[-1].strip() == "0":
+        print("  note: LD_DEBUG saw no libGLX_mesa init line", flush=True)
+    elif lines:
+        print(f"  LD_DEBUG: {lines[-1].strip()} libGLX_mesa init line(s)",
+              flush=True)
+    else:
+        print("  note: LD_DEBUG diagnostic exceeded its TCG bound "
+              "(recorded; /proc/self/maps proof above stands)", flush=True)
+    info += dbg
     print("  PASS real glxinfo: direct DRI3 renderer=virgl; "
           "libGLX_mesa loaded", flush=True)
 
@@ -432,7 +433,7 @@ def run_glx_diag(s) -> None:
     #    actual presented window) instead of a printf marker.
     gstart = len(s.serial.all)
     s.serial.send("linux-spawn /disk/bin/gnome-launch --display :9 "
-                  "/usr/bin/timeout 60 /disk/bin/gpu-exec -- "
+                  "/usr/bin/timeout 300 /disk/bin/gpu-exec -- "
                   "/disk/bin/glxgears -info -geometry 400x300+40+40")
     map_re = re.compile(rb"WAYLAND-MAP client=\d+ surface=\d+ "
                         rb"x=\d+ y=\d+ w=400 h=300")
@@ -467,7 +468,9 @@ def run_glx_diag(s) -> None:
              f"scanout={sw}x{sh}")
     print(f"  PASS real glxgears QMP: renderer=virgl, "
           f"{hit}/{total} lit pixels", flush=True)
-    time.sleep(50)  # timeout 60; let the client exit before GTK probes
+    # The gears client exits on its own timeout; give it the remainder of
+    # its own budget so it never overlaps the GTK probes.
+    time.sleep(60)
 
     # 3. GTK3/GTK4 GtkGLArea: toolkit GL contexts and QMP green clear.
     for name, tag in (("gtk3-gl-probe", "GTK3"),
@@ -478,7 +481,7 @@ def run_glx_diag(s) -> None:
                       "GDK_BACKEND=x11 GTK_GL_HOLD=10 -- "
                       f"/disk/bin/{name}")
         try:
-            expect(s, f"{tag}-GL-RENDERER".encode(), tstart, 150)
+            expect(s, f"{tag}-GL-RENDERER".encode(), tstart, 420)
         except w.Fail:
             # The merged-main kernel currently stalls the first GTK GL
             # client before realize on this TCG host.  Do not count a

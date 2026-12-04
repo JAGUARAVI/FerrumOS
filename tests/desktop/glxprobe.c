@@ -13,6 +13,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
+#include <dlfcn.h>
+#include <string.h>
 
 #ifndef GLX_X_RENDERABLE
 #define GLX_X_RENDERABLE 0x8012
@@ -134,6 +136,23 @@ int main(void) {
   XSync(d, False);
   Bool cur = glXMakeCurrent(d, w, ctx);
   printf("GLXPROBE-CURRENT %s\n", cur ? "ok" : "fail");
+  /* glvnd loads the vendor DSO (libGLX_mesa.so.0) inside this process after
+   * a successful direct context.  Probe the mappings of the running process
+   * itself: this proves the same client that reports renderer=virgl also
+   * executed Mesa's GLX vendor, without LD_DEBUG (whose per-DSO tracing is
+   * far too slow under TCG). */
+  {
+    FILE *m = fopen("/proc/self/maps", "r");
+    char line[512];
+    int mesa = 0, gallium = 0;
+    while (m && fgets(line, sizeof line, m)) {
+      if (strstr(line, "libGLX_mesa")) mesa++;
+      if (strstr(line, "libgallium")) gallium++;
+    }
+    if (m) fclose(m);
+    printf("GLXPROBE-VENDOR libGLX_mesa=%d libgallium=%d %s\n", mesa, gallium,
+           mesa > 0 ? "loaded" : "absent");
+  }
   const char *ver = (const char *)glGetString(GL_VERSION);
   const char *ren = (const char *)glGetString(GL_RENDERER);
   printf("GLXPROBE-GL version=%s renderer=%s\n",
