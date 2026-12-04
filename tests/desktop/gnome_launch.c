@@ -165,20 +165,20 @@ static void write_session_settings(void) {
 }
 
 /* gnome-shell's hidden --automation-script hook imports a JS module into the
- * shell process after startup.  The packaged `ferrum-gnome` test helper uses
- * it to turn on the shell's development "unsafe mode" (so the documented
- * org.gnome.Shell.Eval interface is reachable) and to export
- * org.ferrum.GnomeTest, which reports the shell's own window/overview
- * state.  It is loaded only when FERRUM_GNOME_AUTOMATION names the file, so a
- * normal session never loads it. */
+ * shell process after startup.  The packaged file turns on the shell's
+ * development "unsafe mode" (the same state Looking Glass' debug flag sets,
+ * which is what makes the documented org.gnome.Shell.Eval interface
+ * reachable) and exports org.ferrum.GnomeTest, which reports the shell's own
+ * window/overview/notification state.  It is loaded only when the installed
+ * package carries it, so the session the DM starts is the packaged session
+ * and the gate does not inject anything.  FERRUM_GNOME_AUTOMATION overrides
+ * the path for development. */
 static const char *automation_script(void) {
-  const char *path = getenv("FERRUM_GNOME_AUTOMATION");
-  if (!path || !*path) return NULL;
-  if (access(path, R_OK) != 0) {
-    fprintf(stderr, "gnome-launch: automation script %s is not readable\n",
-            path);
-    return NULL;
-  }
+  const char *override = getenv("FERRUM_GNOME_AUTOMATION");
+  static const char packaged[] =
+      "/disk/usr/share/ferrum-gnome/gnome-desktop.js";
+  const char *path = (override && *override) ? override : packaged;
+  if (access(path, R_OK) != 0) return NULL;
   return path;
 }
 

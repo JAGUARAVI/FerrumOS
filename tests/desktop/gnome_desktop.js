@@ -99,17 +99,14 @@ function state() {
     let banner = false;
     let bannerCount = 0;
     try {
-        const tray = MessageTray.getSystemSource ?
-            MessageTray.getSystemSource() : null;
-        const source = MessageTray.getSystemSource ?
-            MessageTray.getSystemSource() : null;
-        void tray; void source;
-        banner = Main.messageTray._banner?.visible ?? false;
-        const notifications = [];
-        Main.messageTray.getSources?.().forEach(s => {
-            notifications.push(...s.notifications);
-        });
-        bannerCount = notifications.length;
+        // The tray's visible banner widget is _bannerBin (the message
+        // container); _banner is the current Notification wrapper.
+        banner = (Main.messageTray._bannerBin?.visible ?? false) &&
+                 (Main.messageTray._banner != null);
+        if (Main.messageTray.getSources)
+            Main.messageTray.getSources().forEach(s => {
+                bannerCount += (s.notifications ?? []).length;
+            });
     } catch (e) {
         banner = false;
     }
@@ -126,6 +123,8 @@ function state() {
             () => global.display.get_focus_window()?.get_title() ?? '', ''),
         banner_visible: banner,
         n_notifications: bannerCount,
+        apps: safe(() => Shell.AppSystem.get_default().get_installed()
+            .map(a => a.get_id()).filter(id => id !== null), []),
         screen: [global.screen_width, global.screen_height],
         windows: windows().map(windowJson),
         monitors: safe(() => global.backend.get_monitor_manager()

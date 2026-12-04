@@ -493,6 +493,41 @@ def build_launcher() -> None:
     print(f"gnome-stage: built {LAUNCHER} ({os.path.getsize(LAUNCHER)} bytes)")
 
 
+def stage_control_center(files: dict[str, tuple[str, int]]) -> bool:
+    """Stage gnome-control-center (Settings) and its runtime closure.
+
+    Ubuntu 24.04's gnome-control-center 46 compiles every panel into the
+    binary, so the package needs the executable, the GTK4/libadwaita runtime
+    that gnome-shell already links, the panel metadata (`gnome-control-center`
+    data dir), the icon themes and the desktop entries.  Returns False when
+    the host image does not carry the program (the gate then reports Settings
+    as unavailable instead of pretending it launched)."""
+    binary = "/usr/bin/gnome-control-center"
+    if not os.path.exists(binary):
+        print("gnome-stage: gnome-control-center not installed; "
+              "Settings stage unavailable")
+        return False
+    files["/bin/gnome-control-center"] = (os.path.realpath(binary), 0o755)
+    add_closure(files, [binary])
+    data = "/usr/share/gnome-control-center"
+    if os.path.isdir(data):
+        walk(files, data, data)
+    # The panel entries are only useful with the binary; stage the whole
+    # applications directory subset the control center owns.
+    for entry in sorted(glob.glob("/usr/share/applications/gnome-*-panel.desktop")):
+        files["/usr/share/applications/" + os.path.basename(entry)] = (
+            os.path.realpath(entry), 0o644)
+    for src in ("/usr/share/applications/org.gnome.Settings.desktop",):
+        if os.path.exists(src):
+            files["/usr/share/applications/" + os.path.basename(src)] = (
+                os.path.realpath(src), 0o644)
+    # Adwaita/legacy icons the panel rows and the app-grid tile use.
+    for tree in ("/usr/share/icons/hicolor",):
+        if os.path.isdir(tree):
+            walk(files, tree, tree)
+    return True
+
+
 def build_gnome_app() -> str | None:
     """Build the GTK3 test application and its desktop entry.
 
@@ -968,9 +1003,20 @@ def stage_tree(include_hyprland: bool = True) -> tuple[dict[str, tuple[str, int]
     # Settings entry launches gnome-control-center; it is only staged when the
     # package carries the control center (the About/Network panels come from
     # the gnome-control-center package).
-    for entry in ("/usr/share/applications/org.gnome.Settings.desktop",):
+    for entry in ("/usr/share/applications/org.gnome.Settings.desktop",
+                  "/usr/share/applications/gnome-about-panel.desktop",
+                  "/usr/share/applications/gnome-network-panel.desktop"):
         if os.path.exists(entry):
-            add(entry, 0o644)
+            add(entry, os.path.basename(entry), 0o644)
+
+    # --- gnome-control-center ----------------------------------------------
+    # The Settings app the Shell launches from the app grid.  It is a real
+    # GTK4/libadwaita program; its panel code is compiled into the binary
+    # (the Ubuntu 46 build has no panel DSOs), so the runtime closure is the
+    # binary plus its libs and the Adwaita icon data.  When the host does not
+    # have it staged the tree keeps the shell-only desktop and the gate
+    # reports the Settings stage as unavailable.
+    stage_control_center(files)
 
     # Fontconfig's XDG data dir (for font dirs under /usr/share/fonts).
     walk(files, "/usr/share/fontconfig", "/usr/share/fontconfig")

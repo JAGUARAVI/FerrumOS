@@ -94,6 +94,11 @@ LICENSE_PACKAGES = [
     "gsettings-desktop-schemas", "libgstreamer1.0-0", "libnm0",
     "libupower-glib3", "libpolkit-gobject-1-0", "libaccountsservice0",
     "libadwaita-1-0", "libjson-glib-1.0-0", "libsoup-3.0-0",
+    # gnome-control-center (Settings) and the panel libraries the app-grid
+    # tile launches.  The stage only adds the program when the host carries
+    # it, so a host without it still builds a valid GNOME package.
+    "gnome-control-center", "gnome-control-center-data",
+    "libgtop2", "libgoa-1.0-0b", "libgoa-backend-1.0-1",
 ]
 
 NOTICE = """ferrum-gnome {version} - GNOME Shell 46 runtime for FerrumOS
@@ -120,6 +125,11 @@ exercises the documented 2D + softpipe fallback, and `--gpu require` selects
 the same GPU path as the nested gate instead of claiming black frames.
 llvmpipe is not selected as a guest renderer because the LLVM stub is not an
 LLVM runtime.
+
+The package also carries the GTK3 `gnome-app` test client and the in-shell
+`gnome-desktop.js` automation module (the desktop-use gate drives the shell's
+real overview/app grid/window management through them).  `gnome-control-center`
+and its panel data are included when the build host carries them.
 
 There is no gnome-session, system bus, gnome-settings-daemon, colord, ibus,
 NetworkManager, xdg-desktop-portal, systemd or physical-GPU parity in this
@@ -199,10 +209,21 @@ def write_text(dest: str, rel: str, text: str, mode: int = 0o644) -> None:
     os.chmod(path, mode)
 
 
+# Optional packages: their license file is collected when the package is
+# present, but a host that does not carry the component does not fail the
+# build (the stage omits the component too, and the gate reports it SKIP).
+OPTIONAL_LICENSE_PACKAGES = {
+    "gnome-control-center", "gnome-control-center-data",
+    "libgtop2", "libgoa-1.0-0b", "libgoa-backend-1.0-1",
+}
+
+
 def check_licenses() -> None:
     for pkg in LICENSE_PACKAGES:
         base = f"/usr/share/doc/{pkg}/copyright"
         if not os.path.exists(base) and not os.path.exists(base + ".gz"):
+            if pkg in OPTIONAL_LICENSE_PACKAGES:
+                continue
             raise SystemExit(f"license file missing for {pkg}: {base}")
 
 
@@ -216,6 +237,8 @@ def collect_licenses(dest: str) -> int:
         if not os.path.exists(src) and os.path.exists(src + ".gz"):
             src = src + ".gz"
         if not os.path.exists(src):
+            if pkg in OPTIONAL_LICENSE_PACKAGES:
+                continue
             raise SystemExit(f"license file missing for {pkg}: {base}")
         data = open(src, "rb").read()
         if src.endswith(".gz"):

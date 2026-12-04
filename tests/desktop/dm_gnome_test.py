@@ -61,6 +61,7 @@ os.environ.setdefault("FERRUM_QEMU_TMP_PREFIX", "qemu-dm-gnome-")
 import wayland_test as w  # noqa: E402
 import de_hyprland_test as hypr  # noqa: E402
 import gnome_pkg_test as gp  # noqa: E402
+import gnome_use  # noqa: E402
 import sddm_test  # noqa: E402
 
 KERNEL = os.path.join(BUILD, "kernel.bin")
@@ -629,6 +630,32 @@ def parse_int(text: bytes, pattern: bytes) -> int | None:
     return int(m.group(1)) if m else None
 
 
+def gdbus(_s, dest: str, path: str, method: str, args: list[str],
+          timeout: float = 180) -> bytes:
+    """Call a method on the live session bus through the packaged gdbus.
+
+    The command runs through `gnome-launch` so it inherits the session's
+    DBUS_SESSION_BUS_ADDRESS, LD_LIBRARY_PATH and GI environment, exactly like
+    the shell's own helpers.  Returns the serial slice from the call start
+    through the reply (or an Error line)."""
+    start = len(bytes(_s.serial.all))
+    argv = " ".join("'" + a.replace("'", "'\\''") + "'" for a in args)
+    line = ("linux /disk/bin/gnome-launch --display :9 /disk/bin/gdbus call "
+            f"--session --dest {dest} --object-path {path} "
+            f"--method {method}" + (" " + argv if argv else ""))
+    _s.serial.send(line)
+    end = time.time() + timeout
+    while time.time() < end:
+        text = bytes(_s.serial.all)[start:]
+        # A reply is a GVariant tuple, an error line, or the next prompt.
+        if (b")\n" in text or b")\r" in text or b"Error:" in text
+                or b"ferrum:/#" in text):
+            return text
+        time.sleep(0.5)
+    return bytes(_s.serial.all)[start:]
+
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--keep", action="store_true")
@@ -959,6 +986,76 @@ def main() -> int:
         report["input_keyboard_overview_diff"] = 0.0
         out("  PASS keyboard through DM -> Mutter: Super press/release "
             "delivered to the Shell")
+
+        # ------------------------------------------------------------------
+        # Desktop-use phases (tests/desktop/gnome_use.py).  These are the
+        # things a user does in the session, asserted against the shell's own
+        # state through the packaged automation module and QMP pixels.  The
+        # input proof above already established that real QMP input reaches
+        # Mutter; these phases drive the desktop and check the result.
+        # ------------------------------------------------------------------
+        use = gnome_use.Ctx(
+            s=s, out=out, fail=fail,
+            cmd=lambda _s, line, timeout=300: cmd(s, line, timeout),
+            expect=lambda _s, marker, start=0, timeout=600: expect(
+                s, marker, start, timeout),
+            all_text=lambda _s: all_text(s),
+            click=lambda _s, x, y, sw_, sh_: click(s, x, y, sw_, sh_),
+            key=lambda _s, code, hold=0.25: key(s, code, hold),
+            type_text=lambda _s, text: type_text(s, text),
+            shot=lambda _s, name: shot(s, name),
+            capture=lambda _s: capture(s),
+            build=BUILD, report=report,
+            gdbus=gdbus,
+            fail_cls=w.Fail,
+        )
+
+        def run_phase(name, fn):
+            out(f"== {name}")
+            try:
+                result = fn(use, wx, wy, ww, wh)
+                out(f"  {name}: {result.get('result', 'PASS')}")
+                return result
+            except w.Fail as exc:
+                report.setdefault("gnome_use", {})[name] = {
+                    "result": "FAIL", "error": str(exc)}
+                raise
+
+        # The gate needs the shell's real window list for every later phase;
+        # wait for the automation module to answer before starting.
+        out("== GNOME shell automation module")
+        st = gnome_use.wait_shell_state(
+            use, lambda s: "unsafe_mode" in s, timeout=180)
+        if not st:
+            fail("the packaged session did not load the GNOME test automation "
+                 "module (org.ferrum.GnomeTest is silent)")
+        if not st.get("unsafe_mode"):
+            fail("the automation module did not enable the shell's unsafe "
+                 "mode, so org.gnome.Shell.Eval is unavailable")
+        report["gnome_use"] = {"automation": {
+            "unsafe_mode": True,
+            "windows": st.get("n_windows"),
+            "workspaces": st.get("n_workspaces"),
+            "apps": len(st.get("apps", [])),
+        }}
+        out(f"  PASS automation module: unsafe_mode=1 "
+            f"windows={st.get('n_windows')} "
+            f"workspaces={st.get('n_workspaces')} "
+            f"apps={len(st.get('apps', []))}")
+
+        run_phase("launch_app", gnome_use.phase_launch_app)
+        run_phase("window_management", gnome_use.phase_window_management)
+        run_phase("alt_tab", gnome_use.phase_alt_tab)
+        run_phase("workspace", gnome_use.phase_workspace)
+        run_phase("overview", gnome_use.phase_overview)
+        run_phase("hot_corner", gnome_use.phase_hot_corner)
+        run_phase("app_grid", gnome_use.phase_app_grid)
+        run_phase("settings", gnome_use.phase_settings)
+        run_phase("shell_dbus", gnome_use.phase_shell_dbus)
+        run_phase("notification", gnome_use.phase_notification)
+        run_phase("lock", gnome_use.phase_lock)
+        run_phase("inhibit", gnome_use.phase_inhibit)
+        out("  PASS GNOME desktop-use phases")
 
         lstart = len(s.serial.all)
         s.serial.send("run /bin/loginctl list-sessions")
