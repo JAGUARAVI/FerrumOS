@@ -25,6 +25,7 @@ one QEMU at a time, on the BIOS kernel-only/virtio-gpu image.
 | `test-virgl` | `FERRUM_GPU=require make test-virgl` | 0 | PASS (virgl) |
 | `test-egl-gbm` | `FERRUM_GPU=require make test-egl-gbm` | 0 | PASS (virgl, trace) |
 | `test-egl-image` | `FERRUM_GPU=require make test-egl-image` | 0 | PASS (virgl) |
+| `test-dmabuf` | `FERRUM_GPU=require make test-dmabuf` | 0 | PASS (no regression) |
 | `test-gl-clients` | `make test-gl-clients` | 2 | FAIL — see below |
 
 `test-egl` is the **softpipe** gate (`renderer=softpipe`, QMP pixels at
@@ -40,6 +41,12 @@ selecting `virgl (LLVMPIPE (LLVM 20.1.2, 256 bits))` for both GL and GLES.
 events, 2 `set_scanout`, 72 `res_flush`, submitted by the virgl client.
 QEMU 8.2 still answers QMP `screendump` with `no surface` for a GL-texture
 scanout; that exact error is recorded, not replaced by a pixel claim.
+
+`test-dmabuf` is the regression check for the backing-size change: an
+independent GBM/EGL client exports two virgl frames with `gbm_bo_get_fd`,
+the compositor imports them through `PRIME_FD_TO_HANDLE`, `ADDFB2` and
+scanout 0, and QEMU's trace shows resources `0x4001`/`0x4005` with no
+host->guest transfer.
 
 `test-egl-image` is the new gate (`tests/gpu/egl_image_probe.c`).  On this
 run (`test-egl-image-serial.log`) it proves, on the **virgl** renderer:

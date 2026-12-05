@@ -1,0 +1,19 @@
+== FerrumFS2 host tools
+    Finished `release` profile [optimized] target(s) in 0.16s
+== linux-dmabuf -> compositor PRIME import -> zero-copy scanout (BIOS, TCG, virtio-gpu-gl)
+== FerrumOS linux-dmabuf compositor scanout gate (egl-headless) ==
+  staged 56 files into /home/ubuntu/ferrum-worktrees/egl-full/build/virgl-ffs2.img
+  booted; starting --direct-scanout compositor
+  compositor ready scanout=drm ids=('48', '32', '16')
+  running wl_shm fallback/QMP companion (before GL scanout)
+  QMP unavailable for the wl_shm companion too: qmp screendump: {'class': 'GenericError', 'desc': 'no surface'}
+  PASS wl_shm companion CPU composite at 16,48 640x480 (QMP blocked by egl-headless)
+  client reached direct-scanout hold
+  QMP unavailable for the GL scanout: qmp screendump: {'class': 'GenericError', 'desc': 'no surface'}
+  wrote /home/ubuntu/ferrum-worktrees/egl-full/build/dmabuf-trace.log (12741 bytes)
+  QEMU trace 237 events, 5 set_scanout, 101 res_flush, 0 host->guest transfers
+  PASS QEMU bound imported resources 0x4001 and 0x4005 to scanout 0, flushed both, no host->guest transfer
+  PASS zero-copy linux-dmabuf -> PRIME import -> ADDFB2 scanout
+  QMP direct-scanout capture unavailable on this QEMU (no 2D surface for SCANOUT_TEXTURE); the wl_shm companion painted through the CPU compositor but this backend also refused QMP for its console
+  RESULT: PASS
+EXIT=0
