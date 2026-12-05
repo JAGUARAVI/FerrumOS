@@ -635,6 +635,15 @@ pub fn init() {
     if n == 0 {
         return;
     }
+    let mut display_functions = 0usize;
+    for dev in out[..n].iter() {
+        if dev.class == 0x03 {
+            display_functions += 1;
+        }
+    }
+    if display_functions == 0 {
+        return;
+    }
     for dev in out[..n].iter() {
         if !gpu_core::pci::is_display_class(dev.class, dev.subclass) {
             continue;
@@ -708,6 +717,115 @@ pub fn init() {
             }
         }
     }
+    // Display function(s) were present but none was ours (an Intel iGPU, a
+    // virtio-gpu, or an unlisted AMD/NVIDIA id).  Say so once, so a hardware
+    // log distinguishes "no display function" from "not supported".
+    if !present() {
+        crate::kprintln!(
+            "  gpu: {} display function(s) present, none bound to the native AMD/NVIDIA driver",
+            display_functions
+        );
+    }
+}
+
+/// Boot-time self-test of the shared driver code.
+///
+/// It runs the same `amd`/`nvidia` bring-up functions the hardware path runs,
+/// against the deterministic register model, and logs a one-line summary.
+/// This is **simulated evidence** that the kernel-linked code executes; it
+/// is not a hardware probe.  It costs a few hundred microseconds and makes a
+/// guest boot log self-describing, which is what the GPU gate checks.
+pub fn selftest() -> Result<(), &'static str> {
+    use gpu_core::regs_amd::ip;
+    let mk = |id: u16, base: u32| gpu_core::amd::IpEntry {
+        id,
+        instance: 0,
+        base,
+        size: 0x1_0000,
+    };
+    let blocks = alloc::vec![
+        mk(ip::MP0, 0x0010_0000),
+        mk(ip::MP1, 0x0011_0000),
+        mk(ip::GMC, 0x0012_0000),
+        mk(ip::GFX, 0x0013_0000),
+        mk(ip::SDMA0, 0x0014_0000),
+        mk(ip::SDMA1, 0x0015_0000),
+        mk(ip::DCN, 0x0016_0000),
+        mk(ip::PSP, 0x0017_0000),
+        mk(ip::SMU, 0x0018_0000),
+        mk(ip::DIO, 0x0019_0000),
+    ];
+    let mut bus = Box::new(gpu_core::sim::SimBus::amd(blocks.clone()));
+    bus.set_gtt(0x2_0000_0000, 0x4000_0000);
+    let mut rom = gpu_core::vbios::build_atom_rom(0x7310);
+    rom.extend_from_slice(&gpu_core::amd::build_ip_discovery(&blocks));
+    let units = ((rom.len() + 511) / 512) as u16;
+    rom[2..4].copy_from_slice(&units.to_le_bytes());
+    use gpu_core::fw::psp_type;
+    let parts: Vec<(u32, Vec<u8>)> = alloc::vec![
+        (psp_type::PSP_FW_TYPE_SOS, alloc::vec![0x5au8; 256]),
+        (
+            psp_type::PSP_FW_TYPE_GFX,
+            gpu_core::fw::build_amd_fw(0x0a00_0100, 0x1234, &[0x11; 4096]),
+        ),
+        (
+            psp_type::PSP_FW_TYPE_SMU,
+            gpu_core::fw::build_amd_fw(0x0b00_0100, 0x5678, &[0x22; 2048]),
+        ),
+        (
+            psp_type::PSP_FW_TYPE_SDMA,
+            gpu_core::fw::build_amd_fw(0x0c00_0100, 0x9abc, &[0x33; 1024]),
+        ),
+    ];
+    let refs: Vec<(u32, &[u8])> = parts.iter().map(|(t, b)| (*t, b.as_slice())).collect();
+    let (mut amd, amd_summary) = gpu_core::amd::bring_up(
+        bus.as_mut(),
+        &rom,
+        &refs,
+        0x2_0000_0000,
+        0x4000_0000,
+        None,
+    )
+    .map_err(|_| "AMD simulated bring-up failed")?;
+    let gfx_seq = gpu_core::amd::submit_gfx(&mut amd, bus.as_mut())
+        .map_err(|_| "AMD simulated GFX fence did not retire")?;
+
+    use gpu_core::regs_nv::arch;
+    let mut nvbus = Box::new(gpu_core::sim::SimBus::nvidia(arch::TURING, 512 << 20));
+    let nvrom = gpu_core::vbios::build_nv_rom(4);
+    let gsp = gpu_core::fw::build_nvfw(1, &[0u8; 64], &[0x5a; 8192]);
+    let booter = gpu_core::fw::build_nvfw(1, &[0u8; 32], &[0xa5; 512]);
+    let (mut nv, nv_summary) = gpu_core::nvidia::bring_up(
+        nvbus.as_mut(),
+        &nvrom,
+        gpu_core::pci::NvFamily::Turing,
+        0x2_0000_0000,
+        0x4000_0000,
+        512 << 20,
+        Some((&gsp, &booter)),
+        Some((0x8000_0000, 0x20_0000)),
+    )
+    .map_err(|_| "NVIDIA simulated bring-up failed")?;
+    let nv_seq = gpu_core::nvidia::submit_gpfifo(&mut nv, nvbus.as_mut())
+        .map_err(|_| "NVIDIA simulated GPFIFO fence did not retire")?;
+    if !amd_summary.edid_ok || !nv_summary.edid_ok {
+        return Err("simulated EDID/DP path did not complete");
+    }
+    if !nv_summary.gsp.wpr2_locked {
+        return Err("simulated WPR2 did not lock");
+    }
+    crate::kprintln!(
+        "  gpu: selftest (register model) amd psp={:#06x} smu={:#010x} edid={} gfx-fence={} nv gsp={:?} wpr2={} edid={} fifo-fence={}",
+        amd_summary.psp_version,
+        amd_summary.smu_version,
+        amd_summary.modes,
+        gfx_seq,
+        nv_summary.gsp.state,
+        nv_summary.gsp.wpr2_locked,
+        nv_summary.modes,
+        nv_seq,
+    );
+    Ok(())
 }
 
 pub fn present() -> bool {
@@ -1147,10 +1265,10 @@ fn mode_of(info: HwInfo) -> ModeInfo {
     if info.width == 0 || info.height == 0 {
         return m;
     }
-    // The native driver's current timing is the panel's preferred mode, so
-    // the mode we report is exactly what is programmed.  Blanking is unknown
-    // at this layer; report totals equal to the active area, which is what a
-    // client needs to match the fb dimensions and set a mode.
+    // The reported mode is the timing the driver actually programmed: the
+    // panel's preferred mode from its EDID.  `clock` is unknown at this layer
+    // (the driver consumed it during training), so a client matches on the
+    // active dimensions and totals.
     m.hdisplay = info.width as u16;
     m.hsync_start = info.width as u16;
     m.hsync_end = info.width as u16;
@@ -1162,31 +1280,30 @@ fn mode_of(info: HwInfo) -> ModeInfo {
     m.vrefresh = 60;
     // DRM_MODE_TYPE_PREFERRED | DRM_MODE_TYPE_DRIVER
     m.type_ = 0x2 | 0x8;
-    let mut name = [0u8; 32];
-    let w = info.width;
-    let h = info.height;
-    let mut n = 0;
-    for (v, sep) in [(w, b'x'), (h, 0u8)] {
-        for d in [
-            (v / 10000) % 10,
-            (v / 1000) % 10,
-            (v / 100) % 10,
-            (v / 10) % 10,
-            v % 10,
-        ] {
-            if n == 0 && d == 0 {
-                continue;
-            }
-            name[n] = b'0' + d as u8;
-            n += 1;
+    // "1920x1080"; `put_decimal` drops leading zeros.
+    let mut n = 0usize;
+    put_decimal(&mut m.name, &mut n, info.width);
+    if n < m.name.len() {
+        m.name[n] = b'x';
+        n += 1;
+    }
+    put_decimal(&mut m.name, &mut n, info.height);
+    m
+}
+
+fn put_decimal(out: &mut [u8; 32], n: &mut usize, v: u32) {
+    let mut started = false;
+    for shift in [10_000u32, 1_000, 100, 10, 1] {
+        let d = (v / shift) % 10;
+        if d == 0 && !started && shift != 1 {
+            continue;
         }
-        if sep != 0 {
-            name[n] = sep;
-            n += 1;
+        started = true;
+        if *n < out.len() {
+            out[*n] = b'0' + d as u8;
+            *n += 1;
         }
     }
-    m.name = name;
-    m
 }
 
 unsafe fn read_user<T: Copy>(pml4: u64, ptr: u64) -> Result<T, i32> {

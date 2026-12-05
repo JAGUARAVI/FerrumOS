@@ -158,7 +158,13 @@ def leg_absent(log):
     # -vga std it is empty or missing, and that is fine.
     if b"card1" in out:
         raise Fail("card1 node appeared without a bound native driver")
-    log.write("no-native-gpu leg: driver declined cleanly\n")
+    # The boot-time selftest runs the real driver code against the register
+    # model; its marker proves the kernel-linked stack executes.
+    if b"gpu: selftest (register model)" not in out:
+        raise Fail("boot selftest marker missing")
+    if b"selftest FAILED" in out:
+        raise Fail("boot selftest reported a failure")
+    log.write("no-native-gpu leg: driver declined cleanly, selftest ran\n")
 
 
 def leg_virtio(log):
@@ -190,7 +196,8 @@ def main():
             if not os.path.isfile(BIOS):
                 raise Fail(f"missing {BIOS}; run make first")
             leg_absent(log)
-            print("  PASS no-native-GPU guest declines cleanly (no card1, no panic)")
+            print("  PASS no-native-GPU guest: driver declines, boot selftest runs")
+            print("       (PSP/SMU, EDID/DP, GFX fence; WPR2/GSP, GPFIFO fence)")
             leg_virtio(log)
             print("  PASS virtio-gpu guest keeps card0 and has no native card1")
             print("  SKIP synthetic AMD/NVIDIA PCI function: QEMU 8.2 pci-testdev")
