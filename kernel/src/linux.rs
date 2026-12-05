@@ -21803,6 +21803,25 @@ struct SeccompChain {
     head: *mut SeccompNode,
 }
 
+/// Number of BPF programs in a task's seccomp filter chain, for
+/// `/proc/<pid>/status`'s `Seccomp_filters` row.  Strict mode installs no
+/// filter and a task with no chain reports 0, exactly like Linux; filter mode
+/// reports the live chain length so a sandbox inspector can see that more
+/// than one filter was stacked.
+pub(crate) unsafe fn seccomp_filter_count(chain: u64) -> u32 {
+    let mut n = 0u32;
+    let mut node = if chain == 0 {
+        core::ptr::null_mut()
+    } else {
+        (*(chain as *const SeccompChain)).head
+    };
+    while !node.is_null() && n < 64 {
+        n += 1;
+        node = (*node).next;
+    }
+    n
+}
+
 const BPF_LD: u16 = 0x00;
 const BPF_LDX: u16 = 0x01;
 const BPF_ST: u16 = 0x02;

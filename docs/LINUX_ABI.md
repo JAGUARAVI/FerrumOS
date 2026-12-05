@@ -708,7 +708,9 @@ reports one `NStgid`/`NSpid`/`NSpgid`/`NSsid` column per PID namespace the task 
 (`<local>` in the initial namespace, `<local>\t<initial>` inside one), `FDSize` as the capacity of
 the live descriptor table rounded to the 64-slot allocation chunk (0 once the table is gone),
 `THP_enabled` as 0 because no huge page is ever mapped, and `HugetlbPages`/`CoreDumping` as the
-real zero/disabled state. The ELF
+real zero/disabled state. `Seccomp_filters` is the live length of the task's BPF filter chain
+(zero in strict/no-seccomp mode, the stacked count in filter mode), so the sandbox inspector reads
+it rather than a constant. The ELF
 loader is eager, so a static executable's segments are anonymous VMAs and `/proc/<pid>/maps` has
 no file path for the main image; dynamic libraries and the vDSO remain file-backed, and
 `/proc/<pid>/exe` still reports the exec path. `SigBlk`, `SigIgn` and `SigCgt` are the live signal

@@ -245,6 +245,20 @@ static int check_status(void) {
         fail("status: Rss breakdown %lld+%lld+%lld != VmRSS %lld",
              rssanon, rssfile, rssshmem, vmrss);
 
+    /* Seccomp_filters must agree with Seccomp: strict/no-seccomp means no
+     * filter, and filter mode means at least one.  A runtime that trusts the
+     * count to decide whether a sandbox is installed reads this pair. */
+    {
+        long long sec = field_ll(buf, "Seccomp:");
+        long long secf = field_ll(buf, "Seccomp_filters:");
+        if (sec == 2 && secf < 1)
+            fail("status: Seccomp=2 but Seccomp_filters=%lld", secf);
+        if (sec != 2 && secf != 0)
+            fail("status: Seccomp=%lld but Seccomp_filters=%lld", sec, secf);
+        if (field_ll(buf, "NoNewPrivs:") < 0)
+            fail("status: NoNewPrivs missing");
+    }
+
     /* FDSize is the descriptor table capacity, so it must be at least the
      * number of fds that exist and a whole multiple of 64 (this kernel grows
      * the table in 64-slot chunks).  A status file that reported the hard

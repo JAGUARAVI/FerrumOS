@@ -1723,6 +1723,16 @@ unsafe fn emit_status(e: Entry, out: &mut Sink) -> Result<(), i64> {
     out.line(format_args!("CapAmb:\t{:016x}\n", capsets.ambient));
     out.line(format_args!("NoNewPrivs:\t{}\n", (*t).nnp));
     out.line(format_args!("Seccomp:\t{}\n", (*t).seccomp));
+    // Linux prints the effective BPF filter count next to the mode.  Read it
+    // from the task's real filter chain: strict mode installs none, and a
+    // task that stacked several filters reports how many are live rather
+    // than a hardcoded one.
+    let filters = if (*t).seccomp == 2 {
+        unsafe { crate::linux::seccomp_filter_count((*t).seccomp_filter) }
+    } else {
+        0
+    };
+    out.line(format_args!("Seccomp_filters:\t{}\n", filters));
     let (pending, blocked, ignored, caught) = crate::linux::proc_sig_masks(e.pid);
     let sig_max = {
         let table = sched::peek_fdtable(t);
