@@ -761,8 +761,10 @@ specialised), `std::map`, `std::vector`, `std::sort`, `std::accumulate`,
 `std::unique_ptr`, a virtual hierarchy with `dynamic_cast`/`typeid`, a thrown
 and caught `std::runtime_error`, `std::function` over a function and a lambda,
 and `std::thread`.  It is compiled with
-`wrap/clang++ -std=c++17 -pthread -static` inside the guest.  The gate
-requires:
+`wrap/clang++ -std=c++17 -pthread -static -no-pie` inside the guest.
+`-no-pie` is not optional: `-static` alone still emits an ET_DYN PIE whose
+first `PT_LOAD` lands at `0x200000`, below the 4 MiB Linux low window, and
+the kernel correctly refuses to map it (`ENOEXEC`).  The gate requires:
 
 * the program prints `STATIC OK` and exits 0;
 * `readelf -d` prints `There is no dynamic section in this file`;

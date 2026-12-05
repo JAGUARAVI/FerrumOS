@@ -191,8 +191,10 @@ COMMANDS = [
      ["LOOP-TCP plain connect=0 errno=0 accept=",
       "LOOP-TCP sequential=3", "LOOP-TCP OK"], 600),
     ("static-c-compile",
+     # -no-pie: `-static` alone still emits an ET_DYN whose first PT_LOAD
+     # lands at 0x200000, below the Linux low window the kernel accepts.
      "linux /disk/bin/dash /disk/tc/wrap/clang -std=c11 -O2 -pthread "
-     "-static -o /disk/tc/out/staticc /disk/tc/src/staticc.c -lm",
+     "-static -no-pie -o /disk/tc/out/staticc /disk/tc/src/staticc.c -lm",
      [], 1200),
     ("static-c-run",
      "linux /disk/tc/out/staticc",
@@ -200,7 +202,8 @@ COMMANDS = [
       "buf=static-7-1.41 sqrt=12.0 OK"], 600),
     ("static-cxx-compile",
      "linux /disk/bin/dash /disk/tc/wrap/clang++ -std=c++17 -O2 -pthread "
-     "-static -o /disk/tc/out/staticprobe /disk/tc/src/staticprobe.cpp",
+     "-static -no-pie -o /disk/tc/out/staticprobe "
+     "/disk/tc/src/staticprobe.cpp",
      [], 1800),
     ("static-cxx-run",
      "linux /disk/tc/out/staticprobe",
