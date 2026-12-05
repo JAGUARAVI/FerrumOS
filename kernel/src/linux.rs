@@ -11748,10 +11748,19 @@ fn sys_fchmod(r: &LinuxRegs) -> i64 {
     let ret = unsafe {
         let kind = (*open).kind;
         let node = (*open).node;
+        let id = (*open).pipe;
         let is_path = (*open).flags & fdtable::O_PATH != 0;
         fdtable::open_put(open);
         if is_path {
             EBADF as i64
+        } else if kind == crate::pipe::FD_MEMFD {
+            // F_SEAL_EXEC: adding an execute bit after the seal is EPERM.
+            // The probe compares this against a 7.0 host.
+            if r.rsi as u16 & 0o111 != 0 && crate::memfd::exec_sealed(id) {
+                EPERM as i64
+            } else {
+                0
+            }
         } else if kind != crate::pipe::FD_FILE {
             // Pipes, sockets and the console accept a mode update as a no-op.
             0
@@ -13823,9 +13832,13 @@ fn sys_tee(r: &LinuxRegs) -> i64 {
     let out_fd = r.rsi as i32;
     let len = (r.rdx as usize).min(DATA_MOVE_MAX);
     let flags = r.r10 as u32;
-    // tee(2) only gives SPLICE_F_NONBLOCK a meaning.  Linux rejects every
-    // other splice flag bit for this call rather than ignoring it.
-    if flags & !SPLICE_F_NONBLOCK != 0 {
+    // tee(2) gives only SPLICE_F_NONBLOCK a meaning, but Linux accepts the
+    // other defined splice hint bits rather than rejecting them (verified
+    // against a 7.0 host: flags 0x1..0x8 all succeed and only undefined bits
+    // >= 0x10 are EINVAL).  Rejecting MOVE/MORE/GIFT was stricter than the
+    // kernel being emulated and could fail a caller that passes a shared flag
+    // word.
+    if flags & !SPLICE_FLAG_MASK != 0 {
         return EINVAL as i64;
     }
     unsafe {
@@ -14008,6 +14021,32 @@ fn sys_copy_file_range(r: &LinuxRegs) -> i64 {
             }
             _ => false,
         };
+        // Linux 5.19+ requires both files to be on the same filesystem and
+        // reports EXDEV otherwise so callers fall back to read/write (the
+        // before-5.19 cross-fs copy silently used a slow bounce buffer).
+        // memfd objects all live on the internal shmem filesystem, so a
+        // memfd->memfd copy of two *different* objects is allowed, while a
+        // memfd<->file copy is EXDEV (no shared superblock).
+        if !same_object {
+            let in_fs = match in_kind {
+                crate::pipe::FD_FILE => crate::vfs::node_mount((*in_open).node).map(|m| m as u16),
+                _ => None, // memfd: internal shmem
+            };
+            let out_fs = match out_kind {
+                crate::pipe::FD_FILE => crate::vfs::node_mount((*out_open).node).map(|m| m as u16),
+                _ => None,
+            };
+            let same_fs = match (in_kind, out_kind) {
+                (crate::pipe::FD_MEMFD, crate::pipe::FD_MEMFD) => true,
+                (crate::pipe::FD_FILE, crate::pipe::FD_FILE) => {
+                    in_fs.is_some() && in_fs == out_fs
+                }
+                _ => false,
+            };
+            if !same_fs {
+                return EXDEV as i64;
+            }
+        }
         if same_object && len != 0 {
             let in_end = in_off.saturating_add(len as u64);
             let out_end = out_off.saturating_add(len as u64);
@@ -16729,10 +16768,19 @@ fn sys_getsockopt(r: &LinuxRegs) -> i64 {
 
 fn sys_memfd_create(r: &LinuxRegs) -> i64 {
     let flags = r.rsi as u32;
-    // MFD_EXEC (0x10) / MFD_NOEXEC_SEAL (0x8) select exec semantics for the
-    // created inode; FerrumOS memfd pages are governed by mmap/mprotect, so
-    // accept them as no-ops instead of failing Firefox's SharedMap creation.
-    if flags & !(crate::memfd::MFD_CLOEXEC | crate::memfd::MFD_ALLOW_SEALING | 0x8 | 0x10) != 0 {
+    // MFD_EXEC (0x10) and MFD_NOEXEC_SEAL (0x8) select exec semantics for the
+    // created inode.  MFD_NOEXEC_SEAL is a real seal: the returned descriptor
+    // already carries F_SEAL_EXEC, so a later PROT_EXEC mmap is EPERM (Linux
+    // 6.3+).  MFD_EXEC is the explicit opt-in that conflicts with
+    // MFD_NOEXEC_SEAL; the two together are EINVAL.
+    const MFD_NOEXEC_SEAL: u32 = 0x0008;
+    const MFD_EXEC: u32 = 0x0010;
+    if flags & !(crate::memfd::MFD_CLOEXEC | crate::memfd::MFD_ALLOW_SEALING
+        | MFD_NOEXEC_SEAL | MFD_EXEC) != 0
+    {
+        return EINVAL as i64;
+    }
+    if flags & MFD_NOEXEC_SEAL != 0 && flags & MFD_EXEC != 0 {
         return EINVAL as i64;
     }
     // The name is copied for validation only; memfds are anonymous.
@@ -16741,8 +16789,20 @@ fn sys_memfd_create(r: &LinuxRegs) -> i64 {
     if unsafe { read_cstr(pml4, r.rdi, &mut raw) }.is_err() {
         return EINVAL as i64;
     }
-    let allow = flags & crate::memfd::MFD_ALLOW_SEALING != 0;
+    // MFD_NOEXEC_SEAL is itself a sealing opt-in: it creates the object with
+    // F_SEAL_EXEC already set, so `create` must be told sealing is allowed
+    // (otherwise it installs F_SEAL_SEAL and a later add_seals is EPERM,
+    // which is exactly what the probe caught).
+    let allow = flags & (crate::memfd::MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL) != 0;
     let Some(id) = crate::memfd::create(flags, allow) else { return ENOMEM as i64 };
+    if flags & MFD_NOEXEC_SEAL != 0 {
+        // MFD_NOEXEC_SEAL sets F_SEAL_EXEC on the new object (and nothing
+        // else: the object stays sealable, unlike a plain memfd without
+        // MFD_ALLOW_SEALING which starts at F_SEAL_SEAL).  The mode also
+        // starts without execute bits, so an add-exec chmod is what the seal
+        // forbids.
+        let _ = crate::memfd::add_seals(id, crate::memfd::F_SEAL_EXEC);
+    }
     let ce = flags & crate::memfd::MFD_CLOEXEC != 0;
     if ipc_diag_enabled() && ipc_diag_is_content() {
         crate::kprintln!("ipc-diag memfd_create pid={} id={} flags={:#x}",
@@ -23870,10 +23930,12 @@ unsafe fn rseq_inherit(child: u32, parent: u32) {
 ///
 /// The kernel stores the area pointer only so a later unregister can be tied
 /// to the registering task.  It never dereferences the area after the initial
-/// zero write.  A second registration replaces the first (Linux returns
-/// EBUSY); glibc registers exactly once per thread, so this is not observable
-/// to it.  Both the legacy `(NULL, 0, UNREGISTER)` form and the pointer/len
-/// form accepted by newer kernels are supported.
+/// zero write.  A second registration on an already-registered thread is
+/// `EINVAL` (Linux's `sys_rseq` rejects a nonzero `rseq->rseq_len` with
+/// `-EINVAL`; a 7.0 host confirms it, including for a fresh thread where
+/// glibc has already registered).  glibc registers exactly once per thread,
+/// so this is not observable to it.  Both the legacy `(NULL, 0, UNREGISTER)`
+/// form and the pointer/len form accepted by newer kernels are supported.
 fn sys_rseq(r: &LinuxRegs) -> i64 {
     let flags = r.rdx;
     if flags & !RSEQ_FLAG_UNREGISTER != 0 {
@@ -23899,6 +23961,11 @@ fn sys_rseq(r: &LinuxRegs) -> i64 {
             return 0;
         }
         if r.rdi == 0 || r.rsi < RSEQ_MIN_LEN || r.rsi > RSEQ_MAX_LEN {
+            return EINVAL as i64;
+        }
+        // Linux rejects a second registration on an already-registered
+        // thread with EINVAL (`sys_rseq`: nonzero rseq_len -> -EINVAL).
+        if RSEQ_REGS[slot].used {
             return EINVAL as i64;
         }
         // Linux requires a 32-byte aligned writable area.
@@ -36150,7 +36217,11 @@ fn sys_vmsplice(r: &LinuxRegs) -> i64 {
     let iov_ptr = r.rsi;
     let cnt = r.rdx as i64;
     let flags = r.r10;
-    if flags & !((SPLICE_F_MOVE | SPLICE_F_NONBLOCK | SPLICE_F_GIFT) as u64) != 0 {
+    // Linux accepts every defined splice hint here (0x1..0x8); only undefined
+    // bits are EINVAL (verified on a 7.0 host, where 0x4 also succeeds).  The
+    // hints are advisory for a copy-based implementation; rejecting 0x4 was
+    // stricter than the kernel being emulated.
+    if flags & !(SPLICE_FLAG_MASK as u64) != 0 {
         return EINVAL as i64;
     }
     if cnt < 0 || cnt as u64 > 1024 {
@@ -36636,6 +36707,19 @@ fn sys_sync_file_range(r: &LinuxRegs) -> i64 {
     }
     if kind != crate::pipe::FD_FILE {
         return ESPIPE as i64;
+    }
+    // Linux rejects a negative offset and an offset+len that overflows the
+    // signed `loff_t` range; verified against a 7.0 host, both are EINVAL.
+    // The addition must be checked as signed: two `0x7fff_ffff_ffff_ffff`
+    // values fit u64 but not loff_t, which is exactly the case a u64
+    // `checked_add` misses.
+    let off = r.rsi as i64;
+    let len = r.rdx as i64;
+    if off < 0 || len < 0 {
+        return EINVAL as i64;
+    }
+    if off.checked_add(len).is_none() {
+        return EINVAL as i64;
     }
     if r.r10 & SYNC_FILE_RANGE_WRITE == 0 {
         return 0;

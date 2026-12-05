@@ -147,9 +147,12 @@ static void test_rseq(void) {
         CHECK_OK(syscall(SYS_rseq, 0, 0, RSEQ_FLAG_UNREGISTER, F_RSEQ_SIG),
                  "rseq legacy NULL/0 unregister");
         printf("GAP-RSEQ-OK\n");
-    } else if (errno == EBUSY) {
-        /* Linux rejects a second area while glibc's startup registration is
-           live.  The probe still proves sched_getcpu is consistent. */
+    } else if (errno == EINVAL || errno == EBUSY) {
+        /* glibc registers rseq on this thread at startup, so this call is a
+         * second registration.  Linux answers EINVAL (`sys_rseq`: a nonzero
+         * rseq_len on an already-registered thread); an older kernel answered
+         * EBUSY.  Both mean the area is live, so sched_getcpu() must be
+         * consistent with it. */
         CHECK(sched_getcpu() == 0, "sched_getcpu with glibc rseq area");
         printf("GAP-RSEQ-BUSY-OK\n");
     } else {

@@ -370,8 +370,19 @@ static void test_splice(void)
         close(other);
     CHECK_ERR(syscall(SYS_tee, file, b[1], 1, 0), EINVAL,
               "tee non-pipe EINVAL");
-    CHECK_ERR(syscall(SYS_tee, a[0], b[1], 1, 1), EINVAL,
-              "tee MOVE flag EINVAL");
+    /* Re-fill the source pipe: the earlier splice/tee cases drained it, and
+     * tee copies without consuming, so one fill covers the flag checks. */
+    CHECK_RET(write(a[1], "T", 1), 1, "tee refill");
+    /* tee accepts the defined splice hint bits (0x1..0x8); a 7.0 host
+     * succeeds for SPLICE_F_MOVE and only undefined bits are EINVAL. */
+    CHECK_RET(syscall(SYS_tee, a[0], b[1], 1, 1), 1,
+              "tee MOVE flag accepted");
+    CHECK_ERR(syscall(SYS_tee, a[0], b[1], 1, 0x10), EINVAL,
+              "tee undefined flag EINVAL");
+    /* Drain the single byte, then tee on an empty pipe with NONBLOCK is
+     * EAGAIN (the EINVAL/EAGAIN split is the point of the check). */
+    char drain;
+    CHECK_RET(read(a[0], &drain, 1), 1, "tee drain");
     CHECK_ERR(syscall(SYS_tee, a[0], b[1], 1, SPLICE_F_NONBLOCK), EAGAIN,
               "tee NONBLOCK flag accepted");
     close(a[0]);

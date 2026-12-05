@@ -404,6 +404,244 @@ static void test_linkat_empty_path(void) {
     unlink(src);
 }
 
+static void test_memfd_seal_exec(void) {
+    /* F_SEAL_EXEC (Linux 6.3) and MFD_NOEXEC_SEAL (0x8) are real seals, but
+     * the contract is narrower than "no exec maps": the seal blocks *adding*
+     * an execute bit with chmod, while mapping an object that was already
+     * executable with PROT_EXEC still works (verified against a 7.0 host).
+     * Getting this from the flag rather than from a host test is how a probe
+     * invents a restriction the target kernel does not have. */
+#ifndef MFD_NOEXEC_SEAL
+#define MFD_NOEXEC_SEAL 0x0008
+#endif
+#ifndef MFD_ALLOW_SEALING
+#define MFD_ALLOW_SEALING 0x0002
+#endif
+#ifndef MFD_EXEC
+#define MFD_EXEC 0x0010
+#endif
+#ifndef F_SEAL_SEAL
+#define F_SEAL_SEAL 0x0001
+#endif
+#ifndef F_SEAL_EXEC
+#define F_SEAL_EXEC 0x0020
+#endif
+    int fd = syscall(SYS_memfd_create, "sealexec", MFD_ALLOW_SEALING);
+    if (fd < 0) {
+        printf("PARITY-SKIP seal-exec (memfd errno=%d)\n", errno);
+        return;
+    }
+    CHECK_RET(ftruncate(fd, 4096), 0, "seal-exec ftruncate");
+    CHECK_RET(fcntl(fd, F_ADD_SEALS, F_SEAL_EXEC), 0, "F_ADD_SEALS F_SEAL_EXEC");
+    /* Adding an execute bit must be refused. */
+    errno = 0;
+    if (fchmod(fd, 0755) != -1 || errno != EPERM) {
+        printf("PARITY-FAIL F_SEAL_EXEC fchmod errno=%d want EPERM\n", errno);
+        failures++;
+    } else {
+        printf("PARITY-SEAL-EXEC-OK\n");
+    }
+    /* A PROT_EXEC map of the (already-executable-mode) object is still
+     * allowed: F_SEAL_EXEC is not an mmap restriction. */
+    void *m = mmap(NULL, 4096, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0);
+    if (m == MAP_FAILED) {
+        printf("PARITY-FAIL F_SEAL_EXEC blocked PROT_EXEC map errno=%d\n", errno);
+        failures++;
+    } else {
+        munmap(m, 4096);
+    }
+    close(fd);
+
+    /* MFD_NOEXEC_SEAL starts at F_SEAL_EXEC, and further seals still work. */
+    fd = syscall(SYS_memfd_create, "noexec", MFD_NOEXEC_SEAL);
+    if (fd < 0) {
+        printf("PARITY-FAIL MFD_NOEXEC_SEAL errno=%d\n", errno);
+        failures++;
+        return;
+    }
+    int seals = fcntl(fd, F_GET_SEALS);
+    if (!(seals & F_SEAL_EXEC) || (seals & F_SEAL_SEAL)) {
+        printf("PARITY-FAIL MFD_NOEXEC_SEAL seals=%x\n", seals);
+        failures++;
+    } else {
+        printf("PARITY-MFD-NOEXEC-OK seals=%x\n", seals);
+    }
+    errno = 0;
+    if (fchmod(fd, 0755) != -1 || errno != EPERM) {
+        printf("PARITY-FAIL MFD_NOEXEC_SEAL fchmod errno=%d\n", errno);
+        failures++;
+    }
+    close(fd);
+
+    /* MFD_EXEC: an explicit executable memfd with no F_SEAL_EXEC. */
+    fd = syscall(SYS_memfd_create, "exec", MFD_EXEC);
+    if (fd >= 0) {
+        seals = fcntl(fd, F_GET_SEALS);
+        if (seals & F_SEAL_EXEC) {
+            printf("PARITY-FAIL MFD_EXEC sealed exec (%x)\n", seals);
+            failures++;
+        } else {
+            CHECK_RET(fchmod(fd, 0755), 0, "MFD_EXEC fchmod");
+        }
+        close(fd);
+    }
+}
+
+static void test_copy_file_range_xdev(void) {
+    /* Linux 5.19+ requires copy_file_range(2) to be within one filesystem
+     * (EXDEV otherwise) so callers fall back to read/write; a cross-fs
+     * silent copy is the old behaviour.  memfd objects have no mount, so a
+     * memfd<->file copy is EXDEV too, while memfd->memfd stays in one
+     * object class and succeeds. */
+    int a = syscall(SYS_memfd_create, "cfr-a", MFD_ALLOW_SEALING);
+    int b = syscall(SYS_memfd_create, "cfr-b", MFD_ALLOW_SEALING);
+    if (a < 0 || b < 0) {
+        printf("PARITY-SKIP cfr-xdev (memfd errno=%d)\n", errno);
+        return;
+    }
+    CHECK_RET(write(a, "hello", 5), 5, "cfr memfd write");
+    /* With NULL offsets the copy starts at each description's current
+     * offset, which the write above advanced to EOF; Linux returns 0 there.
+     * Use explicit offsets so the assertion is about the copy itself. */
+    off_t in_off = 0, out_off = 0;
+    errno = 0;
+    long r = syscall(SYS_copy_file_range, a, &in_off, b, &out_off, 5, 0);
+    if (r != 5 || in_off != 5 || out_off != 5) {
+        printf("PARITY-FAIL memfd->memfd copy_file_range r=%ld in=%lld out=%lld "
+               "errno=%d\n", r, (long long)in_off, (long long)out_off, errno);
+        failures++;
+    }
+    int f = open("/tmp/parity-cfr", O_CREAT | O_RDWR | O_TRUNC, 0644);
+    if (f >= 0) {
+        errno = 0;
+        r = syscall(SYS_copy_file_range, a, NULL, f, NULL, 5, 0);
+        if (r != -1 || errno != EXDEV) {
+            printf("PARITY-FAIL memfd->file copy_file_range r=%ld errno=%d\n",
+                   r, errno);
+            failures++;
+        } else {
+            printf("PARITY-CFR-XDEV-OK\n");
+        }
+        close(f);
+        unlink("/tmp/parity-cfr");
+    }
+    close(a);
+    close(b);
+}
+
+static void test_rseq(void) {
+    /* glibc registers rseq for this thread at startup, so a registration
+     * here is a second one.  Linux rejects it with EINVAL (sys_rseq: a
+     * nonzero rseq_len on an already-registered thread).  If glibc's own
+     * registration had been refused, sched_getcpu() would have fallen back
+     * and the whole suite's dynamic startup would be visibly different. */
+    static struct {
+        unsigned int cpu_id_start, cpu_id;
+        unsigned long long rseq_cs;
+        unsigned int flags;
+    } __attribute__((aligned(32))) area;
+#ifndef SYS_rseq
+#define SYS_rseq 334
+#endif
+    errno = 0;
+    long r = syscall(SYS_rseq, &area, 32, 2, 0);
+    if (r != -1 || errno != EINVAL) {
+        printf("PARITY-FAIL rseq bad flag r=%ld errno=%d\n", r, errno);
+        failures++;
+    } else {
+        printf("PARITY-RSEQ-ERR-OK\n");
+    }
+    /* Bad alignment and a too-small length are EINVAL too. */
+    errno = 0;
+    if (syscall(SYS_rseq, (char *)&area + 8, 32, 0, 0) != -1 ||
+        errno != EINVAL) {
+        printf("PARITY-FAIL rseq unaligned errno=%d\n", errno);
+        failures++;
+    }
+    errno = 0;
+    if (syscall(SYS_rseq, &area, 16, 0, 0) != -1 || errno != EINVAL) {
+        printf("PARITY-FAIL rseq len16 errno=%d\n", errno);
+        failures++;
+    }
+    /* sched_getcpu() reads the registered area; it must be 0 (BSP-pinned). */
+    if (sched_getcpu() != 0) {
+        printf("PARITY-FAIL sched_getcpu=%d\n", sched_getcpu());
+        failures++;
+    } else {
+        printf("PARITY-RSEQ-OK\n");
+    }
+}
+
+static void test_splice_flags(void) {
+    /* Linux accepts every defined splice hint bit (0x1..0x8) on tee(2) and
+     * vmsplice(2) and rejects undefined bits (>=0x10) with EINVAL.  Being
+     * stricter than the target kernel breaks callers that pass a shared flag
+     * word; a 7.0 host confirms 0x1..0x8 succeed. */
+#ifndef SPLICE_F_MOVE
+#define SPLICE_F_MOVE 1
+#endif
+#ifndef SPLICE_F_NONBLOCK
+#define SPLICE_F_NONBLOCK 2
+#endif
+#ifndef SPLICE_F_MORE
+#define SPLICE_F_MORE 4
+#endif
+#ifndef SPLICE_F_GIFT
+#define SPLICE_F_GIFT 8
+#endif
+    int p1[2], p2[2];
+    if (pipe(p1) != 0 || pipe(p2) != 0) {
+        printf("PARITY-SKIP splice-flags (pipe errno=%d)\n", errno);
+        return;
+    }
+    CHECK_RET(write(p1[1], "abcde", 5), 5, "splice-flags fill");
+    unsigned bits[] = {SPLICE_F_MOVE, SPLICE_F_NONBLOCK, SPLICE_F_MORE,
+                       SPLICE_F_GIFT};
+    int ok = 1;
+    for (unsigned i = 0; i < sizeof(bits) / sizeof(bits[0]); i++) {
+        errno = 0;
+        /* tee leaves the source intact, so repeating is safe. */
+        if (syscall(SYS_tee, p1[0], p2[1], 1, bits[i]) != 1) {
+            ok = 0;
+        }
+    }
+    errno = 0;
+    if (syscall(SYS_tee, p1[0], p2[1], 1, 0x10) != -1 || errno != EINVAL) {
+        ok = 0;
+    }
+    if (!ok) {
+        printf("PARITY-FAIL tee flag set\n");
+        failures++;
+    } else {
+        printf("PARITY-TEE-FLAGS-OK\n");
+    }
+    /* vmsplice accepts the same set; each call appends 1 byte to p2. */
+    ok = 1;
+    char b = 'Z';
+    struct iovec_local {
+        void *base;
+        size_t len;
+    } iv = {&b, 1};
+    for (unsigned i = 0; i < sizeof(bits) / sizeof(bits[0]); i++) {
+        errno = 0;
+        if (syscall(SYS_vmsplice, p2[1], &iv, 1, bits[i]) != 1) ok = 0;
+    }
+    errno = 0;
+    if (syscall(SYS_vmsplice, p2[1], &iv, 1, 0x10) != -1 || errno != EINVAL) {
+        ok = 0;
+    }
+    if (!ok) {
+        printf("PARITY-FAIL vmsplice flag set\n");
+        failures++;
+    } else {
+        printf("PARITY-VMSPLICE-FLAGS-OK\n");
+    }
+    close(p1[0]);
+    close(p1[1]);
+    close(p2[0]);
+    close(p2[1]);
+}
+
 static void test_sched_util_clamp(void) {
     struct sched_attr_local a;
     memset(&a, 0, sizeof(a));
@@ -462,6 +700,10 @@ int main(void) {
     test_statx_mnt_id();
     test_madvise_populate();
     test_linkat_empty_path();
+    test_memfd_seal_exec();
+    test_copy_file_range_xdev();
+    test_rseq();
+    test_splice_flags();
     test_sched_util_clamp();
 
     printf("PARITY-VMA-OK\n");

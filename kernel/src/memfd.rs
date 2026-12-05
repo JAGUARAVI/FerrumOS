@@ -50,11 +50,16 @@ pub const F_SEAL_SHRINK: u32 = 0x0002;
 pub const F_SEAL_GROW: u32 = 0x0004;
 pub const F_SEAL_WRITE: u32 = 0x0008;
 pub const F_SEAL_FUTURE_WRITE: u32 = 0x0010;
+/// `F_SEAL_EXEC` (Linux 6.3): a memfd sealed this way can no longer be mapped
+/// executable.  glibc's `MFD_NOEXEC_SEAL` path and modern container runtimes
+/// set it, so it must be a real seal, not an EINVAL.
+pub const F_SEAL_EXEC: u32 = 0x0020;
 const F_SEAL_ALL: u32 = F_SEAL_SEAL
     | F_SEAL_SHRINK
     | F_SEAL_GROW
     | F_SEAL_WRITE
-    | F_SEAL_FUTURE_WRITE;
+    | F_SEAL_FUTURE_WRITE
+    | F_SEAL_EXEC;
 
 struct MemFd {
     used: bool,
@@ -366,6 +371,20 @@ pub fn get_seals(id: u16) -> Option<u32> {
     match unsafe { MEMFDS.get(id as usize) } {
         Some(Some(m)) if m.used => Some(m.seals),
         _ => None,
+    }
+}
+
+/// True when the object is sealed against *adding* execute permission.
+/// `F_SEAL_EXEC` (Linux 6.3) blocks a later `chmod` that would set an execute
+/// bit; it deliberately does **not** block a `PROT_EXEC` mapping of an object
+/// that already became executable before the seal (verified against a 7.0
+/// host: `F_SEAL_EXEC` then `mmap(PROT_EXEC)` succeeds, while `fchmod` to add
+/// an x bit is `EPERM`).  `fchmod`/`fchmodat2` on a memfd consult this.
+pub fn exec_sealed(id: u16) -> bool {
+    let _g = MEMFD_LOCK.lock();
+    match unsafe { MEMFDS.get(id as usize) } {
+        Some(Some(m)) if m.used => m.seals & F_SEAL_EXEC != 0,
+        _ => false,
     }
 }
 
