@@ -124,7 +124,7 @@ static void set_generic_fallback(const char *key, const char *generic,
  * "unsafe mode", which is what lets org.gnome.Shell.Eval answer the gate. */
 static const char extension_dir[] =
     "/disk/usr/share/gnome-shell/extensions/"
-    "ferrum-gnome-test@ferrum.invalid";
+    "ferrum-gnome-test.ferrum.invalid";
 
 /* GNOME's default idle delay is 300 s.  A TCG shell can take that long to
  * reach its first frame, at which point the screensaver/lock shield paints the
@@ -165,7 +165,7 @@ static void write_session_settings(void) {
       "toggle-application-view=['<Super>a']\n"
       "\n"
       "[org/gnome/shell]\n"
-      "enabled-extensions=['ferrum-gnome-test@ferrum.invalid']\n"
+      "enabled-extensions=['ferrum-gnome-test.ferrum.invalid']\n"
       "disable-user-extensions=false\n";
   size_t off = 0;
   while (off < sizeof(text) - 1) {
