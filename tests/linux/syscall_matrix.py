@@ -79,7 +79,7 @@ NOTES = {
     "poll": "poll/ppoll/pselect6/select over pipes/sockets/tty/evdev/timerfd/signalfd",
     "select": "fd_set subset over the same pollable objects",
     "getrandom": "kernel CSPRNG; GRND_NONBLOCK handled; GRND_RANDOM treated as urandom",
-    "memfd_create": "MFD_CLOEXEC/MFD_ALLOW_SEALING subset; F_ADD_SEALS not implemented",
+    "memfd_create": "MFD_CLOEXEC/MFD_ALLOW_SEALING/MFD_EXEC/MFD_NOEXEC_SEAL; F_SEAL_SEAL/SHRINK/GROW/WRITE/FUTURE_WRITE/EXEC (MFD_NOEXEC_SEAL sets F_SEAL_EXEC at create and a PROT_EXEC mmap of a sealed object is EPERM); no MFD_HUGETLB",
     "fallocate": "FFS2/memfd: mode 0, PUNCH_HOLE|KEEP_SIZE, ZERO_RANGE, COLLAPSE_RANGE; zero-fill through VFS (no sparse dealloc); KEEP_SIZE within EOF only; INSERT/UNSHARE EOPNOTSUPP; pipe ESPIPE, non-regular ENODEV, read-only EBADF",
     "sendfile": "regular-file input to file/pipe/socket/memfd/console; explicit offsets, O_APPEND destination EINVAL, short counts never advance input past unwritten data; 64 MiB per call",
     "splice": "pipe<->file/memfd/socket, pipe<->pipe; same fd and non-pipe ends EINVAL; bounded kernel-buffer copy (4 KiB chunks, 64 MiB/call); pipe short write restores the tail; no zero-copy page handoff",

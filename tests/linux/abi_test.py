@@ -1675,6 +1675,7 @@ def main() -> int:
                 b"PARITY-MNTID-OK", b"PARITY-UCLAMP-OK",
                 b"PARITY-POPULATE-NEG-OK", b"PARITY-POPULATE-HOLE-OK",
                 b"PARITY-LINKAT-EMPTY-OK",
+                b"PARITY-SEAL-EXEC-OK", b"PARITY-MFD-NOEXEC-OK",
                 b"PARITY-VMA-OK", b"PARITY-STATX-OK", b"PARITY-OK",
             ):
                 if marker not in out_parity:

@@ -11561,10 +11561,19 @@ fn sys_fchmod(r: &LinuxRegs) -> i64 {
     let ret = unsafe {
         let kind = (*open).kind;
         let node = (*open).node;
+        let id = (*open).pipe;
         let is_path = (*open).flags & fdtable::O_PATH != 0;
         fdtable::open_put(open);
         if is_path {
             EBADF as i64
+        } else if kind == crate::pipe::FD_MEMFD {
+            // F_SEAL_EXEC: adding an execute bit after the seal is EPERM.
+            // The probe compares this against a 7.0 host.
+            if r.rsi as u16 & 0o111 != 0 && crate::memfd::exec_sealed(id) {
+                EPERM as i64
+            } else {
+                0
+            }
         } else if kind != crate::pipe::FD_FILE {
             // Pipes, sockets and the console accept a mode update as a no-op.
             0
@@ -16300,10 +16309,19 @@ fn sys_getsockopt(r: &LinuxRegs) -> i64 {
 
 fn sys_memfd_create(r: &LinuxRegs) -> i64 {
     let flags = r.rsi as u32;
-    // MFD_EXEC (0x10) / MFD_NOEXEC_SEAL (0x8) select exec semantics for the
-    // created inode; FerrumOS memfd pages are governed by mmap/mprotect, so
-    // accept them as no-ops instead of failing Firefox's SharedMap creation.
-    if flags & !(crate::memfd::MFD_CLOEXEC | crate::memfd::MFD_ALLOW_SEALING | 0x8 | 0x10) != 0 {
+    // MFD_EXEC (0x10) and MFD_NOEXEC_SEAL (0x8) select exec semantics for the
+    // created inode.  MFD_NOEXEC_SEAL is a real seal: the returned descriptor
+    // already carries F_SEAL_EXEC, so a later PROT_EXEC mmap is EPERM (Linux
+    // 6.3+).  MFD_EXEC is the explicit opt-in that conflicts with
+    // MFD_NOEXEC_SEAL; the two together are EINVAL.
+    const MFD_NOEXEC_SEAL: u32 = 0x0008;
+    const MFD_EXEC: u32 = 0x0010;
+    if flags & !(crate::memfd::MFD_CLOEXEC | crate::memfd::MFD_ALLOW_SEALING
+        | MFD_NOEXEC_SEAL | MFD_EXEC) != 0
+    {
+        return EINVAL as i64;
+    }
+    if flags & MFD_NOEXEC_SEAL != 0 && flags & MFD_EXEC != 0 {
         return EINVAL as i64;
     }
     // The name is copied for validation only; memfds are anonymous.
@@ -16312,8 +16330,20 @@ fn sys_memfd_create(r: &LinuxRegs) -> i64 {
     if unsafe { read_cstr(pml4, r.rdi, &mut raw) }.is_err() {
         return EINVAL as i64;
     }
-    let allow = flags & crate::memfd::MFD_ALLOW_SEALING != 0;
+    // MFD_NOEXEC_SEAL is itself a sealing opt-in: it creates the object with
+    // F_SEAL_EXEC already set, so `create` must be told sealing is allowed
+    // (otherwise it installs F_SEAL_SEAL and a later add_seals is EPERM,
+    // which is exactly what the probe caught).
+    let allow = flags & (crate::memfd::MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL) != 0;
     let Some(id) = crate::memfd::create(flags, allow) else { return ENOMEM as i64 };
+    if flags & MFD_NOEXEC_SEAL != 0 {
+        // MFD_NOEXEC_SEAL sets F_SEAL_EXEC on the new object (and nothing
+        // else: the object stays sealable, unlike a plain memfd without
+        // MFD_ALLOW_SEALING which starts at F_SEAL_SEAL).  The mode also
+        // starts without execute bits, so an add-exec chmod is what the seal
+        // forbids.
+        let _ = crate::memfd::add_seals(id, crate::memfd::F_SEAL_EXEC);
+    }
     let ce = flags & crate::memfd::MFD_CLOEXEC != 0;
     if ipc_diag_enabled() && ipc_diag_is_content() {
         crate::kprintln!("ipc-diag memfd_create pid={} id={} flags={:#x}",

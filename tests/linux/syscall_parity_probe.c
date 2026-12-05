@@ -404,6 +404,89 @@ static void test_linkat_empty_path(void) {
     unlink(src);
 }
 
+static void test_memfd_seal_exec(void) {
+    /* F_SEAL_EXEC (Linux 6.3) and MFD_NOEXEC_SEAL (0x8) are real seals, but
+     * the contract is narrower than "no exec maps": the seal blocks *adding*
+     * an execute bit with chmod, while mapping an object that was already
+     * executable with PROT_EXEC still works (verified against a 7.0 host).
+     * Getting this from the flag rather than from a host test is how a probe
+     * invents a restriction the target kernel does not have. */
+#ifndef MFD_NOEXEC_SEAL
+#define MFD_NOEXEC_SEAL 0x0008
+#endif
+#ifndef MFD_ALLOW_SEALING
+#define MFD_ALLOW_SEALING 0x0002
+#endif
+#ifndef MFD_EXEC
+#define MFD_EXEC 0x0010
+#endif
+#ifndef F_SEAL_SEAL
+#define F_SEAL_SEAL 0x0001
+#endif
+#ifndef F_SEAL_EXEC
+#define F_SEAL_EXEC 0x0020
+#endif
+    int fd = syscall(SYS_memfd_create, "sealexec", MFD_ALLOW_SEALING);
+    if (fd < 0) {
+        printf("PARITY-SKIP seal-exec (memfd errno=%d)\n", errno);
+        return;
+    }
+    CHECK_RET(ftruncate(fd, 4096), 0, "seal-exec ftruncate");
+    CHECK_RET(fcntl(fd, F_ADD_SEALS, F_SEAL_EXEC), 0, "F_ADD_SEALS F_SEAL_EXEC");
+    /* Adding an execute bit must be refused. */
+    errno = 0;
+    if (fchmod(fd, 0755) != -1 || errno != EPERM) {
+        printf("PARITY-FAIL F_SEAL_EXEC fchmod errno=%d want EPERM\n", errno);
+        failures++;
+    } else {
+        printf("PARITY-SEAL-EXEC-OK\n");
+    }
+    /* A PROT_EXEC map of the (already-executable-mode) object is still
+     * allowed: F_SEAL_EXEC is not an mmap restriction. */
+    void *m = mmap(NULL, 4096, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0);
+    if (m == MAP_FAILED) {
+        printf("PARITY-FAIL F_SEAL_EXEC blocked PROT_EXEC map errno=%d\n", errno);
+        failures++;
+    } else {
+        munmap(m, 4096);
+    }
+    close(fd);
+
+    /* MFD_NOEXEC_SEAL starts at F_SEAL_EXEC, and further seals still work. */
+    fd = syscall(SYS_memfd_create, "noexec", MFD_NOEXEC_SEAL);
+    if (fd < 0) {
+        printf("PARITY-FAIL MFD_NOEXEC_SEAL errno=%d\n", errno);
+        failures++;
+        return;
+    }
+    int seals = fcntl(fd, F_GET_SEALS);
+    if (!(seals & F_SEAL_EXEC) || (seals & F_SEAL_SEAL)) {
+        printf("PARITY-FAIL MFD_NOEXEC_SEAL seals=%x\n", seals);
+        failures++;
+    } else {
+        printf("PARITY-MFD-NOEXEC-OK seals=%x\n", seals);
+    }
+    errno = 0;
+    if (fchmod(fd, 0755) != -1 || errno != EPERM) {
+        printf("PARITY-FAIL MFD_NOEXEC_SEAL fchmod errno=%d\n", errno);
+        failures++;
+    }
+    close(fd);
+
+    /* MFD_EXEC: an explicit executable memfd with no F_SEAL_EXEC. */
+    fd = syscall(SYS_memfd_create, "exec", MFD_EXEC);
+    if (fd >= 0) {
+        seals = fcntl(fd, F_GET_SEALS);
+        if (seals & F_SEAL_EXEC) {
+            printf("PARITY-FAIL MFD_EXEC sealed exec (%x)\n", seals);
+            failures++;
+        } else {
+            CHECK_RET(fchmod(fd, 0755), 0, "MFD_EXEC fchmod");
+        }
+        close(fd);
+    }
+}
+
 static void test_sched_util_clamp(void) {
     struct sched_attr_local a;
     memset(&a, 0, sizeof(a));
@@ -462,6 +545,7 @@ int main(void) {
     test_statx_mnt_id();
     test_madvise_populate();
     test_linkat_empty_path();
+    test_memfd_seal_exec();
     test_sched_util_clamp();
 
     printf("PARITY-VMA-OK\n");
