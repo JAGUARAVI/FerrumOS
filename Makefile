@@ -1240,6 +1240,18 @@ test-browser-desktop: $(BIOS_IMG) $(FFS2_IMG) $(WAYLAND_NATIVE_ELF) $(WL_DESKTOP
 # Bounded Wayland text clipboard M1: two-client ownership handoff/cancellation,
 # native desktop Notes Ctrl+A/C/V through the compositor, and independent
 # Linux-ABI readers/owners against the native compositor.
+# Desktop protocol surface: two outputs (DRM + synthetic --output),
+# zxdg_output_v1, fractional scale, wlr-layer-shell v5 with exclusive zones
+# and keyboard interactivity, xdg-decoration fallback, xdg-activation,
+# relative pointer, pointer constraints, tablet-v2 honesty, primary
+# selection with a real pipe payload, ext-data-control, xdg-foreign,
+# idle-inhibit, gamma-control failure and the per-output DRM
+# page-flip frame clock with damage accounting.  BIOS only
+# (q35, virtio-gpu, QMP).
+test-wayland-desktop: $(BIOS_IMG) $(FFS2_IMG) $(WAYLAND_NATIVE_ELF) $(WL_CLIENT_ELF) $(HOSTFS_BIN)
+	@echo "== Wayland desktop protocols + multi-output + frame clock (q35, QMP)"
+	@set -eu; QEMU_SLOTS=1 python3 tests/wayland/desktop_test.py
+
 test-wayland-clipboard: $(BIOS_IMG) $(FFS2_IMG) $(WAYLAND_NATIVE_ELF) $(WL_DESKTOP_ELF) $(WL_CLIENT_ELF) $(HOSTFS_BIN)
 	@echo "== Wayland clipboard/data-device M1 (q35, virtio-gpu, QMP)"
 	@set -eu; python3 tests/wayland/clipboard_test.py
@@ -2363,6 +2375,7 @@ help:
 	@echo "  make test-x11-apps  packaged X11 apps: xterm/xclock/xcalc/xlogo/GLX (BIOS+UEFI)"
 	@echo "  make x11-artifacts fetch/stage pinned Xwayland + X11 runtime"
 	@echo "  make test-wayland-tiling opt-in master/stack tiling, workspaces, floating (BIOS)"
+	@echo "  make test-wayland-desktop desktop protocols, multi-output, layer-shell, frame clock"
 	@echo "  make test-wayland-clipboard Wayland text selection handoff + desktop Notes copy/paste"
 	@echo "  make test-desktop  native desktop toolkit/shell + QMP pixels/input (BIOS)"
 	@echo "  make test-gui-shell  boot shipped image, type gui, require desktop pixels (BIOS)"

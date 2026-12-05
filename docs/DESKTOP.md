@@ -12,7 +12,7 @@ VM, no libc in the native binaries, and no Linux desktop session.
 | Native Wayland shell `/disk/bin/ferrum-desktop` | **Implemented** | Wayland client over `wl_shm` + xdg-shell. BIOS-only gate on q35 + virtio-gpu + virtio-tablet. |
 | Settings application | **Implemented** | Shell-owned four-pane window (System/Network/Appearance/About) over the shared `settings_core` store and native `SYS_NETCTL`/`SYS_HOSTNAME`; root session, not a security boundary. |
 | D-Bus services | **Implemented (M1)** | Native system/session brokers, `.busconfig` user/group policy subset, `.service` activation, login1/network/settings services over the native ABI (libdbus/GDBus clients); no xdg-desktop-portal, polkit or compositor/shell integration. |
-| Native Wayland compositor `/disk/bin/wayland-native` | **Bounded** | One seat, one output; CPU `wl_shm` composition into one DRM dumb buffer, plus `zwp_linux_dmabuf_v1` v3 import and an opt-in `--direct-scanout` path for one fullscreen linear XRGB8888 dma-buf (no hardware cursor/overlay plane). |
+| Native Wayland compositor `/disk/bin/wayland-native` | **Bounded** | One seat, two logical outputs (DRM scanout + synthetic `--output` companion, mirrored on the single CRTC); CPU `wl_shm` composition into one DRM dumb buffer with a real page-flip frame clock, plus `zwp_linux_dmabuf_v1` v3 import and an opt-in `--direct-scanout` path for one fullscreen linear XRGB8888 dma-buf. Layer-shell, xdg-decoration, activation, pointer constraints, primary selection, data-control, xdg-foreign, idle-inhibit, gamma-control and tablet-v2 (empty device set) are implemented; no hardware cursor/overlay plane, session-lock, screencopy or input-method. |
 | Opt-in tiling mode | **Bounded M1** | `--tiling` master/stack layout, gaps/borders, four workspaces, floating toggle; off by default. Not Hyprland/Sway parity. |
 | Linux-ABI compositor `/disk/bin/wayland` | **Bounded** | Same protocol core built with `std`/glibc; used to host Linux-ABI clients. |
 | Text clipboard | **Bounded** | `wl_data_device` selection and DnD payloads; one text MIME family. No images, primary selection or history. |
@@ -426,22 +426,53 @@ cannot silently fall back to Linux syscalls.
 | `wl_compositor` | 4 | surfaces, regions, buffer scale, attach offsets, damage, frame callbacks, buffer release |
 | `wl_shm` | 1 | ARGB8888 and XRGB8888 memfd pools; pool resize; stride/size validation |
 | `wl_seat` | 5 | pointer and keyboard; touch capability only from a real multi-touch evdev node |
-| `wl_output` | 3 | one output, one mode, scale 1 |
-| `xdg_wm_base` | 1 | `xdg_surface`, `xdg_toplevel`, `xdg_popup`, `xdg_positioner`; no server decorations |
+| `wl_output` | 4 | **two** outputs: the DRM scanout plus an optional synthetic companion (`--output WxH`); per-output name/description/mode/fractional scale |
+| `xdg_wm_base` | 5 | `xdg_surface`, `xdg_toplevel`, `xdg_popup`, `xdg_positioner`; configure_bounds/wm_capabilities; no server titlebar |
 | `wl_data_device_manager` | 3 | selection, DnD, pipe payloads, source cancellation |
 | `wl_subcompositor` | 1 | sync/desync `wl_subsurface`, parent/sibling stacks, destroy |
 | `wp_viewporter` | 1 | source crop, destination size, unset |
-| `wp_fractional_scale_manager_v1` | 1 | `preferred_scale` 120; the output scale remains 1 |
+| `wp_fractional_scale_manager_v1` | 1 | `preferred_scale` from the surface's output (120 = 1.0); `--scale N` sets the scanout output |
+| `zxdg_output_manager_v1` | 3 | per-output logical position/size/name/description; `done` |
+| `zwlr_layer_shell_v1` | 5 | background/bottom/top/overlay bands, four-edge exclusive zones, margins, keyboard interactivity (none/exclusive/on-demand), ack_configure |
+| `zxdg_decoration_manager_v1` | 1 | client-side fallback: a server-side request is answered with mode=client_side |
+| `xdg_activation_v1` | 1 | tokens, `done`, surface activation with focus + activated configure |
+| `zwp_relative_pointer_manager_v1` | 1 | relative motion for a bound wl_pointer |
+| `zwp_pointer_constraints_v1` | 1 | lock/confine with one constraint per surface; locked/confined events |
+| `zwp_tablet_manager_v2` | 2 | advertised with an honest empty device list: no tablet/tool/pad event is invented |
+| `zwp_primary_selection_device_manager_v1` | 1 | per-source MIME offers, `receive` routed to the owner's `send` pipe |
+| `ext_data_control_manager_v1` | 1 | selection and primary-selection sources/devices over the same payload path |
+| `zxdg_exporter_v2` / `zxdg_importer_v2` | 1 | bounded toplevel handles; transient-parent import |
+| `zwp_idle_inhibit_manager_v1` | 1 | per-surface inhibitors, eight per compositor |
+| `zwlr_gamma_control_manager_v1` | 1 | `failed` per output: virtio-gpu reports no LUT and `set_gamma` is rejected |
+| `wp_linux_drm_syncobj_manager_v1` | 1 | surface sync object plus imported DRM syncobj timelines; acquire/release points recorded |
+
+Multi-output: the first output is the DRM scanout; `--output WxH[@scale]`
+appends a synthetic **companion** head (FERRUM-2) at the scanout's right edge
+with its own `wl_output`, `zxdg_output_v1` geometry, scale and hit-test region.
+Because virtio-gpu exposes one CRTC, companion-head surfaces are *mirrored*
+onto the single scanout (logged once as `WAYLAND-MIRROR`); they are still
+independent logical outputs for protocol, input routing and enter/leave. A
+second physical connector is a further entry in `OutputState`.
+
+Layer-shell surfaces stack in per-layer z bands (background below windows,
+top/overlay above) and their exclusive zones shrink the output work area used
+by the floating/tiling placement. The 48 px panel strip remains the default
+for the shipped shell when no layer bar is mapped.
 
 `wl_surface` supports attach offsets, `damage_buffer`, `frame`, opaque and
 input regions, buffer scale and the normal commit lifecycle.
 `zwp_linux_dmabuf_v1` v3 advertises XRGB8888/ARGB8888 with explicit linear
 modifiers; the default path maps a dma-buf into the CPU compositor on first
 use, while `--direct-scanout` unredirects one fullscreen linear XRGB8888
-buffer through card0. There is no explicit sync/dma-fence, hardware cursor
-plane or overlay plane; the compositor draws a software arrow (or a client
-`set_cursor` surface) into the CPU scanout, and direct mode suspends that
-arrow rather than pretending to overlay it.
+buffer through card0. Explicit sync (`linux-drm-syncobj-v1`) records the
+acquire/release points and imports the client's DRM syncobj timeline fd, but
+the kernel reports `DRM_CAP_SYNCOBJ_TIMELINE = 0`, so a timeline point cannot
+actually be waited on: the object exists and the protocol requests are
+validated, while the CPU composite reads the shm/dmabuf contents itself. This
+is *not* a working dma-fence handoff and must not be claimed as one. There is
+no hardware cursor or overlay plane; the compositor draws a software arrow
+(or a client `set_cursor` surface) into the CPU scanout, and direct mode
+suspends that arrow rather than pretending to overlay it.
 
 `xdg_popup` placement uses copied positioner rules: anchor rect, anchor,
 gravity, offset, flip and slide constraints, explicit grab, inside-press
@@ -460,10 +491,39 @@ drive the compositor into unbounded recursion. Every rejected request is
 logged as `WAYLAND-ERROR` and disconnects that client only; the compositor
 keeps serving the others.
 
-Not implemented at the protocol level: layer-shell, xdg-decoration,
-xdg-activation, foreign-toplevel, screencopy, primary selection, idle-inhibit,
-session-lock, pointer-constraints, relative-pointer, tablet-v2, input-method,
-text-input, accessibility and multi-output.
+Not implemented at the protocol level: `ext-foreign-toplevel-list` (shell
+discovery), screencopy/image-copy, session-lock, input-method/text-input,
+accessibility (AT-SPI), pointer-gestures (no gesture device exists),
+`wlr-output-management` and hardware-cursor/overlay planes. Layer-shell,
+xdg-decoration, xdg-activation, primary selection, idle-inhibit,
+pointer-constraints, relative-pointer, tablet-v2 and multi-output are
+implemented as described above; tablet-v2 is advertised with no device.
+
+### Frame clock and damage
+
+The compositor now runs a real per-output frame clock over DRM:
+
+* `MODE_PAGE_FLIP` with `DRM_MODE_PAGE_FLIP_EVENT` presents the CPU dumb
+  buffer; the kernel queues a `drm_event_vblank` when the transfer/flush is
+  complete. `read(2)` on `/dev/dri/card0` and `poll` readiness deliver it.
+* `wl_surface.frame` callbacks fire on the *flip that carried the commit*,
+  not at commit time; `wl_buffer.release` follows the same frame.
+* A new commit inside the current frame interval is coalesced into the next
+  frame (the poll timeout wakes at the frame boundary), and damage tracking
+  limits the composite to the union rectangle.
+* `WAYLAND-FRAME-STATS frames=N flips=N submitted=N completed=N coalesced=N
+  damage_only=N full=N full_pct=N damage_pixels=N full_frame_pixels=N
+  interval_ms=N last_frame_us=N` is logged at shutdown.
+
+The gate `tests/wayland/desktop_test.py` prints the measured table row. The
+firmware-framebuffer and heap (`--headless`) scanouts have no page flip, so
+they keep the synchronous `DIRTYFB` path and `interval_ms=0`; a callback
+there still fires after composite.
+
+Not claimed: vblank timestamps (`DRM_CAP_TIMESTAMP_MONOTONIC = 0`), multi-CRTC
+vblank routing, atomic commits, async flips, hardware cursor/overlay planes,
+or a second physical CRTC. The synthetic companion head is mirrored onto the
+one virtio-gpu scanout.
 
 ### Window and input policy
 

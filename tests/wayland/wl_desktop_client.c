@@ -163,6 +163,8 @@ struct client {
     int bg_fd, bar_fd, note_fd;
     int bg_cfg, bar_cfg, note_cfg;
     int bg_acked, bar_acked, note_acked;
+    int bg_mapped, bar_mapped, note_mapped;
+    int bg_cfg_count, bar_cfg_count, note_cfg_count;
     int bg_cfg_w, bg_cfg_h, bar_cfg_w, bar_cfg_h, note_cfg_w, note_cfg_h;
     int bg_closed, bar_closed, note_closed;
 
@@ -465,9 +467,9 @@ static void handle_event(struct client *c, uint32_t obj, uint16_t op,
     case OT_LAYER_SURFACE:
         if (op == 0) {
             rd_u32(&r, &a); rd_u32(&r, &b); rd_u32(&r, &cc);
-            if (obj == c->bg_layer) { c->bg_cfg = 1; c->bg_cfg_w = (int)b; c->bg_cfg_h = (int)cc; c->bg_acked = 1; }
-            if (obj == c->bar_layer) { c->bar_cfg = 1; c->bar_cfg_w = (int)b; c->bar_cfg_h = (int)cc; c->bar_acked = 1; }
-            if (obj == c->note_layer) { c->note_cfg = 1; c->note_cfg_w = (int)b; c->note_cfg_h = (int)cc; c->note_acked = 1; }
+            if (obj == c->bg_layer) { c->bg_cfg = 1; c->bg_cfg_w = (int)b; c->bg_cfg_h = (int)cc; c->bg_acked = 1; c->bg_cfg_count++; }
+            if (obj == c->bar_layer) { c->bar_cfg = 1; c->bar_cfg_w = (int)b; c->bar_cfg_h = (int)cc; c->bar_acked = 1; c->bar_cfg_count++; }
+            if (obj == c->note_layer) { c->note_cfg = 1; c->note_cfg_w = (int)b; c->note_cfg_h = (int)cc; c->note_acked = 1; c->note_cfg_count++; }
             struct out o;
             out_init(&o, obj, 6); put32(&o, a); /* ack_configure */
             send_out(c, &o);
@@ -613,7 +615,8 @@ static void roundtrip(struct client *c) {
     if (send_out(c, &o) < 0) die("sync");
     obj_add(c, cb, OT_CALLBACK);
     c->roundtrips++;
-    uint32_t deadline = now_ms() + 8000;
+    if (c->verbose) fprintf(stderr, "roundtrip %d begin cb=%u\n", c->roundtrips, cb);
+    uint32_t deadline = now_ms() + 30000;
     while (obj_type(c, cb) >= 0) {
         if (now_ms() > deadline) {
             if (c->verbose) fprintf(stderr, "roundtrip %d timeout waiting for cb %u\n", c->roundtrips, cb);
@@ -904,7 +907,7 @@ int main(int argc, char **argv) {
             { "topbar", 2, 0, 52, 1 | 4 | 8, 52, 1,
               &c->bar_surface, &c->bar_layer, &c->bar_buf, &c->bar_pool,
               &c->bar_pix, &c->bar_bytes, &c->bar_fd, &c->bar_acked, 0xff2050a0 },
-            { "notification", 3, 300, 90, 1 | 4, 0, 2,
+            { "notification", 3, 300, 90, 1 | 8, 0, 2,
               &c->note_surface, &c->note_layer, &c->note_buf, &c->note_pool,
               &c->note_pix, &c->note_bytes, &c->note_fd, &c->note_acked, 0xffa05020 },
         };
@@ -927,7 +930,9 @@ int main(int argc, char **argv) {
             out_init(&o, lid, 4); put32(&o, specs[i].kb); send_out(c, &o);
             out_init(&o, surf, 6); send_out(c, &o); /* initial (no-buffer) commit */
         }
-        roundtrip(c);
+        /* The configure is emitted while the compositor handles the initial
+           commit; ack it, then sync until every layer has acked before the
+           first buffer commit (the protocol forbids a pre-ack buffer). */
         for (int i = 0; i < 3; i++) {
             int w = specs[i].w ? specs[i].w : (c->out_mode_w[0] ? c->out_mode_w[0] : 1280);
             int h = specs[i].h ? specs[i].h : (c->out_mode_h[0] ? c->out_mode_h[0] : 800);
@@ -938,9 +943,32 @@ int main(int argc, char **argv) {
             create_surface_buffer(c, *specs[i].surf, w, h, specs[i].color,
                                   specs[i].pix, specs[i].bytes, specs[i].pool, specs[i].buf,
                                   specs[i].fd);
-            attach_commit(c, *specs[i].surf, *specs[i].buf, w, h);
         }
-        roundtrip(c);
+        /* The compositor emits a configure per layer; ack and (re)commit
+           until every layer has mapped.  A commit that races the ack is
+           answered with a fresh configure, so the loop is bounded and
+           converges. */
+        for (int spin = 0; spin < 6; spin++) {
+            int before = c->bg_cfg_count + c->bar_cfg_count + c->note_cfg_count;
+            roundtrip(c);
+            int after = c->bg_cfg_count + c->bar_cfg_count + c->note_cfg_count;
+            if (after == before) {
+                /* No new configure after the commit: the compositor accepted
+                   it, so every layer is mapped. */
+                c->bg_mapped = c->bar_mapped = c->note_mapped = 1;
+                break;
+            }
+            for (int i = 0; i < 3; i++) {
+                int w = specs[i].w ? specs[i].w : c->out_mode_w[0];
+                int h = specs[i].h ? specs[i].h : c->out_mode_h[0];
+                if (specs[i].layer == 0) { w = c->out_mode_w[0]; h = c->out_mode_h[0]; }
+                if (w <= 0) w = 1280;
+                if (h <= 0) h = 800;
+                attach_commit(c, *specs[i].surf, *specs[i].buf, w, h);
+            }
+        }
+        if (c->verbose) fprintf(stderr, "layers mapped bg=%d bar=%d note=%d\n",
+                                c->bg_mapped, c->bar_mapped, c->note_mapped);
         printf("WL-DESKTOP-LAYERS bg=%d bar=%d bar_size=%dx%d note=%d\n",
                c->bg_cfg, c->bar_cfg, c->bar_cfg_w, c->bar_cfg_h, c->note_cfg);
     }

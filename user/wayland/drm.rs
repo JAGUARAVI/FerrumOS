@@ -265,7 +265,10 @@ pub struct Kms {
 impl Kms {
     /// `Ok(None)` means `/dev/dri/card0` is absent (no virtio-gpu).
     pub fn open() -> Result<Option<Kms>, String> {
-        let fd = match crate::sys::open(b"/dev/dri/card0", O_RDWR | O_CLOEXEC) {
+        // Non-blocking: the compositor polls this descriptor for flip-complete
+        // events and must never be parked inside read(2).  DRM ioctls are
+        // unaffected by O_NONBLOCK.
+        let fd = match crate::sys::open(b"/dev/dri/card0", O_RDWR | O_CLOEXEC | crate::sys::O_NONBLOCK) {
             Ok(fd) => fd,
             Err(e) if crate::sys::is_missing_error(e) => return Ok(None),
             Err(e) => return Err(format!("open /dev/dri/card0: {}", e_str(e))),
