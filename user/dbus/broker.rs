@@ -664,11 +664,15 @@ impl Server {
         let rules = server.policy.rules.len();
         let default_allow = server.policy.default_allow;
         server.log(core::format_args!(
-            "DBUSD-POLICY type={} rules={} default_allow={} service_dirs={}",
+            "DBUSD-POLICY type={} rules={} default_allow={} service_dirs={} limits={} max_message={} max_out_bytes={} max_clients={}",
             opts.bus_type.name(),
             rules,
             if default_allow { 1 } else { 0 },
-            server.service_dirs.len()
+            server.service_dirs.len(),
+            server.policy.limits.len(),
+            server.max_message,
+            server.max_out_queue,
+            server.clients.len()
         ));
         server.load_services();
         Ok(server)
@@ -3172,6 +3176,14 @@ impl Server {
             let mut status: u32 = 0;
             let r = crate::wait_status(pid as usize, crate::WNOHANG, &mut status);
             let owned = self.lookup(&name).is_some();
+            // Once the service owns its name, the activation has completed:
+            // stop tracking the pid.  Otherwise the timeout path would kill a
+            // healthy service much later (after it released the name), which
+            // is exactly what a clean Quit does.
+            if owned && r != pid as isize {
+                self.activating.remove(i);
+                continue;
+            }
             if r == pid as isize {
                 self.activating.remove(i);
                 if !owned {

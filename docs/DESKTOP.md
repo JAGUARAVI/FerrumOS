@@ -11,7 +11,7 @@ VM, no libc in the native binaries, and no Linux desktop session.
 | Framebuffer desktop `/bin/desktop` | **Implemented** | Direct `SYS_FB_MAP`/`SYS_INPUT` window manager with four applications. BIOS and UEFI gates; timing-sensitive under TCG. |
 | Native Wayland shell `/disk/bin/ferrum-desktop` | **Implemented** | Wayland client over `wl_shm` + xdg-shell. BIOS-only gate on q35 + virtio-gpu + virtio-tablet. |
 | Settings application | **Implemented** | Shell-owned four-pane window (System/Network/Appearance/About) over the shared `settings_core` store and native `SYS_NETCTL`/`SYS_HOSTNAME`; root session, not a security boundary. |
-| D-Bus services | **Implemented (M1)** | Native system/session brokers, `.busconfig` user/group policy subset, `.service` activation, login1/network/settings services over the native ABI (libdbus/GDBus clients); no xdg-desktop-portal, polkit or compositor/shell integration. |
+| D-Bus services | **Implemented (M1)** | Native system/session brokers with `.busconfig` user/group policy, `<limit>` bounds, monitor mode, argN/path_namespace match rules, fd passing in calls/replies/signals, bus Properties/Introspectable/ObjectManager, and `.service` activation including Linux-ABI GDBus services; login1/network/settings services over the native ABI (real libdbus/GDBus/gdbus clients); no xdg-desktop-portal compositor backend, polkit dialog or compositor/shell integration. |
 | Native Wayland compositor `/disk/bin/wayland-native` | **Bounded** | One seat, two logical outputs (DRM scanout + synthetic `--output` companion, mirrored on the single CRTC); CPU `wl_shm` composition into one DRM dumb buffer with a real page-flip frame clock, plus `zwp_linux_dmabuf_v1` v3 import and an opt-in `--direct-scanout` path for one fullscreen linear XRGB8888 dma-buf. Layer-shell, xdg-decoration, activation, pointer constraints, primary selection, data-control, xdg-foreign, idle-inhibit, gamma-control and tablet-v2 (empty device set) are implemented; no hardware cursor/overlay plane, session-lock, screencopy or input-method. |
 | Opt-in tiling mode | **Bounded M1** | `--tiling` master/stack layout, gaps/borders, four workspaces, floating toggle; off by default. Not Hyprland/Sway parity. |
 | Linux-ABI compositor `/disk/bin/wayland` | **Bounded** | Same protocol core built with `std`/glibc; used to host Linux-ABI clients. |
@@ -351,20 +351,49 @@ capped at 16 MiB each. The compositor wire layer accepts at most 16
 descriptors per receive and a 65,532-byte message.
 
 Native D-Bus (`user/dbus/`, `make test-dbus`, `make test-dbus-full`,
-`make test-dbus-services`) is a separate IPC service. `dbusd --system` listens
+`make test-dbus-services`, `make test-dbus-glib`) is a separate IPC service.
+`dbusd --system` listens
 on `/run/dbus/system_bus_socket`; `dbusd --session` uses
 `/run/user/<uid>/bus` (or `--address`). Both run the same wire/auth/name
 implementation. The system bus loads a bounded `.busconfig` subset from
 `/disk/etc/dbus-1/system.conf` or `/usr/share/dbus-1/system.conf` with ordered
 `allow`/`deny` rules for `own`, `send` and `receive` selected by user or
-group; the session bus defaults to allow. This is not PolicyKit or an LSM and
-the serial console/desktop still run as root. `.service` activation reads
+group, plus `<allow eavesdrop="true"/>` for monitor mode and `<limit>` names
+for `max_message_size`, `max_outgoing_bytes`, `max_pending_call_replies` and
+`max_completed_connections` (all clamped to what the broker enforces
+honestly); the session bus defaults to allow. This is not PolicyKit or an LSM
+and the serial console/desktop still run as root. `.service` activation reads
 `/usr/share/dbus-1/services` plus the admin
 `/disk/etc/dbus-1/{system,}services` directories, and handles Exec failure,
-early child exit, pending-call delivery and restart after exit.
+early child exit, pending-call delivery and restart after exit. A `.service`
+whose `Exec` is a dynamic Linux-ABI program is launched through the kernel's
+Linux spawn when the native loader rejects it, so real GDBus services can be
+activated.
+
+Broker protocol coverage: SCM_RIGHTS descriptors travel in method calls,
+method replies and broadcast signals (per-connection `UNIX_FD` negotiation
+required, bounded to 16); match rules accept `type`, `interface`, `member`,
+`path`, `path_namespace`, `sender`, `eavesdrop`, `arg0`..`argN` (up to 8
+positional string constraints) and `arg0namespace`; `NameOwnerChanged`,
+`NameAcquired`/`NameLost` and service `PropertiesChanged` broadcast normally.
+The bus object exports `org.freedesktop.DBus` (Hello/RequestName queueing and
+`DoNotQueue`/`ReplaceExisting`/`AllowReplacement`, List*/Get*/StartServiceByName
+with the 1/2 wire codes), `org.freedesktop.DBus.Properties`,
+`org.freedesktop.DBus.Introspectable` (full generated XML plus `/`, `/org` and
+`/org/freedesktop` ancestor nodes), `org.freedesktop.DBus.ObjectManager`,
+`org.freedesktop.DBus.Peer` and `org.freedesktop.DBus.Monitoring`
+(`BecomeMonitor`, read-only eavesdrop connections gated by policy). Activation
+is asynchronous: first-call pending queues are bounded and time out with
+`TimedOut`, and connection slots/queues are bounded per bus. Not implemented:
+`<include>`/`<standard_session_servicedirs>`, systemd/socket-activation
+dependencies (`SystemdService=`, `AssumedProviders`), SELinux/AppArmor
+labelling and per-message descriptor accounting beyond the queue bounds.
 
 The real libdbus-1.so.3 and GLib/GDBus clients interoperate through the Linux
-ABI. Desktop-facing services are `org.freedesktop.login1` (real session
+ABI; `make test-dbus-glib` stages the host `gdbus` and its shared-library
+closure and drives `gdbus call`/`introspect`/`monitor` against the broker plus
+an activated GLib service (`gdbus-triggered .service activation`,
+`Properties.GetAll`, `PropertiesChanged`, monitor mode). Desktop-facing services are `org.freedesktop.login1` (real session
 records; ListSessions/GetSession/Lock/Unlock/PowerOff/Reboot, with power
 requiring `logind --allow-power`), `org.freedesktop.NetworkManager`
 (`netmanagerd`: live `eth0` Device/Settings/IP4/DHCP state, real
@@ -396,6 +425,17 @@ See [USERLAND.md](USERLAND.md).
 Clipboard gaps: no primary selection, images or rich MIME conversion, manager
 or history, DnD source/target UI, external-toolkit clipboards, input method or
 accessibility (AT-SPI).
+
+Broker gates and their evidence (all run on the merged tree, TCG, one QEMU
+at a time): `make test-dbus` (BIOS+UEFI, native protocol selftest, 144
+checks), `make test-dbus-full` (real libdbus-1 client, activation,
+Properties/ObjectManager, notifications), `make test-dbus-services`
+(system+session buses, `.busconfig` allow/deny, GDBus, fd-in-reply, argN
+match rules, monitor mode), `make test-dbus-glib` (host `gdbus`
+call/introspect/monitor driven through the Linux ABI plus an activated GLib
+service, PropertiesChanged and BecomeMonitor) and `make test-dbus-desktop`
+(NetworkManager/UPower/Accounts/PolicyKit/ColorManager/portal, BIOS; UEFI is
+the same test without `--no-uefi`).
 
 Evidence: `user/wayland/compositor.rs`, `user/desktop/toolkit.rs`,
 `user/desktop/shell.rs` (`notes_key`), `kernel/src/clipboard.rs`,
