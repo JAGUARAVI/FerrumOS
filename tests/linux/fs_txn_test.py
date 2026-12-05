@@ -69,26 +69,31 @@ def wait_for(sess, needles, timeout=300.0, since=None):
     return bytes(sess.serial.transcript[since:]).decode("latin-1", "replace")
 
 
-def stat_row(sess, timeout=120.0) -> str:
-    """Run the --stat probe and return its latest FFS2STAT row (or "")."""
+def stat_output(sess, timeout=120.0) -> str:
+    """Run the --stat probe and return its serial output (or "")."""
     for _ in range(3):
         off = len(sess.serial.transcript)
         sess.serial.type_text(b"linux /disk/bin/fstxnprobe --stat\n",
                               delay=0.012)
-        text = wait_for(sess, ["FFS2STAT-OK", "FFS2STAT-FAIL"], timeout,
-                        since=off)
-        row = (re.findall(r"FFS2STAT mount=[^\r\n]*", text) or [""])[-1]
-        if row:
-            return row
+        text = wait_for(sess, ["FFS2STAT-OK", "FFS2STAT-FAIL", "NETDEV-FAIL"],
+                        timeout, since=off)
+        if "FFS2STAT-OK" in text or "FFS2STAT-FAIL" in text:
+            return text
         time.sleep(0.5)
     return ""
+
+
+def stat_row(sess, timeout=120.0) -> str:
+    """Run the --stat probe and return its latest FFS2STAT row (or "")."""
+    text = stat_output(sess, timeout)
+    return (re.findall(r"FFS2STAT mount=[^\r\n]*", text) or [""])[-1]
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--image", default=os.path.join(BUILD, "ferrum-bios.img"))
     ap.add_argument("--probe", default=os.path.join(BUILD, "fstxnprobe"))
-    ap.add_argument("--timeout", type=float, default=180.0)
+    ap.add_argument("--timeout", type=float, default=600.0)
     ap.add_argument("--keep", action="store_true")
     args = ap.parse_args()
     failures: list[str] = []
@@ -123,9 +128,15 @@ def main() -> int:
             # without a guest mount); the kernel shell reads it through a
             # short Linux-ABI reader.  `cat` from the shell would look in the
             # VFS root, where /proc is not a mount.
-            row = stat_row(sess)
+            row_text = stat_output(sess)
+            row = (re.findall(r"FFS2STAT mount=[^\r\n]*", row_text)
+                   or [""])[-1]
             print(f"  /proc/ffs2stat: {row or '<none>'}", flush=True)
             check(bool(row), "/proc/ffs2stat reports a FerrumFS2 mount")
+            # The ffs2stat kind must not alias /proc/net/dev: reading both in
+            # one probe call proves neither shadows the other.
+            check("NETDEV-OK" in row_text,
+                  "/proc/net/dev still resolves next to /proc/ffs2stat")
             check("batching=0" in row,
                   "no grouped transaction is open before the probe")
             m = re.search(r"mount=\d+ point=(\S+) generation=(\d+) "

@@ -120,6 +120,24 @@ static int verify_file(const char *path, int seed, char *err, size_t errlen) {
 }
 
 static int print_stat(void) {
+    /* A duplicate procfs kind once shadowed /proc/net/dev; read both files
+     * so a collision fails here instead of silently mis-resolving one. */
+    FILE *nd = fopen("/proc/net/dev", "r");
+    if (!nd) {
+        printf("NETDEV-FAIL open /proc/net/dev: %s\n", strerror(errno));
+        return 1;
+    }
+    char nline[256];
+    int nrows = 0;
+    while (fgets(nline, sizeof nline, nd)) {
+        if (strchr(nline, ':')) nrows++;
+    }
+    fclose(nd);
+    if (!nrows) {
+        printf("NETDEV-FAIL /proc/net/dev has no interface rows\n");
+        return 1;
+    }
+    printf("NETDEV-OK interfaces=%d\n", nrows);
     FILE *f = fopen("/proc/ffs2stat", "r");
     if (!f) {
         printf("FFS2STAT-FAIL open /proc/ffs2stat: %s\n", strerror(errno));
