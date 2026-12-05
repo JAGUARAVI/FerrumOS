@@ -481,8 +481,11 @@ class Session:
             # happened once here).  A copy also keeps the guest's artifacts
             # readable by the host after shutdown, which snapshot=on would
             # discard.  Copy-on-write when the filesystem supports it.
+            # Keep the copy outside self.dir: stop() removes self.dir, and the
+            # host artifact checks run after the guest has shut down.
             self.fs_copy = (self.fs_copy or
-                            os.path.join(self.dir, "toolchain-fs.img"))
+                            os.path.join(os.path.dirname(self.dir),
+                                         "toolchain-gate-fs.img"))
             if not os.path.exists(self.fs_copy):
                 # Exact copy.  `cp --sparse=always` on this filesystem produced
                 # a copy whose holes QEMU read as zeros while the source bytes
@@ -535,6 +538,11 @@ class Session:
             print(f"toolchain: kept workdir {self.dir}", flush=True)
         else:
             shutil.rmtree(self.dir, ignore_errors=True)
+            if self.fs_copy and not os.environ.get("FERRUM_KEEP_WORKDIR"):
+                try:
+                    os.unlink(self.fs_copy)
+                except OSError:
+                    pass
 
 
 def ffs2_extent(disk: str) -> tuple[int, int]:
