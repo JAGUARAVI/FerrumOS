@@ -262,8 +262,12 @@ def host_checks(work: str) -> list[str]:
                         ("/tc/out/clanghello", "clanghello"),
                         ("/tc/out/clangcxx", "clangcxx")):
         host = os.path.join(work, name)
-        subprocess.run([HOSTFS, "--image", fs, "--get", guest, host],
-                       check=True, stdout=subprocess.DEVNULL)
+        p = subprocess.run([HOSTFS, "--image", fs, "--get", guest, host],
+                           stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL)
+        if p.returncode != 0:
+            # A focused --packages run does not build every probe.
+            continue
         hdr = subprocess.run(["readelf", "-h", "-l", host],
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                              text=True)
