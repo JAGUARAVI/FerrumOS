@@ -338,10 +338,13 @@ def run_gate(pkgs: list[str], mem: int, timeout: float, work: str,
                     break
             if not mounted:
                 raise Fail("could not mount the empty target volume")
-        # The target was empty: no preinstalled compiler tree.
-        text = shell("run /bin/ls /disk", 120)
-        if "tc" in text:
-            raise Fail("target volume is not fresh: /disk/tc already exists")
+        # The target must be empty on a fresh run; a resumed install
+        # (--reuse-target --start N) deliberately continues on an installed
+        # volume, so the freshness assertion only applies to a fresh gate.
+        if start_at <= 1:
+            text = shell("run /bin/ls /disk", 120)
+            if "tc" in text:
+                raise Fail("target volume is not fresh: /disk/tc already exists")
 
         shell("run /bin/mkdir -p /mnt", 120)
         mounted = False
