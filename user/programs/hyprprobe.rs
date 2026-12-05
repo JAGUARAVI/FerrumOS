@@ -24,9 +24,27 @@ fn text(b: &[u8]) -> &str {
     core::str::from_utf8(b).unwrap_or("-")
 }
 
+/// The current record being built.  Every marker (`emit`/`kv`/`print_byte`)
+/// appends here; a newline terminates the record into the report file (and,
+/// for human diagnosis, the console).  Keeping one buffer per record means no
+/// caller can write a record that bypasses the report.
+static mut CUR: [u8; 512] = [0; 512];
+static mut CUR_LEN: usize = 0;
+
+fn cur_put(bytes: &[u8]) {
+    unsafe {
+        for &b in bytes {
+            if CUR_LEN < CUR.len() {
+                CUR[CUR_LEN] = b;
+                CUR_LEN += 1;
+            }
+        }
+    }
+}
+
 fn emit(tag: &str) {
-    write_all(1, b"HYPRPROBE-");
-    write_all(1, tag.as_bytes());
+    cur_put(b"HYPRPROBE-");
+    cur_put(tag.as_bytes());
 }
 
 /// Copy a str into a byte buffer, returning the used length.
@@ -154,10 +172,10 @@ fn field<'a>(line: &'a [u8], key: &str) -> Option<&'a [u8]> {
 }
 
 fn kv(name: &str, value: Option<&[u8]>) {
-    write_all(1, b" ");
-    write_all(1, name.as_bytes());
-    write_all(1, b"=");
-    write_all(1, value.unwrap_or(b"-"));
+    cur_put(b" ");
+    cur_put(name.as_bytes());
+    cur_put(b"=");
+    cur_put(value.unwrap_or(b"-"));
 }
 
 /// Iterate over the lines of a reply.
@@ -265,34 +283,30 @@ fn plain_field<'a>(line: &'a [u8], key: &str) -> Option<&'a [u8]> {
 }
 
 fn flush_object(per: &str, keys: &[&str], fields: &[Option<&[u8]>; 8]) {
-    // Compact one-line records in the report file: the session console is
-    // shared with the compositor and the clients, and the gate's `cat` of the
-    // report can be interleaved too.  A record terminated by ';' is still
-    // parseable when a foreign line lands between records.
-    let mut line = [0u8; 512];
-    let mut n = 0usize;
-    let mut put = |s: &[u8]| {
-        let m = s.len().min(line.len() - n);
-        line[n..n + m].copy_from_slice(&s[..m]);
-        n += m;
-    };
-    put(b"HYPRPROBE-");
-    put(per.as_bytes());
+    emit(per);
     for (j, k) in keys.iter().enumerate().take(fields.len()) {
-        put(b" ");
-        put(k.as_bytes());
-        put(b"=");
-        put(fields[j].unwrap_or(b"-"));
+        kv(k, fields[j]);
     }
-    put(b";\n");
-    // Records go only to the report file: the console is shared with the
-    // compositor and the clients, and a second writer would race the gate's
-    // read.  Only the final OK/FAIL summary is printed.
-    report_line(&line[..n]);
+    print_byte(b'\n');
 }
 
 fn print_byte(b: u8) {
-    write_all(1, &[b]);
+    if b == b'\n' {
+        // End of a record: mirror it to the console and append it to the
+        // report file (which is the gate's only channel).
+        unsafe {
+            write_all(1, &CUR[..CUR_LEN]);
+            write_all(1, b"\n");
+            let mut rec = [0u8; 520];
+            rec[..CUR_LEN].copy_from_slice(&CUR[..CUR_LEN]);
+            rec[CUR_LEN] = b';';
+            rec[CUR_LEN + 1] = b'\n';
+            report_line(&rec[..CUR_LEN + 2]);
+            CUR_LEN = 0;
+        }
+        return;
+    }
+    cur_put(&[b]);
 }
 
 /// Mirror of the report for the gate.  The serial console is shared by the
@@ -441,45 +455,19 @@ fn run(runtime: &str, argv: *const *const u8, argc: usize, first: usize) -> i32 
             return 2;
         }
     };
-    // Build the terminal line once and mirror it, for the same reason as
-    // flush_object.
-    let mut line = [0u8; 256];
-    let mut n = 0usize;
-    let mut put = |b: &[u8]| {
-        let m = b.len().min(line.len() - n);
-        line[n..n + m].copy_from_slice(&b[..m]);
-        n += m;
-    };
     match result {
         Ok(()) => {
-            put(b"HYPRPROBE-OK command=");
-            put(cmd);
-            {
-                let mut digits = [0u8; 20];
-                let mut d = 0usize;
-                let mut v = unsafe { REPORT_LEN };
-                if v == 0 { digits[0] = b'0'; d = 1; }
-                while v > 0 { digits[d] = b'0' + (v % 10) as u8; v /= 10; d += 1; }
-                let mut tag = [0u8; 24];
-                let mut tn = 0usize;
-                for &b in b" report_bytes=" { tag[tn] = b; tn += 1; }
-                while d > 0 { d -= 1; tag[tn] = digits[d]; tn += 1; }
-                put(&tag[..tn]);
-            }
-            put(b"\n");
-            write_all(1, &line[..n]);
-            report_line(&line[..n]);
+            emit("OK");
+            kv("command", Some(cmd));
+            print_byte(b'\n');
             report_flush();
             0
         }
         Err(e) => {
-            put(b"HYPRPROBE-FAIL command=");
-            put(cmd);
-            put(b" reason=");
-            put(e.as_bytes());
-            put(b"\n");
-            write_all(1, &line[..n]);
-            report_line(&line[..n]);
+            emit("FAIL");
+            kv("command", Some(cmd));
+            kv("reason", Some(e.as_bytes()));
+            print_byte(b'\n');
             report_flush();
             1
         }
