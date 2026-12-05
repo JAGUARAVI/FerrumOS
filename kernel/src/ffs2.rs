@@ -699,6 +699,12 @@ fn ffs2_op_name(op: u8) -> &'static str {
         self.batching
     }
 
+    /// The published superblock (group-commit generations included).
+    pub fn superblock(&self) -> Option<ffs2_core::superblock::Superblock> {
+        self.writer.as_ref().map(|w| w.sb)
+    }
+
+
     /// Replace a regular file's contents at offset 0 (VFS `write_file`).
     pub fn replace_file(&mut self, ino: u64, data: &[u8]) -> Result<(), Error> {
         self.with_writer(1, |w, dev| w.replace(dev, ino, data))

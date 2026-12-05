@@ -399,8 +399,8 @@ principal handle. No native handle is ever a raw pointer. `NativeCredV1` is
 `NativeAuditEventV1` 64 B and `NativePeerCredV1` 64 B; all are
 version/size checked.  `104` remains reserved for networking and `105` is the versioned `stat_meta` call; `106`/`107` are the per-task working directory; `108` is the `mmap_info` arena counter and
 `109` is the kernel-mediated `ping` probe.  `110` is the grouped-commit
-filesystem transaction used by `pkg`; `111-127` have no assigned native
-call.
+filesystem transaction used by `pkg` (and reachable from the Linux ABI since
+the multi-ABI fix); `111-127` have no assigned native call.
 
 ## Working directory (106/107)
 
@@ -523,12 +523,20 @@ already returns for an oversized datagram).
 
 ## Grouped-commit filesystem transaction (110)
 
-`SYS_FS_TXN` batches the file mutations of one native task into one durable
+`SYS_FS_TXN` batches the file mutations of one process leader into one durable
 FerrumFS2 superblock publication.  `op = 0` starts the batch (0 on success,
 `EINVAL` if no writable FFS2 data mount exists or another task owns it); `op =
 1` flushes the data and metadata written since the start and publishes the
 next superblock (0 on success, a negative errno on I/O failure).  Any other
-`op` is `EINVAL`, and only a native single-threaded task may call it.
+`op` is `EINVAL`, and only a thread-group leader (`thread == 0`) may own a
+batch.
+
+The call is available to both ABIs.  A Linux-ABI process can group a burst of
+writes (a package install, a browser profile flush) into one generation
+instead of one commit per `write`; `tests/linux/fs_txn_probe.c` proves the
+grouping and every byte from a real Linux-ABI process, and
+`/proc/ffs2stat` exposes the per-mount `sequence` a caller can sample before
+and after the work.
 
 Between the two calls FFS2 keeps every mutation in the writable mount's
 in-memory dirty overlay.  Data blocks are written to the device as the writes

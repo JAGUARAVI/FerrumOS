@@ -397,6 +397,13 @@ def main() -> int:
              "-o", statfsprobe],
             check=True,
         )
+        fs_txn_probe = os.path.join(work, "fstxnprobe")
+        subprocess.run(
+            ["gcc", "-static", "-O2", "-no-pie",
+             os.path.join(ROOT, "tests", "linux", "fs_txn_probe.c"),
+             "-o", fs_txn_probe],
+            check=True,
+        )
         randomprobe = os.path.join(work, "randomprobe")
         subprocess.run(
             ["gcc", "-static", "-O2", "-no-pie",
@@ -621,6 +628,7 @@ def main() -> int:
             (selectprobe, "/bin/selectprobe"),
             (fdprobe, "/bin/fdtable"),
             (unlinkprobe, "/bin/unlinkopen"),
+            (fs_txn_probe, "/bin/fstxnprobe"),
             (randomprobe, "/bin/randomprobe"),
             (statfsprobe, "/bin/statfsprobe"),
             (lockprobe, "/bin/lockprobe"),
@@ -1161,6 +1169,43 @@ def main() -> int:
                         + out_sfs.decode("utf-8", "replace")[-800:])
             if not re.search(rb"linux: pid \d+ exited \(0\)", out_sfs):
                 failures.append("statfs probe did not exit 0")
+
+            # Grouped FFS2 commit from a real Linux-ABI process: begin,
+            # write many files, end, verify every byte and that the work cost
+            # a bounded number of generations (not one per write).
+            q.send("linux /disk/bin/fstxnprobe")
+            out_txn = q.read_until(rb"ferrum:/# ", 300)
+            transcript.append(out_txn)
+            for marker in (b"TXN-BEGIN", b"TXN-WROTE", b"TXN-END",
+                           b"TXN-DURABLE", b"TXN-SECOND", b"TXN-OK"):
+                if marker not in out_txn:
+                    failures.append(
+                        "fs txn probe: " + marker.decode() + " missing; got:\n"
+                        + out_txn.decode("utf-8", "replace")[-1200:])
+            if b"TXN-GROUPED" not in out_txn:
+                failures.append(
+                    "fs txn probe: grouping was not measured; got:\n"
+                    + out_txn.decode("utf-8", "replace")[-1200:])
+            if not re.search(rb"linux: pid \d+ exited \(0\)", out_txn):
+                failures.append("fs txn probe did not exit 0")
+
+            # A batch left open at process exit must be published by the
+            # kernel, and the mount must accept a new one afterwards.
+            q.send("TXN_EXIT_OPEN=1 linux /disk/bin/fstxnprobe")
+            out_open = q.read_until(rb"ferrum:/# ", 300)
+            transcript.append(out_open)
+            if b"TXN-EXIT-OPEN" not in out_open:
+                failures.append(
+                    "fs txn exit-open: marker missing; got:\n"
+                    + out_open.decode("utf-8", "replace")[-1200:])
+            q.send("linux /disk/bin/fstxnprobe")
+            out_after = q.read_until(rb"ferrum:/# ", 300)
+            transcript.append(out_after)
+            if b"TXN-OK" not in out_after:
+                failures.append(
+                    "fs txn after exit-open: mount did not accept a new "
+                    "batch; got:\n"
+                    + out_after.decode("utf-8", "replace")[-1200:])
 
             q.send("linux /disk/bin/randomprobe")
             out_rng = q.read_until(rb"ferrum:/# ", 180)
