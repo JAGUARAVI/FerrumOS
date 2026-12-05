@@ -240,7 +240,7 @@ class Monitor:
 
 def build_qemu_cmd(image: str, serial_path: str, monitor_path: str,
                    qmp_path: str, mode: str, ovmf_vars: str,
-                   with_iommu: bool) -> list[str]:
+                   with_iommu: bool, ssdt: str | None = None) -> list[str]:
     cmd = [
         QEMU,
         "-M", "q35",
@@ -271,6 +271,11 @@ def build_qemu_cmd(image: str, serial_path: str, monitor_path: str,
             "-drive", f"if=pflash,format=raw,readonly=on,file={OVMF_CODE}",
             "-drive", f"if=pflash,format=raw,file={ovmf_vars}",
         ]
+    if ssdt:
+        # A real firmware-published SSDT (thermal zone + battery).  QEMU
+        # loads it with -acpitable, so the kernel's ACPI walker must find it
+        # in the RSDT/XSDT; this is not a host-side mock.
+        cmd += ["-acpitable", f"file={ssdt}"]
     # Boot disk: the shipped hybrid image, IDE like the other gates.
     cmd += ["-drive", f"file={image},format=raw,if=ide"]
 
@@ -312,7 +317,7 @@ def build_qemu_cmd(image: str, serial_path: str, monitor_path: str,
 
 class Boot:
     def __init__(self, image: str, workdir: str, tag: str, mode: str,
-                 with_iommu: bool):
+                 with_iommu: bool, ssdt: str | None = None):
         self.tag = tag
         self.mode = mode
         self.with_iommu = with_iommu
@@ -327,7 +332,7 @@ class Boot:
         self.session_log: list[str] = []
         self.cmd = build_qemu_cmd(image, self.serial_path, self.monitor_path,
                                   self.qmp_path, mode, self.ovmf_vars,
-                                  with_iommu)
+                                  with_iommu, ssdt)
         self.proc = subprocess.Popen(
             self.cmd, stdin=subprocess.DEVNULL, stdout=self.qemu_log,
             stderr=subprocess.STDOUT, start_new_session=True)
@@ -565,14 +570,27 @@ def check_selftest(out: str, failures: list[str], label: str) -> None:
 
 def boot_checks(image: str, workdir: str, mode: str, with_iommu: bool,
                 tag: str, boot_timeout: float, cmd_timeout: float,
-                failures: list[str]) -> None:
-    print(f"== boot {tag} (mode={mode}, iommu={with_iommu})", flush=True)
-    boot = Boot(image, workdir, tag, mode, with_iommu)
+                failures: list[str], ssdt: str | None = None) -> None:
+    print(f"== boot {tag} (mode={mode}, iommu={with_iommu}, ssdt={ssdt is not None})",
+          flush=True)
+    boot = Boot(image, workdir, tag, mode, with_iommu, ssdt)
     try:
         boot_text = boot.wait_for_shell(boot_timeout)
         if PANIC_RE.search(boot_text):
             failures.append(f"{tag}: kernel panic during boot")
         check_platform_report(boot_text, failures, with_iommu, f"{tag} boot")
+        if ssdt is not None:
+            # Firmware-injected SSDT: the thermal zone and battery must be
+            # parsed with their real values, not just "present".
+            expect(r"boot\.acpi\.thermal name=TZ01 kind=fixed temp_c=57",
+                   boot_text, f"{tag}: SSDT thermal", failures)
+            m = re.search(r"boot\.acpi\.battery name=BAT0 unit=mw design=(\d+) "
+                          r"last_full=(\d+) mv=(\d+) present=1", boot_text)
+            if m is None:
+                failures.append(f"{tag}: SSDT battery missing in {boot_text[-600:]!r}")
+            elif (int(m.group(1)), int(m.group(2)), int(m.group(3))) != \
+                    (52000, 48000, 11000):
+                failures.append(f"{tag}: SSDT battery values {m.groups()}")
         # Non-destructive firmware handoff: at the first shell prompt the
         # panel must already show the console (VBE/GOP buffer still live).
         # A kernel that re-initialised the display would be black here.
@@ -661,6 +679,12 @@ def main() -> int:
                         args.boot_timeout, args.cmd_timeout, failures)
             boot_checks(image, workdir, mode, False, f"{mode}-noiommu",
                         args.boot_timeout, args.cmd_timeout, failures)
+            # One boot per mode injects the SSDT fixture through firmware.
+            ssdt_path = os.path.join(ROOT, "tests/platform/thermal_battery.aml")
+            if os.path.exists(ssdt_path):
+                boot_checks(image, workdir, mode, True, f"{mode}-ssdt",
+                            args.boot_timeout, args.cmd_timeout, failures,
+                            ssdt=ssdt_path)
     finally:
         if args.keep:
             print(f"workdir kept: {workdir}")

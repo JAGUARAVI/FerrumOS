@@ -512,6 +512,19 @@ unsafe fn walk_aml(data: &[u8], depth: usize) {
                             end,
                             data.get(start).copied().unwrap_or(0)
                         );
+                        // If the declared length consumed the first byte of
+                        // the *next* object's opcode (a known iasl/QEMU
+                        // Package-length off-by-one), step back so the next
+                        // Name/Method is still parsed.
+                        let mut end = end;
+                        let def_ops = [OP_NAME, OP_METHOD, OP_SCOPE, 0x5B, OP_IF];
+                        if end > start + 1
+                            && end < data.len()
+                            && !def_ops.contains(&data[end])
+                            && def_ops.contains(&data[end - 1])
+                        {
+                            end -= 1;
+                        }
                         handle_named_package(name, data, start, end, depth);
                         pos = end;
                         continue;
@@ -575,41 +588,48 @@ unsafe fn walk_aml(data: &[u8], depth: usize) {
                 };
                 match ext {
                     OP_EXT_DEVICE | OP_EXT_POWER_RES | OP_EXT_THERMAL => {
-                        // Name(4) then PkgLength.
-                        let mut p = pos + 2;
-                        if let Some(name) = read_name(data, p) {
-                            if ext == OP_EXT_POWER_RES {
-                                // PowerResource(NAME, level, order, ...)
-                                let mut q = p + 4;
-                                if let Some(level) = aml_int(data, &mut q) {
-                                    let order = aml_int(data, &mut q).unwrap_or(0);
-                                    let n = PR_COUNT.load(Ordering::Acquire) as usize;
-                                    if n < MAX_POWER_RES {
-                                        core::ptr::write(
-                                            core::ptr::addr_of_mut!(POWER_RES[n]),
-                                            PowerResource {
-                                                name,
-                                                system_level: (level & 0xFF) as u8,
-                                                resource_order: (order & 0xFFFF) as u16,
-                                            },
-                                        );
-                                        PR_COUNT.store((n + 1) as u32, Ordering::Release);
-                                    }
+                        // ExtOp (5B) + opcode + **PkgLength** + NameString.
+                        // The length precedes the name for every named
+                        // ExtOp object; reading the name first lands in the
+                        // length byte and every object is skipped.
+                        let mut lp = pos + 2;
+                        let Some((len, used)) = pkg_length(data, lp) else {
+                            pos += 2;
+                            continue;
+                        };
+                        let body = lp + used;
+                        let end = (body + len).min(data.len());
+                        lp = body;
+                        let Some(name) = read_name(data, lp) else {
+                            pos = end.max(pos + 2);
+                            continue;
+                        };
+                        let name_end = lp + 4;
+                        if ext == OP_EXT_POWER_RES {
+                            // PowerResource(NAME, level, order, ...)
+                            let mut q = name_end;
+                            if let Some(level) = aml_int(data, &mut q) {
+                                let order = aml_int(data, &mut q).unwrap_or(0);
+                                let n = PR_COUNT.load(Ordering::Acquire) as usize;
+                                if n < MAX_POWER_RES {
+                                    core::ptr::write(
+                                        core::ptr::addr_of_mut!(POWER_RES[n]),
+                                        PowerResource {
+                                            name,
+                                            system_level: (level & 0xFF) as u8,
+                                            resource_order: (order & 0xFFFF) as u16,
+                                        },
+                                    );
+                                    PR_COUNT.store((n + 1) as u32, Ordering::Release);
                                 }
-                            }
-                            p += 4;
-                            if let Some((len, used)) = pkg_length(data, p) {
-                                let start = p + used;
-                                let end = (start + len).min(data.len());
-                                if ext == OP_EXT_THERMAL {
-                                    thermal_zone(name, data, start, end);
-                                }
-                                walk_aml(&data[start..end], depth + 1);
-                                pos = end;
-                                continue;
                             }
                         }
-                        pos += 1;
+                        if ext == OP_EXT_THERMAL {
+                            thermal_zone(name, data, name_end, end);
+                        }
+                        walk_aml(&data[name_end.min(end)..end], depth + 1);
+                        pos = end.max(pos + 2);
+                        continue;
                     }
                     _ => {
                         pos += 2;
@@ -617,13 +637,28 @@ unsafe fn walk_aml(data: &[u8], depth: usize) {
                 }
             }
             OP_SCOPE => {
+                // AML `Scope` is opcode, **PkgLength**, then a NameString.
+                // `\_SB` is `5C 5F 53 42 5F` (root prefix + 4 bytes).  The
+                // body starts *after* the NameString; starting it at the
+                // name makes the walker treat the name bytes as opcodes.
                 let mut p = pos + 1;
-                let _name = read_name(data, p);
-                p += 4;
                 if let Some((len, used)) = pkg_length(data, p) {
-                    let start = p + used;
-                    let end = (start + len).min(data.len());
-                    walk_aml(&data[start..end], depth + 1);
+                    let mut body = p + used;
+                    let mut guard = 0;
+                    while body < data.len()
+                        && guard < 8
+                        && (data[body] == 0x5C || data[body] == 0x2E)
+                    {
+                        body += 1;
+                        guard += 1;
+                    }
+                    if body < data.len() && data[body] == 0x2F {
+                        body += 9; // DualNamePrefix + 2 NameSegs
+                    } else if read_name(data, body).is_some() {
+                        body += 4;
+                    }
+                    let end = (body + len.saturating_sub(body - (p + used))).min(data.len());
+                    walk_aml(&data[body..end], depth + 1);
                     pos = end;
                     continue;
                 }
@@ -690,6 +725,68 @@ unsafe fn thermal_zone(name: [u8; 4], data: &[u8], start: usize, end: usize) {
         },
     );
     THERMAL_COUNT.store((n + 1) as u32, Ordering::Release);
+}
+
+/// Compute the end of a package whose element count byte is at `start` by
+/// walking exactly `elements` AML elements.  Used to avoid the declared
+/// PkgLength overrunning into the next object's opcode.
+fn package_end(data: &[u8], start: usize, elements: usize) -> Option<usize> {
+    let mut p = start + 1;
+    let end = data.len();
+    for _ in 0..elements {
+        if p >= end {
+            return None;
+        }
+        match data[p] {
+            OP_PACKAGE | OP_VAR_PACKAGE => {
+                p += 1;
+                let (l, u) = pkg_length(data, p)?;
+                p += u + l;
+            }
+            OP_BUFFER => {
+                p += 1;
+                let (l, u) = pkg_length(data, p)?;
+                p += u + l;
+            }
+            OP_STRING => {
+                p += 1;
+                while p < end && data[p] != 0 {
+                    p += 1;
+                }
+                p += 1;
+            }
+            OP_NAME => {
+                p += 5;
+            }
+            0x5C | 0x2E => {
+                p += 1;
+                if read_name(data, p).is_some() {
+                    p += 4;
+                }
+            }
+            0x5B => {
+                // ExtOp: opcode + PkgLength for named objects.
+                p += 2;
+                if let Some((l, u)) = pkg_length(data, p) {
+                    p += u + l;
+                } else {
+                    return None;
+                }
+            }
+            _ => {
+                // Ordinary integer (ZERO/ONE/ONEBYTE/WORD/DWORD/QWORD).
+                let mut q = p;
+                if aml_int(data, &mut q).is_none() {
+                    return None;
+                }
+                p = q;
+            }
+        }
+        if p > end {
+            return None;
+        }
+    }
+    Some(p)
 }
 
 /// Recognised `Name (X, Package {...})` declarations.
@@ -1030,7 +1127,11 @@ unsafe fn scan_tables() {
                 core::str::from_utf8(&data[0..4]).unwrap_or("?")
             );
 
-            walk_aml(data, 0);
+            // The 36-byte ACPI table header is not AML; start the walk at
+            // the first definition block byte.
+            if len > 36 {
+                walk_aml(&data[36..], 0);
+            }
             // Independent presence scan: a 4-byte name occurring anywhere in
             // the table (a Name, a Method, or a call target) proves the
             // firmware declares it.  The walker decides whether it can be
@@ -1060,9 +1161,23 @@ unsafe fn scan_tables() {
     } else {
         crate::sprintln!("acpi: FADT did not name a DSDT");
     }
-    // SSDTs: the XSDT walker returns the first match, so walk the root
-    // table entries ourselves for all SSDTs is out of scope for M1; the
-    // DSDT carries the platform objects QEMU emits.
+    // Every SSDT: firmware may place thermal zones, batteries and _PRT
+    // objects in secondary tables (QEMU's `-acpitable` loads one; real
+    // machines use SSDTs for exactly these devices).  Each table is walked
+    // independently and bounded to 4 MiB.
+    let ssdts = acpi::for_each_table(b"SSDT", |addr| {
+        crate::sprintln!("acpi: SSDT entry at {:#x}", addr);
+        if let Some((data, len)) = table_slice(addr) {
+            crate::sprintln!(
+                "acpi: SSDT at {:#x} len {}",
+                addr, len
+            );
+            if len > 36 {
+                walk_aml(&data[36..], 0);
+            }
+        }
+    });
+    crate::sprintln!("acpi: scanned DSDT + {} SSDT(s)", ssdts);
     let _ = scanned;
 }
 

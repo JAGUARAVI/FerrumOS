@@ -182,6 +182,68 @@ pub unsafe fn find_table_phys(signature: &[u8; 4]) -> Option<u64> {
     find_table(RSDP_ADDR, signature)
 }
 
+/// Walk the XSDT/RSDT and call `f` for every table whose signature matches.
+/// Used by the ACPI platform layer to scan *all* SSDTs, not just the first.
+/// The callback runs with the table physical address; it must validate the
+/// table itself.  Returns the number visited.
+pub unsafe fn for_each_table(signature: &[u8; 4], mut f: impl FnMut(u64)) -> usize {
+    let mut n = 0usize;
+    if RSDP_ADDR == 0 {
+        return 0;
+    }
+    let p = vmm::phys_to_virt(RSDP_ADDR) as *const u8;
+    let revision = *p.add(15);
+    let rsdt = core::ptr::read_unaligned(p.add(16) as *const u32) as u64;
+    let mut roots: [u64; 2] = [0; 2];
+    let mut count = 0usize;
+    if revision >= 2 {
+        let xsdt = core::ptr::read_unaligned(p.add(24) as *const u64);
+        if xsdt != 0 {
+            roots[count] = xsdt;
+            count += 1;
+        }
+    }
+    if rsdt != 0 && count < 2 {
+        roots[count] = rsdt;
+        count += 1;
+    }
+    for &root in roots[..count].iter() {
+        if root == 0 || root.checked_add(36).map_or(true, |e| e > vmm::PHYS_MAX) {
+            continue;
+        }
+        let hdr = vmm::phys_to_virt(root) as *const u8;
+        let length = core::ptr::read_unaligned(hdr.add(4) as *const u32) as usize;
+        if length < 36 || length > 1024 * 1024 || !extent_ok(root, length) {
+            continue;
+        }
+        let entry_size = if &core::slice::from_raw_parts(hdr, 4)[..] == b"XSDT" {
+            8
+        } else {
+            4
+        };
+        let table = core::slice::from_raw_parts(hdr, length);
+        if !checksum(table) {
+            continue;
+        }
+        let mut off = 36usize;
+        while off + entry_size <= length {
+            let entry = if entry_size == 8 {
+                core::ptr::read_unaligned(hdr.add(off) as *const u64)
+            } else {
+                core::ptr::read_unaligned(hdr.add(off) as *const u32) as u64
+            };
+            if let Some((t, _)) = table_at(entry) {
+                if &t[0..4] == signature {
+                    f(entry);
+                    n += 1;
+                }
+            }
+            off += entry_size;
+        }
+    }
+    n
+}
+
 unsafe fn find_table(rsdp: u64, signature: &[u8; 4]) -> Option<u64> {
     if rsdp == 0 || rsdp.checked_add(36).map_or(true, |e| e > vmm::PHYS_MAX) {
         return None;
