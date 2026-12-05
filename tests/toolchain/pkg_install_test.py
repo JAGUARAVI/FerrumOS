@@ -146,6 +146,20 @@ def partition_fs(raw_img: str, out_img: str) -> None:
                 dst.seek(len(chunk), 1)
 
 
+def package_order() -> list[str]:
+    """The install closure, in install-order.txt order."""
+    if not os.path.exists(os.path.join(REPO, "install-order.txt")):
+        raise Fail(f"{REPO} has no install-order.txt; run make toolchain-pkg")
+    with open(os.path.join(REPO, "install-order.txt")) as fh:
+        pkgs = [line.strip() for line in fh if line.strip()]
+    if not pkgs:
+        raise Fail(f"{REPO} has an empty install-order.txt")
+    for name in pkgs:
+        if not os.path.exists(os.path.join(REPO, name)):
+            raise Fail(f"missing package {name}; run make toolchain-pkg")
+    return pkgs
+
+
 def build_images() -> list[str]:
     if not os.path.exists(BOOT):
         raise Fail(f"missing {BOOT}; run tools/toolchain/build_image.py")
@@ -260,7 +274,8 @@ def host_checks(work: str) -> list[str]:
     return checks
 
 
-def run_gate(pkgs: list[str], mem: int, timeout: float, work: str) -> None:
+def run_gate(pkgs: list[str], mem: int, timeout: float, work: str,
+             start_at: int = 1) -> None:
     d = tempfile.mkdtemp(prefix="ferrum-toolchain-pkg-", dir=work)
     serial_path = os.path.join(d, "serial.sock")
     cmd = [
@@ -339,6 +354,8 @@ def run_gate(pkgs: list[str], mem: int, timeout: float, work: str) -> None:
             raise Fail("could not mount the package repository volume")
 
         for i, name in enumerate(pkgs, 1):
+            if i < start_at:
+                continue
             print(f">>> install {i}/{len(pkgs)}: {name}", flush=True)
             t0 = time.monotonic()
             # One package is a single guest command.  A 49-130 MiB payload is
@@ -411,15 +428,25 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--mem", type=int, default=4096)
     ap.add_argument("--timeout", type=float, default=3600.0)
     ap.add_argument("--keep", action="store_true")
+    ap.add_argument("--reuse-target", action="store_true",
+                    help="install into the existing target image instead of "
+                         "rebuilding empty volumes")
+    ap.add_argument("--start", type=int, default=1,
+                    help="resume at package N (1-based) with --reuse-target")
+    ap.add_argument("--skip-host-checks", action="store_true",
+                    help="do not extract and inspect guest ELF artifacts")
     a = ap.parse_args(argv[1:])
     work = tempfile.mkdtemp(prefix="ferrum-toolchain-pkg-run-",
                             dir=os.environ.get("TEST_TMPDIR") or "/tmp")
     try:
-        pkgs = build_images()
-        run_gate(pkgs, a.mem, a.timeout, work)
-        checks = host_checks(work)
-        for c in checks:
-            print(f"pkg: host artifact check: {c}", flush=True)
+        pkgs = package_order()
+        if not a.reuse_target:
+            build_images()
+        run_gate(pkgs, a.mem, a.timeout, work, a.start)
+        if not a.skip_host_checks:
+            checks = host_checks(work)
+            for c in checks:
+                print(f"pkg: host artifact check: {c}", flush=True)
     except Fail as exc:
         print(f"PKG-INSTALL: FAIL: {exc}", flush=True)
         return 1
