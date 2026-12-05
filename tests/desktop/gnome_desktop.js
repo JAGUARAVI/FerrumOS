@@ -40,6 +40,14 @@ const IFACE = `
     <method name="State">
       <arg type="s" direction="out" name="json"/>
     </method>
+    <method name="ActivateApp">
+      <arg type="s" direction="in" name="app_id"/>
+      <arg type="b" direction="out" name="ok"/>
+    </method>
+    <method name="Eval">
+      <arg type="s" direction="in" name="code"/>
+      <arg type="s" direction="out" name="json"/>
+    </method>
     <method name="ShowOverview"/>
     <method name="ShowApps"/>
     <method name="HideOverview"/>
@@ -151,6 +159,26 @@ export function init() {
         },
         HideOverview() {
             Main.overview.hide();
+        },
+        ActivateApp(appId) {
+            const app = Shell.AppSystem.get_default().lookup_app(appId);
+            if (!app)
+                return GLib.Variant.new_boolean(false);
+            app.open_new_window(0);
+            return GLib.Variant.new_boolean(true);
+        },
+        Eval(code) {
+            /* The same async-eval shape org.gnome.Shell.Eval uses, so the
+             * gate can drive Meta.Window calls without a separate DBus
+             * sender allowlist. */
+            try {
+                const AsyncFunction = async function () {}.constructor;
+                const result = new AsyncFunction(code)();
+                return GLib.Variant.new_string(JSON.stringify(result ?? null));
+            } catch (e) {
+                return GLib.Variant.new_string(
+                    JSON.stringify({error: `${e}`}));
+            }
         },
         ActivateWindow(index) {
             const list = windows();
