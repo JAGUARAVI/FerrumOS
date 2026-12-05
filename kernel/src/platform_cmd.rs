@@ -37,7 +37,12 @@ pub fn msix_shell(args: &[&str]) {
     match args.first().copied().unwrap_or("info") {
         "storm" => {
             let n = args.get(1).and_then(|s| parse_u32(s)).unwrap_or(64);
-            storm(n);
+            let burst = args.get(2).map(|s| *s == "burst").unwrap_or(false);
+            storm(n, burst);
+        }
+        "storm-burst" => {
+            let n = args.get(1).and_then(|s| parse_u32(s)).unwrap_or(256);
+            storm(n, true);
         }
         "affinity" => {
             let cpu = args.get(1).and_then(|s| parse_u32(s)).unwrap_or(1) as usize;
@@ -120,7 +125,7 @@ fn enable_bus_master(p: &Probe) {
     crate::pci::set_command(&p.dev, cmd);
 }
 
-fn storm(n: u32) {
+fn storm(n: u32, burst: bool) {
     let Some(p) = (unsafe { probe_edu() }) else {
         let found = msix::find_edu().is_some();
         let caps = msix::find_edu().map(|d| crate::msi::probe(&d));
@@ -134,7 +139,11 @@ fn storm(n: u32) {
     };
     let r = if arm(&p, p.dest).is_ok() {
         enable_bus_master(&p);
-        unsafe { msix::storm_edu(p.bar, p.vector, n) }
+        if burst {
+            unsafe { msix::storm_edu_burst(p.bar, p.vector, n) }
+        } else {
+            unsafe { msix::storm_edu(p.bar, p.vector, n) }
+        }
     } else {
         msix::StormResult {
             vector: p.vector,

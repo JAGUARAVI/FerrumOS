@@ -1325,12 +1325,17 @@ pub fn report() {
                 let gsts = reg32(&u, VTD_REG_GSTS);
                 let fsts = reg32(&u, VTD_REG_FSTS);
                 crate::sprintln!(
-                    "boot.iommu.vtd gsts={:#x} irta={:#x} intremap={} fsts={:#x} faults={}",
+                    "boot.iommu.vtd gsts={:#x} irta={:#x} intremap={} fsts={:#x} faults={} ecap_ir={} ecap_eim={} ecap_qis={} ecap_pasid={} ecap_smts={}",
                     gsts,
                     irta,
                     if irta & 1 != 0 { 1 } else { 0 },
                     fsts,
-                    pending_faults(0)
+                    pending_faults(0),
+                    (u.ecap >> 3) & 1,
+                    (u.ecap >> 4) & 1,
+                    (u.ecap >> 1) & 1,
+                    (u.ecap >> 12) & 1,
+                    (u.ecap >> 27) & 1
                 );
             }
         }

@@ -256,11 +256,13 @@ def build_qemu_cmd(image: str, serial_path: str, monitor_path: str,
         "-nic", "none",
     ]
     if with_iommu:
-        # `caching-mode=on` is what device assignment needs; translation is
-        # on by default.  `intremap=off` keeps the compatibility MSI format
-        # that this kernel still uses, so the IOMMU does not need an
-        # interrupt-remapping table before the first device interrupt.
-        cmd += ["-device", "intel-iommu,intremap=off,caching-mode=on"]
+        # `caching-mode=on` is what device assignment needs.  Interrupt
+        # remapping is left at QEMU's default (`auto`, which enables it when
+        # the machine has an IOAPIC) so the guest can report the real IR/EIM
+        # capability.  The kernel keeps MSI in compatibility format (address
+        # 0xFEE....) and reports whether firmware left IR enabled; it never
+        # writes an IRT itself.
+        cmd += ["-device", "intel-iommu,caching-mode=on"]
     if mode == "uefi":
         if not os.path.exists(OVMF_CODE) or not os.path.exists(OVMF_VARS):
             raise TestError("OVMF firmware not found (install ovmf/edk2-ovmf)")
@@ -574,6 +576,20 @@ def boot_checks(image: str, workdir: str, mode: str, with_iommu: bool,
                    out, f"{tag}: iommu command", failures)
             storm = boot.run(f"msix storm {STORM_COUNT}", cmd_timeout)
             check_storm(storm, failures, tag)
+            # Stress gate: a burst of 256 with no pacing.  Edge-triggered MSI
+            # must still deliver every message; a shortfall is reported.
+            burst = boot.run("msix storm-burst 256", cmd_timeout * 2)
+            bm = re.search(r"MSIX-STORM-RESULT sent=256 delivered=(\d+) "
+                           r"lost=(\d+) dup=(\d+)", burst)
+            if bm is None:
+                failures.append(f"{tag}: burst result missing")
+            else:
+                delivered = int(bm.group(1))
+                lost = int(bm.group(2))
+                print(f"   burst delivered={delivered} lost={lost}", flush=True)
+                if lost > 0 or delivered > 256:
+                    failures.append(
+                        f"{tag}: burst lost {lost} of 256 (delivered {delivered})")
             aff = boot.run("msix affinity 1", cmd_timeout)
             check_affinity(aff, failures, tag)
             st = boot.run("iommu selftest", cmd_timeout * 2)

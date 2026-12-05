@@ -254,6 +254,66 @@ pub unsafe fn storm_edu(edu_base: u64, vector: u8, n: u32) -> StormResult {
     }
 }
 
+/// Burst variant: write all `n` IRQ-raise values with no pacing, then wait
+/// for delivery.  A coalesced APIC IRR would report fewer delivered than
+/// injected; that is a real finding the caller must see, not something to
+/// paper over.  Real MSI from a device is edge-triggered and is not
+/// coalesced, so `storm_edu` (paced) is the correctness gate and this is the
+/// stress gate.
+pub unsafe fn storm_edu_burst(edu_base: u64, vector: u8, n: u32) -> StormResult {
+    let n = n.min(MAX_STORM);
+    if STORM_ACTIVE.swap(true, Ordering::AcqRel) {
+        return StormResult {
+            vector,
+            injected: 0,
+            delivered: 0,
+            lost: n,
+            duplicate: 0,
+        };
+    }
+    let before = irq::count(vector);
+    let _ = mmio_read32(edu_base, EDU_REG_IRQ_STATUS);
+    let mut sent = 0u32;
+    while sent < n {
+        mmio_write32(edu_base, EDU_REG_IRQ_RAISE, EDU_FACT_IRQ);
+        sent += 1;
+    }
+    let deadline_ticks = crate::pit::ticks().saturating_add(4000);
+    let mut after = irq::count(vector);
+    while after.wrapping_sub(before) < sent as u64 && crate::pit::ticks() < deadline_ticks {
+        core::hint::spin_loop();
+        after = irq::count(vector);
+    }
+    // Let any in-flight notification land before the final count.
+    let settle = crate::pit::ticks().saturating_add(50);
+    while crate::pit::ticks() < settle {
+        core::hint::spin_loop();
+    }
+    after = irq::count(vector);
+    let _ = mmio_read32(edu_base, EDU_REG_IRQ_STATUS);
+    STORM_ACTIVE.store(false, Ordering::Release);
+    let delivered = after.wrapping_sub(before);
+    let lost = if delivered < sent as u64 {
+        sent - delivered as u32
+    } else {
+        0
+    };
+    let duplicate = if delivered > sent as u64 {
+        (delivered - sent as u64) as u32
+    } else {
+        0
+    };
+    LAST_INJECTED.store(sent, Ordering::Release);
+    LAST_DELIVERED.store(delivered, Ordering::Release);
+    StormResult {
+        vector,
+        injected: sent,
+        delivered,
+        lost,
+        duplicate,
+    }
+}
+
 pub fn last_storm() -> (u32, u64) {
     (
         LAST_INJECTED.load(Ordering::Acquire),
