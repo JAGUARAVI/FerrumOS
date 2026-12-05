@@ -202,9 +202,10 @@ fn json_objects(runtime: &str, request: &str, per: &str, keys: &[&str], out: &mu
         // The object's closing brace ends the element.  `j/activewindow`
         // returns "{}" for no window, which is handled by `any` staying
         // false.
+        // Hyprland separates elements with a trailing comma: the closing
+        // line is "}}," (client/workspace) or "}" (a single active window).
         let trimmed = line.trim_ascii_end();
-        let closes = trimmed.ends_with(b"},") || trimmed == b"}" ||
-            trimmed.ends_with(b"}");
+        let closes = trimmed.ends_with(b"}") || trimmed.ends_with(b"},");
         if closes && any {
             emit(per);
             for (i, k) in keys.iter().enumerate().take(fields.len()) {
