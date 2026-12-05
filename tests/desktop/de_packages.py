@@ -408,7 +408,10 @@ def package_sddm(out: str, stage_root: str) -> str:
               "etc/pam.d/ferrum-sddm")
     # The display-manager boot flag.  Installing SDDM selects it; a machine
     # can still boot to the serial recovery console by removing the file.
-    flag_dir = os.path.join(stage, "etc/ferrum")
+    # `shell.rs` checks `/disk/etc/sddm.enabled`, so the flag must be
+    # `/etc/sddm.enabled` (relative to the `/disk` root).  `/etc/ferrum/`
+    # holds dhcp/settings state, not boot selectors.
+    flag_dir = os.path.join(stage, "etc")
     os.makedirs(flag_dir, exist_ok=True)
     with open(os.path.join(flag_dir, "sddm.enabled"), "w", encoding="ascii") as f:
         f.write("1\n")
@@ -437,7 +440,7 @@ def package_gdm(out: str, stage_root: str) -> str:
     copy_into(stage, os.path.join(ROOT, "system/gdm/gdm.conf"), "etc/gdm/gdm.conf")
     copy_into(stage, os.path.join(ROOT, "tests/pam/pam.d/gdm-password"),
               "etc/pam.d/gdm-password")
-    flag_dir = os.path.join(stage, "etc/ferrum")
+    flag_dir = os.path.join(stage, "etc")
     os.makedirs(flag_dir, exist_ok=True)
     with open(os.path.join(flag_dir, "gdm.enabled"), "w", encoding="ascii") as f:
         f.write("1\n")

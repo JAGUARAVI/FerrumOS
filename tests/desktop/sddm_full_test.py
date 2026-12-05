@@ -314,10 +314,19 @@ def make_image(work: str) -> str:
          "/usr/share/sddm/themes/ferrum-breeze/metadata.desktop"),
     ]
     files += package_files(work)
-    flag = os.path.join(work, "sddm.enabled")
-    with open(flag, "w", encoding="ascii") as f:
-        f.write("1\n")
-    files.append((flag, "/etc/sddm.enabled"))
+    # The autostart flag must come from the package, not a hand-written copy:
+    # a package that installs it somewhere the kernel does not check is a
+    # product bug (this gate found one at `/etc/ferrum/sddm.enabled`).
+    root = os.path.join(work, "sddm-pkg")
+    packed = [guest for _, guest in
+              sddm_test.extract_fpkg(os.path.join(PACKAGES,
+                                                 "ferrum-sddm-0.1.1-x86_64.fpkg"),
+                                     root)]
+    if "/etc/sddm.enabled" not in packed:
+        raise w.Fail("ferrum-sddm does not install /etc/sddm.enabled "
+                     "(kernel/src/shell.rs checks that path): " + repr(packed))
+    files.append((os.path.join(root, "etc", "sddm.enabled"),
+                  "/etc/sddm.enabled"))
 
     list_path = os.path.join(work, "puts.txt")
     with open(list_path, "w", encoding="utf-8") as f:
