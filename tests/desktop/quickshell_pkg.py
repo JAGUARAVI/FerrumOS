@@ -92,9 +92,6 @@ QT_MIN_LIBS = [
     "libQt6QuickDialogs2QuickImpl.so.6",
     "libQt6QuickDialogs2Utils.so.6",
     "libQt6QuickEffects.so.6",
-    "libQt6QuickParticles.so.6",
-    "libQt6QuickVectorImage.so.6",
-    "libQt6QuickTimeline.so.6",
     "libQt6QmlMeta.so.6",
     "libQt6QmlModels.so.6",
     "libQt6QmlWorkerScript.so.6",
@@ -109,7 +106,6 @@ QT_MIN_LIBS = [
     "libQt6Core5Compat.so.6",
     "libQt6Positioning.so.6",
     "libQt6PositioningQuick.so.6",
-    "libQt6Multimedia.so.6",
 ]
 
 # QML modules kept from the Qt importer tree.  Everything else (Qt3D, WebEngine,
@@ -142,8 +138,6 @@ QT_QML_REQUIRED = [
     "QtQuick/Effects",
     "QtQuick/Particles",
     "QtQuick/VectorImage",
-    "QtQuick/Timeline",
-    "QtQuick/Dialogs",
     "Qt5Compat/GraphicalEffects",
     "QtPositioning",
     "QtQml",
@@ -293,11 +287,14 @@ def stage_qt_runtime(tree: str) -> None:
             if not os.path.isfile(p) or ".so" not in entry:
                 continue
             collect_runtime(p)
-    # qt.conf tells Qt where plugins/qml live relative to the library dir;
-    # without it the plugin path is the host-absolute build prefix.
-    with open(os.path.join(tree, "lib", "qt6", "qt.conf"), "w",
-              encoding="utf-8") as f:
-        f.write("[Paths]\nPrefix=..\nPlugins=plugins\nQml=qml\n")
+    # qt.conf is looked up next to the QtCore library; the packaged libraries
+    # are at /disk/lib and the plugin/importer trees under /disk/lib/qt6.
+    # The launcher also exports QT_PLUGIN_PATH/QML_IMPORT_PATH explicitly so a
+    # missing qt.conf cannot silently fall back to the host build prefix.
+    os.makedirs(os.path.join(tree, "lib", "qt6"), exist_ok=True)
+    with open(os.path.join(tree, "lib", "qt.conf"), "w", encoding="utf-8") as f:
+        f.write("[Paths]\nPrefix=/disk\nPlugins=lib/qt6/plugins\n"
+                "Qml=lib/qt6/qml\nImports=lib/qt6/qml\n")
 
 
 def stage_qt_qml(tree: str) -> None:
@@ -310,6 +307,24 @@ def stage_qt_qml(tree: str) -> None:
             fail(f"missing Qt QML module {rel} under {qml_root}; "
                  "install the qtshadertools/qt5compat/qtpositioning modules")
         copy_into(tree, src, "lib/qt6/qml/" + rel)
+    # The .fpkg path grammar is [A-Za-z0-9._+/-]; Qt's FluentWinUI3 and
+    # designer style assets use `@2x`/`@3x` scale suffixes.  They are cosmetic
+    # raster chrome for the non-default waffle panel family and for Designer
+    # previews, so they are omitted and counted rather than renamed (renaming
+    # breaks Qt's scale-variant lookup convention).
+    dropped = 0
+    for dirpath, dirnames, filenames in os.walk(os.path.join(tree, "lib/qt6/qml")):
+        for name in dirnames + filenames:
+            if "@" not in name:
+                continue
+            p = os.path.join(dirpath, name)
+            if os.path.isdir(p):
+                shutil.rmtree(p)
+                dirnames.remove(name)
+            else:
+                os.unlink(p)
+            dropped += 1
+    out(f"  qt-qml: omitted {dropped} @-suffixed style assets (path grammar)")
     for rel in QT_QML_REQUIRED:
         p = os.path.join(tree, "lib/qt6/qml", rel, "qmldir")
         if not os.path.exists(p):
@@ -320,10 +335,18 @@ def stage_qt_qml(tree: str) -> None:
 # QuickShell binary + QML modules
 # ---------------------------------------------------------------------------
 
-def stage_quickshell(tree: str) -> None:
+def qs_binary() -> str:
     exe = os.path.join(QS_BUILD, "src", "quickshell")
     if not os.path.exists(exe):
         fail(f"missing {exe}; run tests/desktop/quickshell/build.sh")
+    return exe
+
+
+def stage_quickshell(tree: str) -> None:
+    exe = qs_binary()
+    # The binary's whole DT_NEEDED closure (Qt plus jemalloc, PipeWire, PAM,
+    # Polkit, libgbm, wayland-client, xkbcommon, ...) is part of the Qt
+    # runtime packages; collect it before those packages are emitted.
     collect_runtime(exe)
     copy_into(tree, exe, "bin/quickshell")
     mods = os.path.join(QS_BUILD, "qml_modules")
@@ -372,31 +395,49 @@ def stage_end4(tree: str) -> None:
 # Package assembly
 # ---------------------------------------------------------------------------
 
+def is_qt_runtime(rel: str) -> bool:
+    base = os.path.basename(rel)
+    return (base.startswith("libQt6") or base.startswith("libicu")
+            or base == "ld-linux-x86-64.so.2")
+
+
 def package_qt_runtime(out_dir: str, stage_root: str) -> list[str]:
+    """Emit the Qt libraries and the non-Qt shared closure.
+
+    The Qt package keeps the Qt/ICU tree; the second package carries the
+    system libraries QuickShell and Qt dlopen/link against (jemalloc,
+    PipeWire, PAM, Polkit, libgbm, wayland/xkb/xcb, glib, ...).  Both are
+    required at runtime, and splitting them keeps each entry and total
+    inside the `.fpkg` v2 bounds.
+    """
     items = sorted(RUNTIME.items())
     if not items:
         fail("Qt runtime closure is empty")
-    chunks: list[list[tuple[str, str]]] = [[], []]
-    total = [0, 0]
+    groups: dict[str, list[tuple[str, str]]] = {"qt": [], "system": []}
     for rel, src in items:
-        size = os.path.getsize(src)
-        idx = 0 if total[0] + size < 200 * 1024 * 1024 else 1
-        chunks[idx].append((rel, src))
-        total[idx] += size
+        groups["qt" if is_qt_runtime(rel) else "system"].append((rel, src))
     names: list[str] = []
-    for i, chunk in enumerate(chunks, 1):
-        if not chunk:
+    for suffix, group in (("qt6-runtime", groups["qt"]),
+                          ("system-runtime", groups["system"])):
+        if not group:
             continue
-        name = f"ferrum-qt6-runtime-{i}"
+        name = f"ferrum-{suffix}"
+        version = "6.9.3" if suffix.startswith("qt6") else "1.0.0"
         stage = make_stage(stage_root, name)
-        for rel, src in chunk:
+        total = 0
+        for rel, src in group:
             copy_into(stage, src, rel)
-        write_manifest(stage, name, "6.9.3",
-                       f"FerrumOS Qt 6.9.3 runtime closure {i} "
-                       "(Core/Gui/Qml/Quick/Wayland/DBus/Network/Svg/"
-                       "ShaderTools)")
+            total += os.path.getsize(src)
+        desc = ("FerrumOS Qt 6.9.3 runtime closure (Core/Gui/Qml/Quick/"
+                "Wayland/DBus/Network/Svg/ShaderTools/ICU)"
+                if suffix.startswith("qt6") else
+                "Native shared-library closure the Qt/QuickShell runtime "
+                "links and dlopens (jemalloc, PipeWire, PAM, Polkit, "
+                "libgbm, wayland, xkb, xcb, glib)")
+        write_manifest(stage, name, version, desc)
+        out(f"  {name}: {len(group)} files, {total // (1024 * 1024)} MiB")
         names.append(name)
-        emit(out_dir, stage, name, "6.9.3")
+        emit(out_dir, stage, name, version)
     return names
 
 
@@ -411,6 +452,8 @@ def build_packages(out_dir: str, stage_root: str) -> list[str]:
 
     qt_stage = make_stage(stage_root, "ferrum-qt6-runtime")
     stage_qt_runtime(qt_stage)
+    qs_stage = make_stage(stage_root, "ferrum-quickshell")
+    stage_quickshell(qs_stage)
     shutil.rmtree(qt_stage)
     qt_names = package_qt_runtime(out_dir, stage_root)
 
@@ -422,8 +465,6 @@ def build_packages(out_dir: str, stage_root: str) -> list[str]:
     emitted.append("ferrum-qt6-qml")
     emit(out_dir, qml_stage, "ferrum-qt6-qml", "6.9.3")
 
-    qs_stage = make_stage(stage_root, "ferrum-quickshell")
-    stage_quickshell(qs_stage)
     # The QuickShell binary links the Qt runtime; its QML modules also
     # import the Qt QML tree, so both runtime packages are dependencies.
     write_manifest(qs_stage, "ferrum-quickshell", QS_VERSION,

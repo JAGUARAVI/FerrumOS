@@ -82,9 +82,18 @@ def main() -> int:
     os.makedirs(OUT)
     dots = os.path.join(src, "dots")
     shutil.copytree(os.path.join(dots, ".config", "quickshell"),
-                    os.path.join(OUT, "quickshell"), symlinks=True)
+                    os.path.join(OUT, "quickshell"), symlinks=True,
+                    # A nested submodule carries its own .git; the payload
+                    # must be source files only (and .fpkg rejects dotfiles
+                    # only by policy, not by grammar, so strip it here).
+                    ignore=shutil.ignore_patterns(".git"))
     shutil.copytree(os.path.join(dots, ".config", "hypr"),
                     os.path.join(OUT, "hypr"), symlinks=True)
+    for nested in ("quickshell", "hypr", "matugen", "fontconfig", "icons"):
+        for dirpath, dirnames, _ in os.walk(os.path.join(OUT, nested)):
+            if ".git" in dirnames:
+                shutil.rmtree(os.path.join(dirpath, ".git"))
+                dirnames.remove(".git")
     shutil.copytree(os.path.join(dots, ".config", "matugen"),
                     os.path.join(OUT, "matugen"), symlinks=True)
     shutil.copytree(os.path.join(dots, ".config", "fontconfig"),
