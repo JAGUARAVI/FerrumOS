@@ -16,7 +16,9 @@
  * A missing optional client (bar) logs HYPR-SESSION-SKIP and does not abort
  * the session.
  */
+#define _GNU_SOURCE 1
 #include <errno.h>
+#include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -31,10 +33,16 @@
 #define CLIENT "/disk/bin/de-session-client"
 #define TERM_SHELL "/disk/bin/sh"
 
-static pid_t spawn(char *const argv[], const char *what)
+static pid_t spawn(char *const argv[], const char *what, const char *shell)
 {
     pid_t pid = fork();
     if (pid == 0) {
+        /* A terminal runs $SHELL.  The display manager sets SHELL from the
+         * account database, which is /bin/sh -- the *native* FerrumOS shell
+         * and not executable through the Linux ABI.  A Linux-ABI terminal
+         * needs the packaged /disk/bin/sh (BusyBox). */
+        if (shell)
+            setenv("SHELL", shell, 1);
         execv(argv[0], argv);
         fprintf(stderr, "hypr-session: exec %s: %s\n", what, strerror(errno));
         _exit(127);
@@ -65,7 +73,7 @@ int main(void)
         (char *)"-H",
         NULL,
     };
-    spawn(term1, "TERMINAL");
+    spawn(term1, "TERMINAL", TERM_SHELL);
     char *term2[] = {
         (char *)TERMINAL,
         (char *)"-T", (char *)"FERRUM TERMINAL 2",
@@ -74,7 +82,7 @@ int main(void)
         (char *)"-H",
         NULL,
     };
-    spawn(term2, "TERMINAL2");
+    spawn(term2, "TERMINAL2", TERM_SHELL);
 
     if (access(BAR, X_OK) == 0) {
         char *bar[] = {
@@ -83,7 +91,7 @@ int main(void)
             (char *)"-s", (char *)BAR_STYLE,
             NULL,
         };
-        spawn(bar, "BAR");
+        spawn(bar, "BAR", (const char *)0);
     } else {
         printf("HYPR-SESSION-SKIP bar=%s\n", BAR);
         fflush(stdout);

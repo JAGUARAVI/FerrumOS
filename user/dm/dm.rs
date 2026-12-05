@@ -1450,6 +1450,13 @@ fn run_session(dm: &mut Dm, auth: &Auth, desc: &SessionDesc) {
         }
         let _ = mkdir(b"/run/user");
         ensure_dir(&user_run[..n], auth.uid, auth.gid);
+        // Short compositor runtime directory.  The session launcher gives the
+        // nested compositor /run/hypr so Hyprland's IPC socket fits a
+        // sun_path (see user/programs/session.rs); /run is root-owned, so
+        // this directory has to be created and handed to the account while
+        // dm still has the root credential.
+        let _ = mkdir(b"/run/hypr");
+        ensure_dir(b"/run/hypr", auth.uid, auth.gid);
     }
     if dm.comp == 0 || dm.socket_len == 0 {
         dm_log!("DM-SESSION-FAIL no-compositor");
