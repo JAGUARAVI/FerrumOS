@@ -1655,7 +1655,9 @@ wins if present.
 `[General] HaltCommand`), publishes the real account list from
 `/disk/etc/passwd` (never shadow) to the unprivileged greeter, and remembers
 the last successful account+session in `/disk/etc/sddm/state` (tmp+rename,
-root:root 0644).  The `ferrum-sddm` stack is `pam_unix` + `pam_nologin` +
+root:root 0644).  Installing the package writes `/disk/etc/sddm.enabled`
+(the path `shell.rs` checks, not `/etc/ferrum/`), which is what selects this
+greeter at boot.  The `ferrum-sddm` stack is `pam_unix` + `pam_nologin` +
 `pam_systemd kernel=0 type=wayland` + `pam_umask/limits/env` with honest
 `pam_keyinit`/`pam_gnome_keyring` no-ops, and the greeter's session starts
 through `ferrum-session`/`/bin/session` as before, with
