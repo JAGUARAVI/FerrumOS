@@ -36,7 +36,11 @@ const YIELD_N: u64 = 10_000;
 const YIELD2_N: u64 = 100;
 
 const PAGE: usize = 4096;
-const MMAP_BIG: usize = 32 * 1024 * 1024;
+// The native anonymous arena starts at 32 MiB - 4 KiB and ends at the
+// PT_INTERP handoff page (64 MiB - 8 KiB), so the largest single mapping is
+// just under 30 MiB.  The probe uses 16 MiB so the same workload fits both
+// ABIs; the 32 MiB number in older datasets predates the arena shrink.
+const MMAP_BIG: usize = 16 * 1024 * 1024;
 
 const TMP_PATH: &[u8] = b"/disk/abibench.tmp";
 const DAT_PATH: &[u8] = b"/disk/abibench.dat";
@@ -261,8 +265,8 @@ fn bench_mmap4k(scale: u64) {
     report("mmap4k", n, t1.wrapping_sub(t0));
 }
 
-/// Run in a fresh process: the 32 MiB request must fit the native mmap window
-/// from its base (the window is exactly 32 MiB up to the vDSO reservation).
+/// Run in a fresh process: the 16 MiB request must fit the native mmap arena
+/// from its base (the arena is the window below the vDSO/startup pages).
 fn bench_mmap32() {
     let t0 = rdtsc();
     let addr = unsafe { syscall2(SYS_MMAP, MMAP_BIG, 1) };

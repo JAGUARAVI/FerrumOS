@@ -170,13 +170,14 @@ def parse_lines(blob: bytes):
     return out
 
 
-def run_once(hostfs: str, work: str, mode: str, timeout: float, kernel: str):
+def run_once(hostfs: str, work: str, mode: str, timeout: float, kernel: str,
+             boot_timeout: float = 90):
     disk = make_disk(hostfs, work, kernel)
     q = Qemu(disk)
     transcript = []
     try:
         q.start()
-        boot = q.read_until(PROMPT, 90)
+        boot = q.read_until(PROMPT, boot_timeout)
         transcript.append(boot)
         if b"FerrumOS" not in boot:
             raise RuntimeError("kernel did not reach the shell prompt")
@@ -350,6 +351,9 @@ def main() -> int:
     ap.add_argument("--timeout", type=float, default=900.0)
     ap.add_argument("--kernel", default=KERNEL,
                     help="kernel.bin to boot (default build/kernel.bin)")
+    ap.add_argument("--boot-timeout", type=float, default=90.0,
+                    help="seconds allowed for the boot prompt (TCG under a "
+                         "shared host can take far longer than 90 s)")
     ap.add_argument("--summarize", default=None,
                     help="summarize an existing results directory and exit")
     args = ap.parse_args()
@@ -395,12 +399,14 @@ def main() -> int:
             return 1
         work = tempfile.mkdtemp(prefix="ferrum-perf-work-")
         try:
-            tsc_hz, rows, blob = run_once(hostfs, work, mode, args.timeout, args.kernel)
+            tsc_hz, rows, blob = run_once(hostfs, work, mode, args.timeout,
+                                              args.kernel, args.boot_timeout)
         except Exception as e:  # one retry per failed run
             print(f"run {attempt} failed: {e}")
             work2 = tempfile.mkdtemp(prefix="ferrum-perf-work-")
             try:
-                tsc_hz, rows, blob = run_once(hostfs, work2, mode, args.timeout, args.kernel)
+                tsc_hz, rows, blob = run_once(hostfs, work2, mode, args.timeout,
+                                                  args.kernel, args.boot_timeout)
             except Exception as e2:
                 print(f"run {attempt} retry failed: {e2}")
                 return 1

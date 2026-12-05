@@ -36,7 +36,7 @@
 #define N_CLOCK    10000
 
 #define PAGE       4096
-#define MMAP_BIG   (32u * 1024u * 1024u)
+#define MMAP_BIG   (16u * 1024u * 1024u)
 #define MMAP_HUGE  (64u * 1024u * 1024u)
 
 #define SYS_READ       0
