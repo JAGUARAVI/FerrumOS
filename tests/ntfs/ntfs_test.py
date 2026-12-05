@@ -514,7 +514,9 @@ class NvmeQemu:
 
     def send(self, text, timeout=1800):
         self.ser.sendall(text.encode() + b"\n")
-        return strip(self.read_until(PROMPT, timeout))
+        # Mirror the IDE `Qemu.send` contract: return the raw bytes; the caller
+        # applies `strip` exactly once.
+        return self.read_until(PROMPT, timeout)
 
     def stop(self):
         if self.proc and self.proc.poll() is None:
@@ -1068,8 +1070,10 @@ def main() -> int:
             expect(failures, blk4, "nvme0", "4Kn NVMe inventory")
             expect(failures, blk4, "4096 B (4Kn)", "4Kn geometry line")
 
-            m4 = cmd4("mount ntfs nvme0:1 /mnt/n4kn ro")
-            expect(failures, m4, "mount: nvme0:1 on /mnt/n4kn (ntfs, ro)", "4Kn NTFS mount")
+            # The NTFS image is a raw whole-disk volume (mkntfs writes the BPB
+            # at LBA 0), so it mounts as nvme0:0, not a partition.
+            m4 = cmd4("mount ntfs nvme0:0 /mnt/n4kn ro")
+            expect(failures, m4, "mount: nvme0:0 on /mnt/n4kn (ntfs, ro)", "4Kn NTFS mount")
             check_geometry(failures, m4, bad4k_img, "4kn")
             out = cmd4("run /disk/bin/ntfsprobe /mnt/n4kn 4kn", 1800)
             expect(failures, out, "NTFSPROBE-OK", "4Kn probe")
