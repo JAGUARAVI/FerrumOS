@@ -135,13 +135,14 @@ newuser:{}:{LAST_CHANGE}:0:99999:7:::\n",
             process::exit(1);
         }
     }
-    let pam: [(&str, &str); 27] = [
+    let pam: [(&str, &str); 28] = [
         ("login", include_str!("../pam/pam.d/login")),
         ("su", include_str!("../pam/pam.d/su")),
         ("passwd", include_str!("../pam/pam.d/passwd")),
         ("sshd", include_str!("../pam/pam.d/sshd")),
         ("ferrum-dm", include_str!("../pam/pam.d/ferrum-dm")),
         ("ferrum-dm-x11", include_str!("../pam/pam.d/ferrum-dm-x11")),
+        ("ferrum-sddm", include_str!("../pam/pam.d/ferrum-sddm")),
         ("pamtest", include_str!("../pam/pam.d/pamtest")),
         ("ferrum-auth", include_str!("../pam/pam.d/ferrum-auth")),
         ("ferrum-account", include_str!("../pam/pam.d/ferrum-account")),
