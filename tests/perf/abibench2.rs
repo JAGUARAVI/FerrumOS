@@ -15,7 +15,14 @@
 #![no_std]
 #![no_main]
 
-include!("../userlib.rs");
+include!("../../user/userlib.rs");
+
+// Ring syscall numbers are defined locally so this probe builds and runs
+// against a kernel that predates them: submission then fails with ENOSYS and
+// the row reports the fallback cost instead of failing the boot.
+const PROBE_SYS_RING_SUBMIT: usize = 111;
+const PROBE_SYS_RING_WAIT: usize = 112;
+const PROBE_RING_OP_READ: usize = 1;
 
 const N_PID: u64 = 20_000;
 const N_TID: u64 = 20_000;
@@ -101,7 +108,7 @@ fn bench_identity() {
     let mut acc = 0i64;
     let t0 = rdtsc();
     for _ in 0..N_TID {
-        acc = acc.wrapping_add(gettid());
+        acc = acc.wrapping_add(gettid() as i64);
     }
     let t1 = rdtsc();
     black(acc);
@@ -113,7 +120,7 @@ fn bench_clock() {
     let t0 = rdtsc();
     let mut acc = 0i64;
     for _ in 0..N_CLOCK {
-        acc = acc.wrapping_add(clock_gettime(CLOCK_MONOTONIC, &mut ts));
+        acc = acc.wrapping_add(clock_gettime(CLOCK_MONOTONIC, &mut ts) as i64);
     }
     let t1 = rdtsc();
     black(acc);
@@ -138,7 +145,7 @@ fn bench_uname() {
     let t0 = rdtsc();
     let mut acc = 0i64;
     for _ in 0..N_UNAME {
-        acc = acc.wrapping_add(uname(&mut buf));
+        acc = acc.wrapping_add(uname(&mut buf) as i64);
     }
     let t1 = rdtsc();
     black(&buf);
@@ -168,7 +175,7 @@ fn bench_stat() {
     let t0 = rdtsc();
     let mut acc = 0i64;
     for _ in 0..N_STAT {
-        acc = acc.wrapping_add(stat(TMP_FILE));
+        acc = acc.wrapping_add(stat(TMP_FILE) as i64);
     }
     let t1 = rdtsc();
     black(acc);
@@ -182,7 +189,7 @@ fn bench_stat() {
     let t0 = rdtsc();
     let mut acc = 0i64;
     for _ in 0..N_STAT {
-        acc = acc.wrapping_add(fstat(fd as usize, &mut st));
+        acc = acc.wrapping_add(fstat(fd as usize, &mut st) as i64);
     }
     let t1 = rdtsc();
     black(acc);
@@ -201,7 +208,7 @@ fn bench_read1() {
     let t0 = rdtsc();
     let mut acc = 0i64;
     for _ in 0..N_READ1 {
-        acc = acc.wrapping_add(read(fd as usize, &mut b));
+        acc = acc.wrapping_add(read(fd as usize, &mut b) as i64);
     }
     let t1 = rdtsc();
     black(&b);
@@ -220,7 +227,7 @@ fn bench_write8() {
     let t0 = rdtsc();
     let mut acc = 0i64;
     for _ in 0..N_WRITE8 {
-        acc = acc.wrapping_add(write(fd as usize, &buf));
+        acc = acc.wrapping_add(write(fd as usize, &buf) as i64);
     }
     let t1 = rdtsc();
     black(acc);
@@ -279,7 +286,7 @@ fn bench_mmap() {
     let t0 = rdtsc();
     let mut acc = 0i64;
     for _ in 0..N_MMAP4K {
-        acc = acc.wrapping_add(mmap(PAGE, 1));
+        acc = acc.wrapping_add(mmap(PAGE, 1) as i64);
     }
     let t1 = rdtsc();
     black(acc);
@@ -298,8 +305,8 @@ fn bench_pipe() {
     let t0 = rdtsc();
     let mut acc = 0i64;
     for _ in 0..N_PIPE {
-        acc = acc.wrapping_add(write(w, &byte));
-        acc = acc.wrapping_add(read(r, &mut out));
+        acc = acc.wrapping_add(write(w, &byte) as i64);
+        acc = acc.wrapping_add(read(r, &mut out) as i64);
     }
     let t1 = rdtsc();
     black(acc);
@@ -315,7 +322,7 @@ fn bench_futex() {
     let t0 = rdtsc();
     let mut acc = 0i64;
     for _ in 0..N_FUTEX {
-        acc = acc.wrapping_add(futex_wake(addr, 1));
+        acc = acc.wrapping_add(futex_wake(addr, 1) as i64);
     }
     let t1 = rdtsc();
     black(acc);
@@ -339,20 +346,20 @@ fn bench_ring() {
         for _ in 0..N_RING_BATCH {
             let r = unsafe {
                 syscall4(
-                    SYS_RING_SUBMIT,
+                    PROBE_SYS_RING_SUBMIT,
                     fd as usize,
-                    RING_OP_READ,
+                    PROBE_RING_OP_READ,
                     bytes.as_mut_ptr() as usize,
                     bytes.len(),
                 )
             };
-            acc = acc.wrapping_add(r);
+            acc = acc.wrapping_add(r as i64);
             if r >= 0 {
                 ops += 1;
             }
         }
-        let w = unsafe { syscall2(SYS_RING_WAIT, ops as usize, 0) };
-        acc = acc.wrapping_add(w);
+        let w = unsafe { syscall2(PROBE_SYS_RING_WAIT, ops as usize, 0) };
+        acc = acc.wrapping_add(w as i64);
     }
     let t1 = rdtsc();
     black(&bytes);

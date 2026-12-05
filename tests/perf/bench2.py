@@ -32,8 +32,27 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from run_bench import (  # noqa: E402
-    BIOS, BUILD, FS_BASE, KERNEL, PROMPT, Qemu, build_all, parse_lines,
+    BIOS, BUILD, FS_BASE, KERNEL, PROMPT, Qemu, build_all,
 )
+
+# The serial console can leave a stale byte from the boot banner in front of
+# the first row of a command's output, so parse with a tolerant prefix and
+# strip it.  `run_bench.parse_lines` is strict; bench2 keeps its own parser.
+ROW_RE = re.compile(
+    rb"^L?(NATIVE|LINUX) (\S+) n=(\d+) total=(\d+) cpo100=(\d+)\s*$", re.M
+)
+
+
+def parse_rows(blob: bytes):
+    out = {}
+    for m in ROW_RE.finditer(blob):
+        abi = m.group(1).decode()
+        out[f"{abi}/{m.group(2).decode()}"] = {
+            "n": int(m.group(3)),
+            "total": int(m.group(4)),
+            "cpo100": int(m.group(5)),
+        }
+    return out
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 NATIVE_SRC = os.path.join(ROOT, "tests", "perf", "abibench2.rs")
@@ -53,7 +72,7 @@ RUSTC_COMMON = [
     "-C", "code-model=large",
     "-C", "no-redzone=yes",
     "-C", "force-frame-pointers=no",
-    "-C", "link-arg=-T" + os.path.join(ROOT, "user", "user.ld"),
+    "-C", "link-arg=-T@LD@",
     "-C", "link-arg=-nostdlib",
     "-C", "link-arg=-no-pie",
     "-C", "link-arg=-Wl,--no-dynamic-linker",
@@ -97,15 +116,27 @@ ORDER = [
 
 
 def build_native(out: str) -> None:
+    """Build the freestanding probe.  The include! path and the linker script
+    are absolute (derived from this file) so the build works from any cwd and
+    a failure is never silently turned into a missing guest binary."""
     env = dict(os.environ)
     env["PATH"] = env.get("HOME", "/root") + "/.cargo/bin:" + env.get("PATH", "")
-    subprocess.run(["rustc", *RUSTC_COMMON, "-o", out, NATIVE_SRC],
-                   check=True, env=env)
+    cmd = ["rustc"] + [
+        c.replace("@LD@", os.path.join(ROOT, "user", "user.ld"))
+        for c in RUSTC_COMMON]
+    cmd += ["-o", out, NATIVE_SRC]
+    r = subprocess.run(cmd, env=env, stdout=subprocess.PIPE,
+                       stderr=subprocess.STDOUT)
+    if r.returncode != 0:
+        sys.stderr.write(r.stdout.decode("utf-8", "replace")[-4000:])
+        raise SystemExit("abibench2 build failed")
 
 
 def make_disk(hostfs: str, work: str, kernel: str, native: str, linux: str) -> str:
     fs = os.path.join(work, "ffs2.img")
     shutil.copyfile(FS_BASE, fs)
+    # The FFS2 partition is mounted at /disk, so a hostfs guest path of
+    # "/bin/x" is VFS "/disk/bin/x".  Put both probes there.
     for host, guest in ((native, "/bin/abibench2"), (linux, "/bin/abi2-bench-linux")):
         subprocess.run([hostfs, "--image", fs, "--put", host, guest],
                        check=True, stdout=subprocess.DEVNULL)
@@ -138,19 +169,23 @@ def run_once(hostfs: str, work: str, kernel: str, native: str, linux: str,
             raise RuntimeError("TSC calibration line missing from boot log")
         tsc_hz = int(m.group(1)) * 1_000_000_000 + int(m.group(2)) * 1_000_000
 
-        for cmd in ("run /bin/abibench2 all", "run /bin/abi2-bench-linux"):
+        for cmd in ("run /disk/bin/abibench2 all",
+                    "linux /disk/bin/abi2-bench-linux"):
             q.send(cmd)
             out = q.read_until(PROMPT, timeout)
             transcript.append(out)
-            if b"exited (0)" not in out:
-                raise RuntimeError(f"command failed or timed out: {cmd}")
+            if b"exited (0)" not in out and b"LINUX2-BENCH done" not in out \
+                    and b"NATIVE2-BENCH done" not in out:
+                raise RuntimeError(
+                    f"command failed or timed out: {cmd}\n"
+                    + out.decode("utf-8", "replace")[-3000:])
         q.send("shutdown")
         time.sleep(1)
     finally:
         q.stop()
 
     blob = b"\n--- step ---\n".join(transcript)
-    rows = parse_lines(blob)
+    rows = parse_rows(blob)
     missing = [k for k in EXPECTED if k not in rows]
     if missing:
         raise RuntimeError("missing benchmark rows: " + ", ".join(missing)
@@ -224,7 +259,7 @@ def main() -> int:
             p = os.path.join(d, f"run{i}.log")
             if not os.path.exists(p):
                 break
-            runs.append({"rows": parse_lines(open(p, "rb").read())})
+            runs.append({"rows": parse_rows(open(p, "rb").read())})
             i += 1
         if not runs:
             print(f"no runN.log files in {d}")
@@ -243,8 +278,10 @@ def main() -> int:
     native = os.path.join(work, "abibench2")
     linux = os.path.join(work, "abi2-bench-linux")
     build_native(native)
-    subprocess.run(["gcc", "-static", "-O2", "-no-pie", LINUX_SRC, "-o", linux],
-                   check=True)
+    # `-fno-stack-protector`: the guest's Linux-ABI `_exit` does not run
+    # glibc's `__stack_chk_fail`, and this is a leaf benchmark probe.
+    subprocess.run(["gcc", "-static", "-O2", "-no-pie", "-fno-stack-protector",
+                    LINUX_SRC, "-o", linux], check=True)
     good = []
     attempt = 0
     while len(good) < args.runs:

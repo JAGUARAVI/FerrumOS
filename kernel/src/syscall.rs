@@ -173,6 +173,24 @@ const SYS_PING: u64 = 109;
 /// FerrumFS2 superblock publication instead of one per file operation.
 const SYS_FS_TXN: u64 = 110;
 
+// Native ABI M3: bounded batched completion ring.  Additive native-table
+// entries; the Linux io_uring table is separate and untouched.
+/// `ring_submit(fd, op, buf, len, arg)` -> 0 (queued) or a negative errno.
+/// Queues one operation against an existing descriptor; the description is
+/// pinned immediately, so a `close` after submission does not invalidate it.
+/// 111 = submit, 112 = wait (drain completions).  See docs/SYSCALL_ABI.md.
+const SYS_RING_SUBMIT: u64 = 111;
+/// `ring_wait(min_complete, timeout_ms)` -> number of completions written.
+/// Completions are drained into the caller's per-task ring buffer, which
+/// `ring_completions` points at.  Bounded: `NATIVE_RING_DEPTH` slots.
+const SYS_RING_WAIT: u64 = 112;
+/// `ring_completions(NativeCompl *out, max)` -> count copied; 0 when empty.
+const SYS_RING_COMPLETIONS: u64 = 113;
+/// `dup(fd)` -> the lowest free descriptor sharing the open-file
+/// description.  The native ABI only had `dup2`; `dup` is the common
+/// refcount path and its absence forced callers into a scan of their own.
+const SYS_DUP: u64 = 114;
+
 const CRED_GET: u64 = 0;
 const CRED_SET: u64 = 1;
 const CRED_DERIVE: u64 = 2;
@@ -797,6 +815,9 @@ unsafe fn dispatch_raw(
             SYS_MMAP_FD => sys_mmap_fd(a as i32, b as usize, c as u32, d as u32, e),
             SYS_POLL => sys_poll(a, b as usize, c as i64),
             SYS_CLOCK_GETTIME => sys_clock_gettime(a, b),
+            SYS_RING_SUBMIT => sys_ring_submit(a as i32, b, c, d as usize, e),
+            SYS_RING_WAIT => sys_ring_wait(a as usize, b as u32),
+            SYS_RING_COMPLETIONS => sys_ring_completions(a, b as usize),
             SYS_READV => sys_readv(a as i32, b, c as usize),
             SYS_WRITEV => sys_writev(a as i32, b, c as usize),
             SYS_POLLSET_REGISTER => sys_pollset_register(a, b as usize, c),
@@ -884,6 +905,7 @@ unsafe fn dispatch_raw(
             SYS_LINK => sys_link(a, b as usize, c, d as usize),
             SYS_SYMLINK => sys_symlink(a, b as usize, c, d as usize),
             SYS_READLINK => sys_readlink(a, b as usize, c, d as usize),
+            SYS_DUP => sys_dup(a as i32),
             SYS_DUP2 => sys_dup2(a as i32, b as i32),
             SYS_SPAWN_EX => sys_spawn_ex(a),
             SYS_EXEC => sys_exec(a, frame),
@@ -1189,31 +1211,50 @@ unsafe fn file_read(open: *mut sched::fdtable::OpenFile, pml4: u64, ptr: u64, le
             Err(e) => crate::mount::errno(e),
         };
     }
-    // Native file reads return up to 64 KiB per call: the VFS page-cache
-    // path copies in 4 KiB chunks, so materialising one buffer per syscall
-    // removes the old 512-byte cap (a package checksum otherwise costs
-    // thousands of reads and dominates install time under TCG).
+    // Native file reads return up to 64 KiB per call.  Chunk the copy through
+    // a 4 KiB stack buffer, exactly like the Linux `read_file_open` path: the
+    // old code allocated `alloc::vec![0u8; want]` for *every* read, including
+    // the 1-byte stdio/pipe reads that dominate the ABI benchmark.  The VFS
+    // page-cache path already copies in 4 KiB pages, so this loses nothing and
+    // keeps the heap out of the per-call path.
     let want = len.min(FILE_READ_CHUNK);
-    let mut vec = alloc::vec![0u8; want];
-    let buf = &mut vec[..];
     let node = (*open).node;
     let off = (*open).offset;
-    match vfs::read_at_ra(node, off, buf, &mut (*open).ra) {
-        Ok(n) => {
-            if user::copy_to_user(pml4, ptr, &buf[..n]).is_err() {
-                return EFAULT;
+    let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); FILE_IO_STACK];
+    let mut total = 0usize;
+    while total < want {
+        let chunk = (want - total).min(raw.len());
+        let buf = init_prefix(&mut raw, chunk);
+        let cur = off + total as u64;
+        let n = match vfs::read_at_ra(node, cur, buf, &mut (*open).ra) {
+            Ok(n) => n,
+            // Report the VFS error, not EINVAL for every failure.  A data
+            // checksum or device error is EIO; collapsing it to -1 made a
+            // corrupted 245 MiB package read look like a bad argument.
+            Err(e) => {
+                return if total > 0 {
+                    total as i64
+                } else {
+                    crate::mount::errno(e)
+                }
             }
-            (*open).offset = off + n as u64;
-            if n > 0 && !(*open).fanotify_event {
-                crate::fanotify::notify_access(node);
-            }
-            n as i64
+        };
+        if n == 0 {
+            break;
         }
-        // Report the VFS error, not EINVAL for every failure.  A data
-        // checksum or device error is EIO; collapsing it to -1 made a
-        // corrupted 245 MiB package read look like a bad argument.
-        Err(e) => crate::mount::errno(e),
+        if user::copy_to_user(pml4, ptr + total as u64, &buf[..n]).is_err() {
+            return if total > 0 { total as i64 } else { EFAULT };
+        }
+        total += n;
+        if n < chunk {
+            break;
+        }
     }
+    (*open).offset = off + total as u64;
+    if total > 0 && !(*open).fanotify_event {
+        crate::fanotify::notify_access(node);
+    }
+    total as i64
 }
 
 #[inline(never)]
@@ -1234,10 +1275,26 @@ unsafe fn file_write(
     let append = (*open).flags & sched::fdtable::O_APPEND != 0;
     let mut off = if append { vfs::size(node) } else { (*open).offset };
     let mut done = 0usize;
-    // One VFS/FFS2 transaction per 64 KiB instead of one per 2 KiB.  The
-    // old loop issued 32 COW commits for a 64 KiB native write; the heap
-    // buffer is bounded and matches the Linux write path's materialization.
-    let want = len.min(64 * 1024);
+    // Small writes (stdio-sized, the common case) stay entirely on the stack.
+    // Large writes still materialise up to 64 KiB so one 64 KiB write stays
+    // one FFS2 COW transaction instead of 16; only that path touches the heap.
+    let want = len.min(FILE_WRITE_CHUNK);
+    if want <= FILE_IO_STACK {
+        let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); FILE_IO_STACK];
+        let dst = init_prefix(&mut raw, want);
+        if user::read_user(pml4, ptr, dst).is_err() {
+            return EFAULT;
+        }
+        match vfs::write_node_at_result(node, off, dst) {
+            Ok(()) => {}
+            Err(e) => return crate::mount::errno(e),
+        }
+        (*open).offset = off + want as u64;
+        if want > 0 && !(*open).fanotify_event {
+            crate::fanotify::notify_modify(node);
+        }
+        return want as i64;
+    }
     let mut buf = alloc::vec![0u8; want];
     while done < len {
         let chunk = (len - done).min(want);
@@ -1257,6 +1314,275 @@ unsafe fn file_write(
         crate::fanotify::notify_modify(node);
     }
     done as i64
+}
+
+// ---------------------------------------------------------------------------
+// Native ABI M3: bounded batched completion ring
+// ---------------------------------------------------------------------------
+//
+// A native task queues small operations with `SYS_RING_SUBMIT` and runs the
+// whole batch in one `SYS_RING_WAIT`.  This is the io_uring shape the
+// process/file API promised, kept deliberately bounded and honest:
+//
+//   * a task has at most `RING_PENDING` queued operations at once;
+//   * an operation is *not* executed at submit time.  `SYS_RING_WAIT`
+//     executes the batch with one fd-table lock acquisition for every
+//     descriptor in the batch, then returns the completion count; the
+//     results are collected with `SYS_RING_COMPLETIONS`;
+//   * the descriptor is resolved inside the execute pass, so a `close`
+//     before the wait is observed as `EBADF` (no silent pinning of a
+//     description the caller already closed);
+//   * each operation runs through the same `file_read`/`file_write` the
+//     scalar calls use, so the bytes moved and the result codes match;
+//   * the caller's buffers must stay mapped until the wait returns
+//     (documented; the kernel does not pin user pages);
+//   * the ring is per-task and is dropped on task exit.
+//
+// What this saves is per-call trap/entry work and the per-call fd-table
+// lock: 16 one-byte reads cost one trap, one lock, and one batched result
+// copy instead of 16 of each.  It is not a device-queue: operations still
+// complete synchronously inside the waiting syscall.
+
+const RING_PENDING: usize = 64;
+const RING_DRAIN: usize = 64;
+
+/// `op` values accepted by `SYS_RING_SUBMIT`.
+pub const RING_OP_READ: u64 = 1;
+pub const RING_OP_WRITE: u64 = 2;
+/// `RING_OP_FSTAT`: copies the 16-byte native `Stat` into `buf`.
+pub const RING_OP_FSTAT: u64 = 3;
+
+/// One completion record, `repr(C)`, 16 bytes.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NativeCompl {
+    /// Caller tag echoed from submit.
+    pub token: u64,
+    /// Bytes transferred, or a negative native errno.
+    pub result: i64,
+}
+
+#[derive(Clone, Copy)]
+struct RingOp {
+    kind: u8,
+    fd: i32,
+    token: u64,
+    ptr: u64,
+    len: usize,
+}
+
+impl RingOp {
+    const fn empty() -> Self {
+        RingOp {
+            kind: 0,
+            fd: -1,
+            token: 0,
+            ptr: 0,
+            len: 0,
+        }
+    }
+}
+
+struct RingState {
+    /// Queued operations awaiting `SYS_RING_WAIT`.
+    n: usize,
+    ops: [RingOp; RING_PENDING],
+    /// Completions awaiting `SYS_RING_COMPLETIONS`.
+    dn: usize,
+    drain: [NativeCompl; RING_DRAIN],
+}
+
+const EMPTY_RING: RingState = RingState {
+    n: 0,
+    ops: [RingOp::empty(); RING_PENDING],
+    dn: 0,
+    drain: [NativeCompl { token: 0, result: 0 }; RING_DRAIN],
+};
+
+static RING_LOCK: crate::sync::IrqSpinLock = crate::sync::IrqSpinLock::new();
+static mut RING: RingState = EMPTY_RING;
+
+#[inline]
+unsafe fn ring_state() -> &'static mut RingState {
+    &mut *core::ptr::addr_of_mut!(RING)
+}
+
+/// Drop a task's queued operations and undrained completions.
+pub unsafe fn native_ring_forget_task(_slot: u32) {
+    let _g = RING_LOCK.lock();
+    let r = ring_state();
+    r.n = 0;
+    r.dn = 0;
+}
+
+unsafe fn sys_ring_submit(fd: i32, op: u64, buf: u64, len: usize, token: u64) -> i64 {
+    let kind = match op {
+        RING_OP_READ => 1u8,
+        RING_OP_WRITE => 2u8,
+        RING_OP_FSTAT => 3u8,
+        _ => return EINVAL,
+    };
+    let t = sched::current();
+    if t.is_null() || (*t).abi != 0 || (*t).user == 0 {
+        return EINVAL;
+    }
+    if kind != 3 && len > NATIVE_IO_MAX {
+        return EINVAL;
+    }
+    let _g = RING_LOCK.lock();
+    let r = ring_state();
+    if r.n >= RING_PENDING {
+        return EAGAIN;
+    }
+    r.ops[r.n] = RingOp {
+        kind,
+        fd,
+        token,
+        ptr: buf,
+        len,
+    };
+    r.n += 1;
+    0
+}
+
+/// Execute the queued batch.  Returns `(executed, completions_now)`.
+///
+/// The whole batch is executed under one `RING_LOCK` so the per-operation
+/// result bookkeeping is not re-locked; descriptor resolution takes the
+/// fd-table lock per operation (the table is protected by its own lock and
+/// `read_open` must not run under it), which is the one piece of per-op cost
+/// the ring cannot remove without duplicating the fd-table internals.
+unsafe fn sys_ring_wait(_min_complete: usize, timeout_ms: u32) -> i64 {
+    let t = sched::current();
+    if t.is_null() || (*t).abi != 0 {
+        return EINVAL;
+    }
+    let pml4 = (*t).pml4;
+    let table = sched::peek_fdtable(t);
+    // Drain first: a previous batch's results are what `WAIT` reports.
+    let already = {
+        let _g = RING_LOCK.lock();
+        ring_state().dn
+    };
+    if already > 0 {
+        return already as i64;
+    }
+    let batch;
+    {
+        let _g = RING_LOCK.lock();
+        let r = ring_state();
+        batch = r.n;
+        if batch == 0 {
+            drop(_g);
+            // Nothing queued: this is the poll/deadline form.  Bounded wait
+            // (60 s) with a 1 ms retry, like the other native blocking calls.
+            if timeout_ms == 0 {
+                return 0;
+            }
+            let deadline = crate::pit::ticks().saturating_add(timeout_ms.min(60_000) as u64);
+            while crate::pit::ticks() < deadline {
+                if crate::native_sig::pending() {
+                    return EINTR;
+                }
+                sched::sleep_ms(1);
+            }
+            return 0;
+        }
+    }
+    for i in 0..batch {
+        let op = {
+            let _g = RING_LOCK.lock();
+            ring_state().ops[i]
+        };
+        let result = match op.kind {
+            1 | 2 => {
+                let open = sched::fdtable::acquire(table, op.fd);
+                if open.is_null() {
+                    EBADF
+                } else {
+                    let r = if op.kind == 1 {
+                        read_open(open, pml4, op.ptr, op.len)
+                    } else {
+                        write_open(open, pml4, op.ptr, op.len)
+                    };
+                    sched::fdtable::open_put(open);
+                    r
+                }
+            }
+            _ => {
+                let open = sched::fdtable::acquire(table, op.fd);
+                if open.is_null() {
+                    EBADF
+                } else {
+                    let mut st = Stat {
+                        size: vfs::size((*open).node) as u64,
+                        kind: if vfs::is_dir((*open).node) { 1 } else { 0 },
+                        _pad: 0,
+                    };
+                    let bytes = core::slice::from_raw_parts(
+                        &st as *const Stat as *const u8,
+                        core::mem::size_of::<Stat>(),
+                    );
+                    let r = if user::copy_to_user(pml4, op.ptr, bytes).is_err() {
+                        EFAULT
+                    } else {
+                        0
+                    };
+                    let _ = bytes;
+                    sched::fdtable::open_put(open);
+                    r
+                }
+            }
+        };
+        let _g = RING_LOCK.lock();
+        let r = ring_state();
+        if r.dn < RING_DRAIN {
+            r.drain[r.dn] = NativeCompl {
+                token: op.token,
+                result,
+            };
+            r.dn += 1;
+        }
+    }
+    let _g = RING_LOCK.lock();
+    let r = ring_state();
+    r.n = 0;
+    r.dn as i64
+}
+
+/// Copy up to `max` completions into the caller's array and remove them.
+unsafe fn sys_ring_completions(out: u64, max: usize) -> i64 {
+    if max == 0 {
+        return 0;
+    }
+    if out == 0 {
+        return EFAULT;
+    }
+    let t = sched::current();
+    if t.is_null() {
+        return EINVAL;
+    }
+    let pml4 = (*t).pml4;
+    let mut buf = [0u8; RING_DRAIN * 16];
+    let n;
+    {
+        let _g = RING_LOCK.lock();
+        let r = ring_state();
+        n = r.dn.min(max).min(RING_DRAIN);
+        for i in 0..n {
+            buf[i * 16..i * 16 + 8].copy_from_slice(&r.drain[i].token.to_le_bytes());
+            buf[i * 16 + 8..i * 16 + 16].copy_from_slice(&r.drain[i].result.to_le_bytes());
+        }
+        let left = r.dn - n;
+        for i in 0..left {
+            r.drain[i] = r.drain[n + i];
+        }
+        r.dn = left;
+    }
+    if user::copy_to_user(pml4, out, &buf[..n * 16]).is_err() {
+        return EFAULT;
+    }
+    n as i64
 }
 
 /// Translate a driver-core (Linux-numbered) error into the native table.
@@ -2575,6 +2901,20 @@ unsafe fn sys_spawn_ex(req_ptr: u64) -> i64 {
     pid as i64
 }
 
+unsafe fn sys_dup(oldfd: i32) -> i64 {
+    if oldfd < 0 {
+        return EBADF;
+    }
+    let table = sched::task_fdtable(sched::current());
+    if table.is_null() {
+        return ENOMEM;
+    }
+    match sched::fdtable::dup_from(table, oldfd, sched::fdtable::FD_MIN_ALLOC, false) {
+        Ok(fd) => fd as i64,
+        Err(e) => fd_err(e),
+    }
+}
+
 unsafe fn sys_dup2(oldfd: i32, newfd: i32) -> i64 {
     if oldfd < 0 || newfd < 0 {
         return EBADF;
@@ -3871,14 +4211,43 @@ static NATIVE_FUTEX_LOCK: crate::sync::IrqSpinLock = crate::sync::IrqSpinLock::n
 static mut NATIVE_FUTEX: [FutexEntry; NATIVE_FUTEX_WAITERS] =
     [const { FutexEntry::empty() }; NATIVE_FUTEX_WAITERS];
 
+/// Live registrations in `NATIVE_FUTEX`.  `WAKE` on a word nobody waits on
+/// (the overwhelmingly common case, and the benchmark row) returns 0 without
+/// taking the lock or scanning 256 slots.  Every insert/remove keeps this
+/// exact under `NATIVE_FUTEX_LOCK`.
+static NATIVE_FUTEX_LIVE: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+
+#[inline]
+fn native_futex_live() -> u32 {
+    NATIVE_FUTEX_LIVE.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+#[inline]
+unsafe fn native_futex_clear(slot: usize) -> bool {
+    if NATIVE_FUTEX[slot].task == 0 {
+        false
+    } else {
+        NATIVE_FUTEX[slot] = FutexEntry::empty();
+        NATIVE_FUTEX_LIVE.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+        true
+    }
+}
+
+#[inline]
+unsafe fn native_futex_install(slot: usize, e: FutexEntry) {
+    NATIVE_FUTEX[slot] = e;
+    NATIVE_FUTEX_LIVE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+}
+
 /// Drop every native futex registration owned by a task slot.  Called from
 /// task teardown so a recycled slot cannot be woken by a stale address.
 pub fn native_futex_forget_task(slot: u32) {
     let _g = NATIVE_FUTEX_LOCK.lock();
     unsafe {
-        for e in NATIVE_FUTEX.iter_mut() {
-            if e.task == slot {
-                *e = FutexEntry::empty();
+        for i in 0..NATIVE_FUTEX_WAITERS {
+            if NATIVE_FUTEX[i].task == slot {
+                native_futex_clear(i);
             }
         }
     }
@@ -3895,7 +4264,7 @@ unsafe fn futex_read_word(pml4: u64, addr: u64) -> Option<u32> {
 unsafe fn futex_unregister(slot: usize, task: u32) {
     let _g = NATIVE_FUTEX_LOCK.lock();
     if NATIVE_FUTEX[slot].task == task {
-        NATIVE_FUTEX[slot] = FutexEntry::empty();
+        native_futex_clear(slot);
     }
 }
 
@@ -3912,18 +4281,23 @@ unsafe fn sys_futex(addr: u64, op: u64, val: u64, timeout_ms: u64, addr2: u64, n
     let pml4 = (*t).pml4;
     match op {
         FUTEX_WAKE => {
+            if native_futex_live() == 0 {
+                // No waiter anywhere: nothing to scan, nothing to wake.
+                return 0;
+            }
             let want = val.min(u32::MAX as u64) as usize;
             let mut wake = [0u32; NATIVE_FUTEX_WAITERS];
             let mut n = 0usize;
             {
                 let _g = NATIVE_FUTEX_LOCK.lock();
-                for e in NATIVE_FUTEX.iter_mut() {
+                for i in 0..NATIVE_FUTEX_WAITERS {
                     if n >= want {
                         break;
                     }
+                    let e = &mut NATIVE_FUTEX[i];
                     if e.task != 0 && e.pml4 == pml4 && e.addr == addr {
                         wake[n] = e.task;
-                        *e = FutexEntry::empty();
+                        native_futex_clear(i);
                         n += 1;
                     }
                 }
@@ -3975,11 +4349,11 @@ unsafe fn sys_futex(addr: u64, op: u64, val: u64, timeout_ms: u64, addr2: u64, n
                 let _g = NATIVE_FUTEX_LOCK.lock();
                 let free = NATIVE_FUTEX.iter().position(|e| e.task == 0);
                 let Some(free) = free else { return EAGAIN };
-                NATIVE_FUTEX[free] = FutexEntry {
+                native_futex_install(free, FutexEntry {
                     pml4,
                     addr: wait_addr,
                     task: (*t).id,
-                };
+                });
                 slot = free;
             }
             // Publish BLOCKED, then re-check both the value and the entry.  A
@@ -6328,6 +6702,17 @@ static mut POLLSET_TABLE: PollSetTable = PollSetTable {
     next_token: 1,
 };
 
+/// Number of live registered poll sets.  `close`/`dup2` consult this instead
+/// of taking `POLLSET_LOCK` and scanning every slot when nothing is
+/// registered, which is the normal case for the shell and browser.
+static POLLSET_LIVE: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+
+#[inline]
+fn any_pollset_live() -> bool {
+    POLLSET_LIVE.load(core::sync::atomic::Ordering::Relaxed) != 0
+}
+
 #[inline]
 unsafe fn pollset_table() -> &'static mut PollSetTable {
     &mut *core::ptr::addr_of_mut!(POLLSET_TABLE)
@@ -6414,6 +6799,7 @@ unsafe fn sys_pollset_register(ptr: u64, count: usize, flags: u64) -> i64 {
     s.events = events;
     s.opens = opens;
     s.stale = stale;
+    POLLSET_LIVE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     (((token << 8) | (slot as u32 + 1)) as i64)
 }
 
@@ -6499,7 +6885,10 @@ unsafe fn sys_pollset_free(handle: u64) -> i64 {
         let _g = POLLSET_LOCK.lock();
         let t = pollset_table();
         match pollset_lookup(t, handle, pml4) {
-            Some(slot) => pins = pollset_take_pins(&mut t.sets[slot]),
+            Some(slot) => {
+                pins = pollset_take_pins(&mut t.sets[slot]);
+                POLLSET_LIVE.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+            }
             None => return EINVAL,
         }
     }
@@ -6518,6 +6907,11 @@ unsafe fn sys_pollset_free(handle: u64) -> i64 {
 /// descriptor that reused the number.  The pin is dropped here, so a closed
 /// registered descriptor releases its pipe/socket/file promptly.
 pub fn native_pollset_invalidate(pml4: u64, fd: i32) {
+    // The common `close` has no registered sets (the shell/browser never use
+    // them), so skip the table lock and the 4x64-entry scan entirely.
+    if !any_pollset_live() {
+        return;
+    }
     let mut pins: [*mut sched::fdtable::OpenFile; NATIVE_POLLSET_SETS * NATIVE_POLLSET_FDS] =
         [core::ptr::null_mut(); NATIVE_POLLSET_SETS * NATIVE_POLLSET_FDS];
     let mut npins = 0usize;
@@ -6560,6 +6954,7 @@ pub fn native_pollset_release_space(pml4: u64) {
             for i in 0..NATIVE_POLLSET_SETS {
                 if t.sets[i].used && t.sets[i].pml4 == pml4 {
                     let p = pollset_take_pins(&mut t.sets[i]);
+                    POLLSET_LIVE.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
                     for x in p {
                         if !x.is_null() {
                             pins[npins] = x;

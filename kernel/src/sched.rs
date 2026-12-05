@@ -3282,6 +3282,7 @@ unsafe fn abandon_native_group(tgid: u32, gen: u32, except: *mut Task, code: i32
             (*t).detached = 1;
             crate::pipe::forget_task((*t).id);
             crate::syscall::native_futex_forget_task((*t).id);
+    crate::syscall::native_ring_forget_task((*t).id);
             JOIN_WAITERS[i].store(0, Ordering::Release);
             DEAD_THREADS.store(true, Ordering::Relaxed);
             n += 1;
@@ -3359,6 +3360,7 @@ pub unsafe fn task_exit(code: i32) -> ! {
     close_task_fds(t);
     crate::pipe::forget_task((*t).id);
     crate::syscall::native_futex_forget_task((*t).id);
+    crate::syscall::native_ring_forget_task((*t).id);
     if (*t).thread != 0 && (*t).abi != 0 {
         DEAD_THREADS.store(true, Ordering::Relaxed);
     }
@@ -3686,6 +3688,7 @@ unsafe fn finalize_reap(pid: u32) -> bool {
         crate::linux::futex_forget_task((*t).id);
         crate::pipe::forget_task((*t).id);
         crate::syscall::native_futex_forget_task((*t).id);
+    crate::syscall::native_ring_forget_task((*t).id);
         // `task_exit` already dropped the table reference; kill_group victims
         // reach reap with it still live, and this is the fallback.
         close_task_fds(t);
@@ -3935,6 +3938,7 @@ pub unsafe fn thread_exit(code: i32) -> ! {
         close_task_fds(t);
         crate::pipe::forget_task(slot);
         crate::syscall::native_futex_forget_task(slot);
+        crate::syscall::native_ring_forget_task(slot);
         if (*t).detached != 0 {
             DEAD_THREADS.store(true, Ordering::Relaxed);
         }

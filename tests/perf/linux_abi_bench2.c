@@ -126,12 +126,31 @@ static inline long lsyscall6(long n, long a, long b, long c,
     return ret;
 }
 
+/* Emit one line with a raw write(2).  glibc stdio is block-buffered when the
+ * guest console is not a tty, and the process exits through the guest's
+ * _exit path, so buffered printf output can be lost before the harness reads
+ * the transcript.  Every report is therefore one unbuffered write. */
+static void emit(const char *s, size_t n)
+{
+    while (n > 0) {
+        long w = lsyscall3(SYS_WRITE, 1, (long)s, (long)n);
+        if (w <= 0)
+            return;
+        s += w;
+        n -= (size_t)w;
+    }
+}
+
 static void report(const char *name, uint64_t n, uint64_t total)
 {
+    char buf[160];
     uint64_t cpo100 = n ? total * 100 / n : 0;
-    printf("LINUX %s n=%llu total=%llu cpo100=%llu\n",
-           name, (unsigned long long)n, (unsigned long long)total,
-           (unsigned long long)cpo100);
+    int len = snprintf(buf, sizeof(buf),
+                       "LINUX %s n=%llu total=%llu cpo100=%llu\n",
+                       name, (unsigned long long)n, (unsigned long long)total,
+                       (unsigned long long)cpo100);
+    if (len > 0)
+        emit(buf, (size_t)len < sizeof(buf) ? (size_t)len : sizeof(buf) - 1);
 }
 
 static void seed_tmp(void)
@@ -302,12 +321,14 @@ static void bench_manyfd(void)
     static int fds[N_MANYFD];
     uint64_t t0 = rdtsc_begin();
     for (int round = 0; round < 4; round++) {
+        /* `fds` is only written for a successful open, so a failure mid-loop
+         * must not be counted as live: the old code closed fds[i] for i <
+         * live, where live != index once an open failed. */
         int live = 0;
         for (int i = 0; i < N_MANYFD; i++) {
             long fd = lsyscall3(SYS_OPENAT, AT_FDCWD, (long)TMP_FILE, O_RDWR);
             if (fd >= 0) {
-                fds[i] = (int)fd;
-                live++;
+                fds[live++] = (int)fd;
             }
         }
         for (int i = 0; i < live; i++)
@@ -465,7 +486,7 @@ static void bench_ring(void)
 
 int main(void)
 {
-    printf("LINUX2-BENCH start\n");
+    emit("LINUX2-BENCH start\n", 21);
     seed_tmp();
     bench_identity();
     bench_clock();
@@ -480,6 +501,6 @@ int main(void)
     bench_pipe();
     bench_futex();
     bench_ring();
-    printf("LINUX2-BENCH done\n");
+    emit("LINUX2-BENCH done\n", 20);
     return 0;
 }

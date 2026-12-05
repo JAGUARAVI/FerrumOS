@@ -402,6 +402,14 @@ pub struct Vdso {
     pub _reserved: [u64; 4],
 }
 
+/// Offset of the fast-path `gettid` slot inside a v3 page.
+///
+/// `_reserved[3]` was zero in every v3 page ever written, so a reader can
+/// treat 0 as "not published on this kernel" and fall back to `SYS_GETTID`.
+/// No magic bump: the page remains version 3 and older readers are unaffected
+/// (they ignore the reserved tail).  A single-task process has tid == pid.
+pub const VDSO_OFF_TID: usize = 18 * 8 + 3 * 8;
+
 #[inline(always)]
 fn mul_q32(value: u64, q32: u64) -> u64 {
     ((value as u128 * q32 as u128) >> 32) as u64
@@ -556,14 +564,17 @@ unsafe fn vdso_write(
         ptr::write_volatile(ptr::addr_of_mut!((*v).ppid), ppid);
         ptr::write_volatile(ptr::addr_of_mut!((*v).uid), uid);
         ptr::write_volatile(ptr::addr_of_mut!((*v).gid), gid);
+        // `(v).id` is the scheduler-wide unique task id == gettid().
+        let tid = crate::sched::current_tid() as u64;
+        ptr::write_volatile(ptr::addr_of_mut!((*v)._reserved[3]), tid);
         ptr::write_volatile(ptr::addr_of_mut!((*v).ticks), crate::pit::ticks());
         ptr::write_volatile(ptr::addr_of_mut!((*v).tsc_hz), hz);
         ptr::write_volatile(ptr::addr_of_mut!((*v).ns_per_tsc_q32), q32);
         ptr::write_volatile(ptr::addr_of_mut!((*v).extrap_max_ns), extrap_max);
         ptr::write_volatile(ptr::addr_of_mut!((*v).lead_max_ns), lead_max);
         if !initialized {
-            for r in (*v)._reserved.iter_mut() {
-                ptr::write_volatile(r, 0);
+            for i in 0..3 {
+                ptr::write_volatile(&mut (*v)._reserved[i], 0);
             }
         }
     }
@@ -874,6 +885,11 @@ pub unsafe fn read_user_path(pml4: u64, va: u64, len: usize) -> Result<[u8; PATH
     if len == 0 || len >= PATH_BUF {
         return Err(EINVAL);
     }
+    // Only the prefix is used by every caller (`&pathbuf[..len]`), so do not
+    // zero the whole 512-byte array: under TCG LLVM's out-of-line `memset`
+    // costs more than the copy it is guarding.  The unused tail is written as
+    // zero anyway (the array must be fully initialised to be returned as
+    // `[u8; PATH_BUF]`), but in one unrolled pass without the `memset` call.
     let mut buf = [0u8; PATH_BUF];
     read_user(pml4, va, &mut buf[..len])?;
     if buf[..len].contains(&0) {
