@@ -340,7 +340,8 @@ def main() -> int:
     # already stripped by the distribution build; stripping them again would
     # change vendor bytes for no size benefit (measured zero on libmozjs,
     # libgallium and libicudata).
-    for rel in ("bin/gnome-launch", "bin/gnome-x11wm", "bin/gnome-eglprobe"):
+    for rel in ("bin/gnome-launch", "bin/gnome-x11wm", "bin/gnome-eglprobe",
+                "bin/gnome-app"):
         p = os.path.join(stage, rel)
         if os.path.exists(p):
             run(["strip", "--strip-unneeded", p])
