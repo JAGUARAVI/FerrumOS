@@ -34,7 +34,7 @@ user_pref("browser.dom.window.dump.enabled", true);
 // `web` content process (`browser.tabs.remote.separateFileUriProcess=false`
 // control run) and it makes a broker denial unambiguous in either case.
 user_pref("security.sandbox.content.read_path_whitelist",
-          "/disk/fonts/,/disk/etc/fonts/,/disk/etc/fonts.conf,/tmp/fc-cache/,/disk/window-page.html");
+          "/disk/fonts/,/disk/etc/fonts/,/disk/etc/fonts.conf,/tmp/fc-cache/,/disk/window-page.html,/disk/window-input.html");
 user_pref("security.sandbox.content.write_path_whitelist",
           "/tmp/fc-cache/,/tmp/cache/");
 user_pref("gfx.webrender.software", true);

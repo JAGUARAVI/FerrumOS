@@ -1,0 +1,106 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Ferrum Input Window Page</title>
+<style>
+  /* Input-gate fixture.  It must be usable with pointer and keyboard only:
+     a button that toggles a full-viewport colour, and a text field whose
+     value is mirrored in the title.  Both proofs are visible to the QMP
+     pixel checker and to the xdg_toplevel title, so the gate never depends
+     on a page-side dump() (which the content sandbox may not be allowed to
+     write).
+
+     The initial colour and the "no focus" band are deliberately distinct
+     from every post-input state; the drift is measured, not assumed. */
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    overflow: hidden; background: #ffffff; color: #000000;
+  }
+  body { font-family: "DejaVu Sans", sans-serif; font-size: 28px; }
+  #stage {
+    width: 100%; height: 100%;
+    display: flex; flex-direction: column;
+  }
+  #bar {
+    height: 30vh;
+    background: #202020;
+    color: #ffffff;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 40px; font-weight: bold; letter-spacing: 1px;
+  }
+  #panel {
+    flex: 1 1 auto;
+    background: #e8eef7;
+    display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 24px;
+  }
+  #toggle {
+    width: 60%; height: 18vh;
+    border: 6px solid #000000;
+    background: #c00000;
+    color: #ffffff;
+    font-size: 40px; font-weight: bold;
+  }
+  #toggle.on { background: #006000; }
+  #field {
+    width: 60%; height: 10vh;
+    font-size: 32px;
+    border: 4px solid #000000;
+    background: #ffffff; color: #000000;
+    padding: 0 12px;
+  }
+</style>
+</head>
+<body>
+<div id="stage">
+  <div id="bar">FERRUM INPUT GATE</div>
+  <div id="panel">
+    <button id="toggle" type="button">TOGGLE  OFF</button>
+    <input id="field" type="text" value="" autocomplete="off"
+           spellcheck="false" aria-label="input gate field">
+  </div>
+</div>
+<script>
+// Pointer proof: one click flips the button class (red -> green) and its
+// label.  The QMP checker measures the large button area before/after.
+var btn = document.getElementById("toggle");
+var on = false;
+btn.addEventListener("click", function () {
+  on = !on;
+  btn.className = on ? "on" : "";
+  btn.textContent = on ? "TOGGLE  ON" : "TOGGLE  OFF";
+});
+
+// Keyboard proof: the field mirrors its value into the title, which the
+// parent forwards to xdg_toplevel.set_title.  `input` fires for both a real
+// key event and a scripted value; the gate types with QMP, never with
+// element.value.
+var field = document.getElementById("field");
+field.addEventListener("input", function () {
+  document.title = "INPUT " + field.value;
+});
+
+// Geometry handshake: the content process reports each control's own CSS
+// viewport rect through dump() (browser.dom.window.dump.enabled is set in
+// the disposable profile).  The gate converts that to output pixels and
+// clicks exactly there, so a chrome-height or layout change fails loudly
+// instead of silently missing the control.  Title stays free for the
+// typed-value proof.
+var dumped = false;
+function reportGeometry() {
+  if (dumped) return;
+  dumped = true;
+  var b = btn.getBoundingClientRect();
+  var f = field.getBoundingClientRect();
+  var w = window.innerWidth, h = window.innerHeight;
+  dump("INPUT-GEOM viewport=" + Math.round(w) + "x" + Math.round(h) +
+       " button=" + Math.round(b.left) + "," + Math.round(b.top) + "," +
+       Math.round(b.width) + "," + Math.round(b.height) +
+       " field=" + Math.round(f.left) + "," + Math.round(f.top) + "," +
+       Math.round(f.width) + "," + Math.round(f.height) + "\n");
+}
+setTimeout(reportGeometry, 0);
+</script>
+</body>
+</html>

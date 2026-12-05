@@ -7,7 +7,8 @@ use crate::gfx;
 use crate::html::{self, Node, NONE};
 use crate::image;
 use crate::js;
-use crate::layout::{self, Cmd, C_IMG, C_OUTLINE, C_ROUND_OUTLINE, C_TEXT, F_BOLD, F_ITALIC, F_UNDERLINE};
+use crate::layout::{self, Cmd, C_IMG, C_OUTLINE, C_ROUND_OUTLINE, C_TEXT, F_BOLD,
+                    F_ITALIC, F_LOWER, F_STRIKE, F_UNDERLINE, F_UPPER};
 use crate::page;
 use crate::util::{eq_ci, starts_with, trim, Buf};
 
@@ -2075,13 +2076,32 @@ impl Browser {
                 };
                 let bold = cmd.flags & F_BOLD != 0;
                 let italic = cmd.flags & F_ITALIC != 0;
-                gfx::text_styled(x, y, s, color, cmd.scale as i32, bold, italic);
+                // `text-transform` changes only the painted glyphs; copy the
+                // visible slice into a small stack buffer so the DOM text and
+                // the command list stay untouched.
+                let mut casebuf = [0u8; 512];
+                let mut visible = s;
+                if cmd.flags & (F_UPPER | F_LOWER) != 0 && s.len() <= casebuf.len() {
+                    for (i, &byte) in s.iter().enumerate() {
+                        casebuf[i] = if cmd.flags & F_UPPER != 0 {
+                            byte.to_ascii_uppercase()
+                        } else {
+                            byte.to_ascii_lowercase()
+                        };
+                    }
+                    visible = &casebuf[..s.len()];
+                }
+                gfx::text_styled(x, y, visible, color, cmd.scale as i32, bold, italic);
                 if cmd.flags & F_UNDERLINE != 0 {
                     let uy = y + 16 * cmd.scale as i32 + 1;
                     gfx::fill_rect(x, uy, cmd.w, 1, color);
                     if hovered {
                         gfx::fill_rect(x, uy + 1, cmd.w, 1, color);
                     }
+                }
+                if cmd.flags & F_STRIKE != 0 {
+                    let sy = y + (16 * cmd.scale as i32) / 2;
+                    gfx::fill_rect(x, sy, cmd.w, 1, color);
                 }
             }
             C_IMG => {

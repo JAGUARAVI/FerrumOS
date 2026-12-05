@@ -576,12 +576,20 @@ tail.
 
 ## Grouped-commit filesystem transaction (110)
 
-`SYS_FS_TXN` batches the file mutations of one native task into one durable
+`SYS_FS_TXN` batches the file mutations of one process leader into one durable
 FerrumFS2 superblock publication.  `op = 0` starts the batch (0 on success,
 `EINVAL` if no writable FFS2 data mount exists or another task owns it); `op =
 1` flushes the data and metadata written since the start and publishes the
 next superblock (0 on success, a negative errno on I/O failure).  Any other
-`op` is `EINVAL`, and only a native single-threaded task may call it.
+`op` is `EINVAL`, and only a thread-group leader (`thread == 0`) may own a
+batch.
+
+The call is available to both ABIs.  A Linux-ABI process can group a burst of
+writes (a package install, a browser profile flush) into one generation
+instead of one commit per `write`; `tests/linux/fs_txn_probe.c` proves the
+grouping and every byte from a real Linux-ABI process, and
+`/proc/ffs2stat` exposes the per-mount `sequence` a caller can sample before
+and after the work.
 
 Between the two calls FFS2 keeps every mutation in the writable mount's
 in-memory dirty overlay.  Data blocks are written to the device as the writes

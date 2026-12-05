@@ -30,6 +30,7 @@ claimed.
 | Firefox local page inside the Wayland window | **BIOS guest-proven under the real e10s content sandbox 2026-11-28**: the page-cache reverse-map reclaim fix removed the content-frame stall; the `file:// Content` process reports `Seccomp: 2` / `NoNewPrivs: 1`, one content process, and QMP paints 189,588 red / 189,036 green / 170,940 blue px plus a 16,668-px dark-text band. Committed evidence is `tests/firefox/evidence-2026-11-28-mmapfix/` (KVM); the audio-page TCG runs map the same e10s path but do not paint because media startup blocks (see audio row) | `make test-firefox-window-page` (PASS evidence; rerun on the loaded TCG host is slow) |
 | Firefox HTML audio through the native PulseAudio server | **Headless PASS (2026-11-30)**: real Firefox decodes the 784 Hz WAV via a pinned FFmpeg 7.1 `libavcodec.so.61` staged at `/disk/lib`, opens the native PulseAudio v20 server with real libpulse/cubeb, and QEMU's HDA WAV capture shows RMS 4073, peak 12000, 784 Hz 250.88x its neighbours. The **sandboxed** `window-audio` gate is still blocked at AudioIPC; a 2026-11-30 merged-kernel check (ffx-next `2a3cfc8d`) reaches the content/media utility and `PLAYING`, and the state server receives the states, but there is no Pulse client/stream and the WAV is a 44-byte header. The headless PASS is non-sandboxed and makes no QMP-pixel/toplevel claim. See `tests/firefox/evidence-2026-11-30-audio-nss/` and `tests/firefox/evidence-2026-11-30-merged-audio-blocked/` | `make test-firefox-audio-headless` (PASS); `make test-firefox-window-audio` (BLOCKED at AudioIPC) |
 | Firefox profile/NSS store | **Guest PASS (2026-11-30)**: Firefox completed a mutual-TLS HTTPS GET with client cert `CN=FerrumOS NSS Client` (serial `46E134318F5BE3C5C50EEC00E353D785E35307BA`), proving cert9.db/key4.db were opened and used; QMP 1280x800 page pixels (red/green/blue 189,588/189,036/110,556, white band 88.14%, 17,466 text px) and `Seccomp: 2`/`NoNewPrivs: 1`. The profile is an FFS2-seeded store copied to `/tmp` (8.49 s, zero lazy FFS2 commits); direct FFS2 writes showed 35–58 s commits and timed out | `make test-firefox-window-nss` (PASS) |
+| Firefox headless real HTTP page (host fixture) | **stage added 2026-12-05**, `headless-net`: real Firefox renders a page fetched over the guest e1000/slirp TCP path and writes its own PNG; PASS requires the server GET and the page's colour blocks in the PNG.  This path does not use the e10s content-frame handoff | `firefox_test.py --stage headless-net` |
 | GTK3 window | Guest-proven in the recorded BIOS/UEFI run | `make test-gtk` |
 | GTK4 window | Guest-proven in the recorded BIOS/UEFI run | `make test-gtk` |
 | WebKitGTK / WebKit2 | Not attempted | none |
@@ -309,6 +310,15 @@ The local-page gate now claims a real e10s sandbox pass: the
 `tests/firefox/evidence-2026-11-28-mmapfix/` run paints the fixture from a
 `file:// Content` process with `Seccomp: 2` and `NoNewPrivs: 1`; the earlier
 single-process diagnostic is no longer the only green page render.
+
+A separate, newer stage (`make test-firefox-window-input`, added 2026-12-05)
+drives a pointer/keyboard fixture through the same sandboxed e10s launcher.
+On its own clean BIOS TCG run it did **not** paint that fixture (zero fixture
+pixels, no `INPUT-GEOM` line), so it is red and proves nothing about input;
+input delivery itself is proven separately by `make test-wayland`, which
+drives evdev pointer/`KEY_A` through QMP into a `wl_seat` client. That result
+does not retract the evidenced window-page PASS above, which used a different
+fixture and image; the two runs are recorded as what they measured.
 Linux level 1 was removed upstream (it is clamped to 2), and level 4 needs
 user namespaces, id maps and the chroot helper, which this kernel does not
 implement; level 3 is the highest real level demonstrated.

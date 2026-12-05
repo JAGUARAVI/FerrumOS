@@ -889,6 +889,13 @@ test-farm:
 # Networking end-to-end: boots with an emulated e1000 on QEMU user networking,
 # starts a host HTTP server, and checks net/ping/http/resolve over the serial
 # console. TCG is fine; this target never needs KVM.
+# Focused regression for the Linux-ABI grouped FFS2 commit (SYS_FS_TXN) and
+# the /proc/ffs2stat surface.  Boots one BIOS guest, runs the probe (24 files,
+# verifies every byte), a batch left open at exit, and a follow-up batch.
+test-fs-txn: $(BIOS_IMG) ffs2-tools hostfs
+	@echo "== Linux-ABI grouped FFS2 commit + /proc/ffs2stat (BIOS, TCG)"
+	@set -eu; QEMU_SLOTS=1 python3 tests/linux/fs_txn_test.py
+
 test-linux: $(BIOS_IMG) ffs2-tools
 	@echo "== Linux x86_64 ABI test (static ET_EXEC + static glibc)"
 	@set -eu; python3 tests/linux/syscall_matrix.py --check
@@ -2101,6 +2108,29 @@ test-firefox-window-page: test-firefox-log-evidence $(KERNEL_BIN) $(STAGE1) $(ST
 	    --timeout "$${FIREFOX_WINDOW_PAGE_TIMEOUT:-1800}" \
 	    --window-image "$${FIREFOX_WINDOW_IMAGE:-build/firefox-window-bios.img}" \
 	    --evidence-dir "$${FIREFOX_WINDOW_PAGE_EVIDENCE:-}"
+
+# Pointer/keyboard gate: the same real Firefox/Wayland toplevel loads
+# file:///disk/window-input.html, whose own script reports each control's CSS
+# rect through dump() and whose listeners change the scanout (button flip) and
+# the xdg_toplevel title (typed field).  PASS requires the multi-process
+# sandboxed path and the page's own reaction to QMP input, never a harness
+# write.  It shares the e10s content-paint prerequisite with window-page; on
+# 2026-12-05 that prerequisite is still red, so this gate reports the same
+# "no fixture pixels" failure and makes no input claim for Firefox.
+test-firefox-window-input: test-firefox-log-evidence $(KERNEL_BIN) $(STAGE1) $(STAGE2) $(WAYLAND_ELF) $(HOSTFS_BIN) ffs2-tools
+	@if [ ! -x compat/firefox/cache/firefox/firefox-bin ]; then \
+	    echo "== Firefox Wayland input window (Linux ABI): SKIP"; \
+	    echo "   no cached bundle at compat/firefox/cache/firefox"; \
+	    echo "   run: compat/firefox/fetch.sh"; \
+	    echo "   then: python3 compat/firefox/stage-libs.py"; \
+	    exit 2; \
+	fi
+	@echo "== Firefox 160.0.1 pointer/keyboard window gate (q35, TCG, QMP)"
+	@set -eu; QEMU_SLOTS=1 python3 tests/firefox/firefox_test.py \
+	    --mode bios --stage window-input \
+	    --timeout "$${FIREFOX_WINDOW_INPUT_TIMEOUT:-1800}" \
+	    --window-image "$${FIREFOX_WINDOW_IMAGE:-build/firefox-window-bios.img}" \
+	    --evidence-dir "$${FIREFOX_WINDOW_INPUT_EVIDENCE:-}"
 
 # Network window gate: the same real Firefox/Wayland toplevel loads a page
 # over the network.  Stage 1 follows an HTTP 302 to a trusted HTTPS URL (the

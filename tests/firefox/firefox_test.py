@@ -96,6 +96,12 @@ if os.environ.get("FERRUM_FIREFOX_PAGE_MINIMAL") == "1":
 # gate pass.
 if os.environ.get("FERRUM_FIREFOX_PAGE_DIMS") == "1":
     WINDOW_PAGE_URL = "file:///disk/window-page-dims.html"
+# Pointer/keyboard gate fixture: a large toggle button and a text field.  It
+# is a local file:// page, so the first paint proof is the same content-path
+# proof as window-page; the input stage additionally drives QMP pointer and
+# key events and requires the page's own listeners to change the pixels and
+# the toplevel title.
+WINDOW_INPUT_URL = "file:///disk/window-input.html"
 SHELL_PROMPT = rb"(?m)^ferrum:.*[#$>] ?$"
 NET_SERVER = os.path.join(ROOT, "tests", "firefox", "window_net_server.py")
 NET_CERT_DIR = os.path.join(BUILD, "firefox-net-certs")
@@ -491,7 +497,8 @@ def extract_guest(image: str, guest: str, outdir: str) -> str | None:
 class Qemu:
     def __init__(self, image: str, mode: str = "bios", memory: int = 2048,
                  window: bool = False, nic: str = "none",
-                 snapshot: bool = False, audio_wav: str | None = None):
+                 snapshot: bool = False, audio_wav: str | None = None,
+                 headless_nic: str | None = None):
         self.dir = tempfile.mkdtemp(prefix="ferrum-firefox-")
         self.sock = os.path.join(self.dir, "serial.sock")
         self.mon = os.path.join(self.dir, "monitor.sock")
@@ -502,6 +509,10 @@ class Qemu:
         self.memory = memory
         self.window = window
         self.nic = nic
+        # The headless (non-window) Qemu path used to hardcode `-nic none`.
+        # A network fixture needs user-mode networking; opt in explicitly so
+        # no existing headless stage silently gains a NIC.
+        self.headless_nic = headless_nic
         self.snapshot = snapshot
         self.audio_wav = audio_wav
         self.proc = None
@@ -617,7 +628,8 @@ class Qemu:
         cmd += [
             "-drive", f"file={self.image},format=raw,if=ide"
             + os.environ.get("FERRUM_QEMU_DRIVE_OPTS", ""),
-            "-nic", "none", "-display", "none", "-no-reboot",
+            "-nic", (self.headless_nic or "none"),
+            "-display", "none", "-no-reboot",
             "-serial", f"unix:{self.sock},server=on,wait=on",
             "-monitor", f"unix:{self.mon},server=on,wait=off",
         ]
@@ -2820,6 +2832,257 @@ def window_title_seen(blob: bytes, top: dict) -> str | None:
     return seen
 
 
+# ---------------------------------------------------------------------------
+# QMP pointer/keyboard input into the real Firefox toplevel
+# ---------------------------------------------------------------------------
+
+WINDOW_INPUT_FIELD = "FERRUM-IN"
+WINDOW_INPUT_RED = (0xC0, 0x00, 0x00)
+WINDOW_INPUT_GREEN = (0x00, 0x60, 0x00)
+WINDOW_INPUT_TOL = 40
+
+
+def window_input_count(ppm: str, rect: tuple[int, int, int, int],
+                       rgb: tuple[int, int, int]) -> int:
+    """Count pixels within `WINDOW_INPUT_TOL` of `rgb` inside the toplevel."""
+    sw, sh, px = w.read_ppm(ppm)
+    x, y, ww, hh = rect
+    x0, y0 = max(0, x), max(0, y)
+    x1, y1 = min(sw, x + ww), min(sh, y + hh)
+    n = 0
+    for yy in range(y0, y1, 2):
+        base = yy * sw * 3
+        for xx in range(x0, x1, 2):
+            o = base + xx * 3
+            if (abs(px[o] - rgb[0]) <= WINDOW_INPUT_TOL
+                    and abs(px[o + 1] - rgb[1]) <= WINDOW_INPUT_TOL
+                    and abs(px[o + 2] - rgb[2]) <= WINDOW_INPUT_TOL):
+                n += 1
+    return n
+
+
+def window_input_paint_proof(ppm: str, rect: tuple[int, int, int, int]) -> dict:
+    """Require the input fixture's pre-input paint inside the toplevel.
+
+    A dark bar (the fixture's 30vh header), a light panel and the large red
+    toggle button must all be visible.  The exact colours are the fixture's
+    own; the tolerance is the same as the page gate's.  This proves the
+    content frame reached the compositor before any input is delivered, so a
+    later "the click changed nothing" result is a real input failure rather
+    than "the page never painted".
+    """
+    sw, sh, px = w.read_ppm(ppm)
+    x, y, ww, hh = rect
+    x0, y0 = max(0, x), max(0, y)
+    x1, y1 = min(sw, x + ww), min(sh, y + hh)
+    if x1 - x0 < WINDOW_MIN_W or y1 - y0 < WINDOW_MIN_H:
+        raise Fail(f"input: mapped toplevel too small: {rect}")
+    dark = light = red = 0
+    for yy in range(y0, y1, 2):
+        base = yy * sw * 3
+        for xx in range(x0, x1, 2):
+            o = base + xx * 3
+            r, g, b = px[o], px[o + 1], px[o + 2]
+            if r <= 64 and g <= 64 and b <= 64:
+                dark += 1
+            elif r >= 216 and g >= 224 and b >= 232:
+                light += 1
+            if (abs(r - WINDOW_INPUT_RED[0]) <= WINDOW_INPUT_TOL
+                    and abs(g - WINDOW_INPUT_RED[1]) <= WINDOW_INPUT_TOL
+                    and abs(b - WINDOW_INPUT_RED[2]) <= WINDOW_INPUT_TOL):
+                red += 1
+    if dark < 2000:
+        raise Fail(f"input: fixture header bar not painted ({dark} dark px)")
+    if light < 2000:
+        raise Fail(f"input: fixture panel not painted ({light} light px)")
+    if red < 500:
+        raise Fail(f"input: fixture toggle button not painted ({red} red px)")
+    return {"scanout": [sw, sh], "rect": list(rect),
+            "dark_px": dark, "light_px": light, "red_px": red,
+            "ppm": ppm}
+
+
+def window_input_qcode(ch: str) -> str | None:
+    """Map one printable ASCII character to a QEMU QKeyCode name.
+
+    Only the characters the gate types are mapped; an unmapped character is
+    a hard failure in the caller, never a silently skipped key.
+    """
+    if "a" <= ch <= "z":
+        return ch
+    if "0" <= ch <= "9":
+        return ch
+    return {"-": "minus", ".": "dot", " ": "spc"}.get(ch)
+
+
+def window_input_geometry(blob: bytes) -> dict | None:
+    """Parse the content process's own `INPUT-GEOM` line from the serial.
+
+    The content process reports its CSS viewport and each control's rect via
+    dump(); the driver converts viewport coordinates to the mapped
+    toplevel's output pixels.  Returns None until the line arrives.
+    """
+    m = None
+    for m in re.finditer(
+            rb"INPUT-GEOM viewport=(\d+)x(\d+) "
+            rb"button=(-?\d+),(-?\d+),(-?\d+),(-?\d+) "
+            rb"field=(-?\d+),(-?\d+),(-?\d+),(-?\d+)", blob):
+        pass
+    if m is None:
+        return None
+    vals = [int(v) for v in m.groups()]
+    return {"view": (vals[0], vals[1]),
+            "button": tuple(vals[2:6]),
+            "field": tuple(vals[6:10])}
+
+
+def window_input_point(top: dict, view: tuple[int, int],
+                       rect: tuple[int, int, int, int]) -> tuple[int, int]:
+    """Convert a content-viewport rect centre to an output pixel.
+
+    The content area is the mapped toplevel below the browser chrome.  The
+    chrome height is derived from the content viewport the content process
+    reports: visible_toplevel_height - viewport_height.  That keeps the
+    conversion exact without hard-coding a Firefox chrome size.
+    """
+    x, y, ww, hh = top["rect"]
+    vx0 = max(0, x)
+    vy0 = max(0, y)
+    vy1 = min(800, y + hh)
+    vis_w, vis_h = min(1280, x + ww) - vx0, vy1 - vy0
+    if vis_w < 200 or vis_h < 150:
+        raise Fail(f"input: mapped toplevel too small: rect={top['rect']}")
+    vw, vh = view
+    if vw <= 0 or vh <= 0:
+        raise Fail(f"input: content viewport is {vw}x{vh}")
+    chrome_h = max(0, vis_h - vh)
+    left, top_, w, h = rect
+    cx = vx0 + left + w // 2
+    cy = vy0 + chrome_h + top_ + h // 2
+    if not (vx0 <= cx < vx0 + vis_w and vy0 <= cy < vy1):
+        raise Fail(f"input: control centre ({cx},{cy}) is outside the "
+                   f"visible toplevel {vx0},{vy0}..{vx0 + vis_w},{vy1}")
+    return cx, cy
+
+
+def window_input_click(q, px: int, py: int):
+    q.qmp.abs(int(px * 32767 / 1279), int(py * 32767 / 799))
+    time.sleep(0.4)
+    q.qmp.button(True)
+    q.qmp.button(False)
+    time.sleep(0.6)
+
+
+def window_input_focus_field(q, top: dict, shot_dir: str,
+                             serial: bytearray, geom: dict) -> tuple[int, int]:
+    """Click the fixture's text field at its reported position."""
+    fx, fy = window_input_point(top, geom["view"], geom["field"])
+    window_input_click(q, fx, fy)
+    shot = os.path.join(shot_dir, "input-focus.ppm")
+    q.qmp.screendump(shot)
+    return fx, fy
+
+
+def window_input_type(q, text: str, serial: bytearray) -> list[str]:
+    """Type `text` with QMP key events and return the qcodes used."""
+    codes: list[str] = []
+    for ch in text:
+        code = window_input_qcode(ch)
+        if code is None:
+            raise Fail(f"input: no QMP qcode for character {ch!r}")
+        codes.append(code)
+        q.qmp.key(code)
+        time.sleep(0.12)
+    return codes
+
+
+def run_window_input_proof(q, top: dict, blob: bytearray,
+                           serial: bytearray, shot_dir: str,
+                           timeout: float) -> dict:
+    """Drive real pointer and key events; require the page's own effects.
+
+    Two independent proofs, both from outside the page:
+
+      * pointer: clicking the fixture button flips a large red area to green
+        in the QMP scanout (the page's own click listener does it);
+      * keyboard: typing into the focused field makes the page mirror the
+        value into document.title, which the parent forwards as the
+        xdg_toplevel title.
+
+    Control positions come from the content process's own `INPUT-GEOM` line
+    (dump()), converted against its CSS viewport, so a wrong chrome height or
+    a layout change fails instead of clicking empty space.  The harness never
+    writes the field or the button state; only QMP input changes them.
+    """
+    geom = window_input_geometry(bytes(blob))
+    if geom is None:
+        end = time.time() + 60
+        while time.time() < end and geom is None:
+            chunk = q.read_until(rb"(?!)", 1.0)
+            blob += chunk
+            serial += chunk
+            geom = window_input_geometry(bytes(blob))
+    if geom is None:
+        raise Fail("input: the content process never reported INPUT-GEOM; "
+                   "the fixture script did not run (dump() disabled?)")
+    report: dict = {"geometry": geom, "rect": list(top["rect"])}
+
+    before = os.path.join(shot_dir, "input-before.ppm")
+    q.qmp.screendump(before)
+    red_before = window_input_count(before, top["rect"], WINDOW_INPUT_RED)
+    green_before = window_input_count(before, top["rect"], WINDOW_INPUT_GREEN)
+    report["before"] = {"red_px": red_before, "green_px": green_before,
+                        "ppm": before}
+    if red_before < 500:
+        raise Fail(
+            "input: the fixture's red toggle button is not visible before "
+            f"input ({red_before} red px sampled); the page did not paint")
+
+    # --- pointer: click the toggle button at its reported centre -------
+    bx, by = window_input_point(top, geom["view"], geom["button"])
+    window_input_click(q, bx, by)
+    clicked = os.path.join(shot_dir, "input-after-click.ppm")
+    q.qmp.screendump(clicked)
+    red_after = window_input_count(clicked, top["rect"], WINDOW_INPUT_RED)
+    green_after = window_input_count(clicked, top["rect"], WINDOW_INPUT_GREEN)
+    report["after_click"] = {
+        "red_px": red_after, "green_px": green_after,
+        "click": [bx, by], "ppm": clicked,
+    }
+    if green_after <= green_before + 500:
+        raise Fail(
+            "input: the pointer click did not reach the page's click "
+            f"listener (green {green_before} -> {green_after} px)")
+    if red_after >= red_before - 500:
+        raise Fail(
+            "input: the toggle button did not leave its red state "
+            f"(red {red_before} -> {red_after} px)")
+
+    # --- keyboard: click the field, type, and read the title back --------
+    fx, fy = window_input_focus_field(q, top, shot_dir, serial, geom)
+    report["focus"] = [fx, fy]
+    report["qcodes"] = window_input_type(q, WINDOW_INPUT_FIELD, serial)
+    expected = "INPUT " + WINDOW_INPUT_FIELD
+    end = time.time() + max(30.0, min(120.0, timeout / 8))
+    seen = window_title_seen(bytes(blob), top)
+    typed = os.path.join(shot_dir, "input-after-type.ppm")
+    while time.time() < end:
+        chunk = q.read_until(rb"(?!)", 1.0)
+        blob += chunk
+        serial += chunk
+        seen = window_title_seen(bytes(blob), top)
+        if seen == expected:
+            break
+    q.qmp.screendump(typed)
+    report["after_type"] = {"title": seen, "expected": expected, "ppm": typed}
+    if seen != expected:
+        raise Fail(
+            "input: typing into the focused field did not reach the page; "
+            f"toplevel title is {seen!r}, expected {expected!r}")
+    report["ppm"] = typed
+    return report
+
+
 def run_window_stage(image: str, timeout: float,
                      evidence_dir: str | None = None,
                      page: bool = False,
@@ -2827,7 +3090,8 @@ def run_window_stage(image: str, timeout: float,
                      expected_title: str | None = None,
                      net_mode: str | None = None,
                      tag: str | None = None,
-                     audio: bool = False) -> tuple[bool, dict]:
+                     audio: bool = False,
+                     input_mode: bool = False) -> tuple[bool, dict]:
     os.makedirs(BUILD, exist_ok=True)
     if audio:
         page = True
@@ -2840,6 +3104,9 @@ def run_window_stage(image: str, timeout: float,
     elif audio:
         stage = "window-audio"
         tag = tag or "firefox-window-audio-bios"
+    elif input_mode:
+        stage = "window-input"
+        tag = tag or "firefox-window-input-bios"
     else:
         stage = "window-page" if page else "window"
         tag = tag or ("firefox-window-page-bios" if page
@@ -2850,7 +3117,12 @@ def run_window_stage(image: str, timeout: float,
     png_path = os.path.join(BUILD, tag + ".png")
     ram_profile = os.environ.get("FERRUM_FIREFOX_RAM_PROFILE") == "1"
     profile_path = "/tmp/profile" if ram_profile else PROFILE
-    if net_mode:
+    if input_mode:
+        # The input fixture is a local file:// page, but its launch command
+        # goes through the same multi-process sandboxed launcher as the page
+        # gate; no single-process fallback is reachable here.
+        launch_cmd = window_launch_cmd(page_url)
+    elif net_mode:
         launch_cmd = window_launch_cmd(page_url, profile=profile_path)
     elif audio:
         launch_cmd = window_launch_cmd(page_url, audio=True,
@@ -2889,10 +3161,11 @@ def run_window_stage(image: str, timeout: float,
         },
         "result": "FAIL",
     }
-    tag_note = os.environ.get("FERRUM_FIREFOX_PAGE_TAG", "") if page else ""
+    tag_note = os.environ.get("FERRUM_FIREFOX_PAGE_TAG", "") if (
+        page or input_mode) else ""
     if tag_note:
         report["tag"] = tag_note
-    if page:
+    if page or input_mode:
         report["expected"].update({
             "url": page_url,
             "nic": (os.environ.get("FERRUM_FIREFOX_NET_NIC",
@@ -3226,7 +3499,7 @@ def run_window_stage(image: str, timeout: float,
         report["lifecycle"] = lifecycle
         report["lifecycle_summary"] = lifecycle_summary(lifecycle)
         report["content_pids_seen"] = lifecycle_content_pids(bytes(blob))
-        if page:
+        if page or input_mode:
             denied = [ln for ln in sandbox.get("broker_denials", [])
                       if WINDOW_PAGE_DENIAL.decode() in ln]
             if denied:
@@ -3352,18 +3625,19 @@ def run_window_stage(image: str, timeout: float,
             report["result"] = "PASS"
             return True, report
 
-        settle_deadline = time.time() + (WINDOW_PAGE_SETTLE if page else 0.0)
+        settle_deadline = time.time() + (
+            WINDOW_PAGE_SETTLE if (page or input_mode) else 0.0)
         proof = None
         last_error = None
         while True:
-            time.sleep(2.0 if page else 1.0)
+            time.sleep(2.0 if (page or input_mode) else 1.0)
             q.qmp.screendump(ppm_path)
             report["screendump"] = ppm_path
             sw, sh, px = w.read_ppm(ppm_path)
             # Keep the latest QMP frame for evidence even when the checker
             # rejects it (the exception is raised after the PNG is written).
             write_rgb_png(png_path, sw, sh, px)
-            if page:
+            if page or input_mode:
                 chunk = q.read_until(rb"(?!)", 0.2)
                 blob += chunk
                 serial += chunk
@@ -3374,7 +3648,13 @@ def run_window_stage(image: str, timeout: float,
                     raise Fail(f"window-page: Firefox (pid {pid}) exited "
                                "before the page pixels appeared")
             try:
-                if page:
+                if input_mode:
+                    # The input fixture paints a dark bar, a light panel and
+                    # a large red button.  Require that paint before the
+                    # pointer/keyboard phase, then let that phase assert the
+                    # page's own reaction.
+                    proof = window_input_paint_proof(ppm_path, top["rect"])
+                elif page:
                     if (os.environ.get("FERRUM_FIREFOX_PAGE_NOTEXT") == "1"
                             or os.environ.get("FERRUM_FIREFOX_PAGE_MINIMAL") == "1"):
                         # Diagnostic-only fixture: colour blocks, no text.
@@ -3384,7 +3664,7 @@ def run_window_stage(image: str, timeout: float,
                 else:
                     proof = window_pixel_proof(ppm_path, top["rect"])
             except Fail as e:
-                if not page:
+                if not page and not input_mode:
                     raise
                 last_error = str(e)
                 report["page_last_error"] = last_error
@@ -3403,7 +3683,7 @@ def run_window_stage(image: str, timeout: float,
         report["png"] = png_path
         report["png_sha256"] = file_sha256(png_path)
         report["png_bytes"] = os.path.getsize(png_path)
-        if page:
+        if page or input_mode:
             report["page_url"] = page_url
         if audio:
             # QEMU finalises the WAV header on quit.  Stop the VM explicitly
@@ -3417,6 +3697,18 @@ def run_window_stage(image: str, timeout: float,
             report["audio"] = audio_wav_proof(AUDIO_QEMU_WAV)
             report["audio"]["qemu_wav_sha256"] = file_sha256(AUDIO_QEMU_WAV)
             report["audio"]["qemu_wav_bytes"] = os.path.getsize(AUDIO_QEMU_WAV)
+        if input_mode:
+            # Pointer and keyboard gates: both effects are produced by the
+            # page's own listeners after a QMP event, never by the harness.
+            # The final PNG is the post-input frame so the committed evidence
+            # shows the green toggle state and the typed field.
+            report["input"] = run_window_input_proof(
+                q, top, blob, serial, os.path.dirname(png_path), timeout)
+            q.qmp.screendump(ppm_path)
+            sw2, sh2, px2 = w.read_ppm(ppm_path)
+            write_rgb_png(png_path, sw2, sh2, px2)
+            report["png_sha256"] = file_sha256(png_path)
+            report["png_bytes"] = os.path.getsize(png_path)
         report["result"] = "PASS"
         return True, report
     except Exception as e:  # noqa: BLE001 - the transcript is the evidence
@@ -3527,6 +3819,7 @@ def run_window_stage(image: str, timeout: float,
             os.makedirs(evidence_dir, exist_ok=True)
             evidence_tag = (tag if net_mode else
                             ("window-audio" if audio else
+                             "window-input" if input_mode else
                              "window-page" if page else "window-map"))
             for src, ext in ((log_path, "log"), (json_path, "json"),
                              (png_path, "png")):
@@ -3689,6 +3982,180 @@ def run_window_repeat_stage(image: str, timeout: float, count: int = 10,
                     print(f"  evidence: {dst}")
         if boot_dir:
             shutil.rmtree(boot_dir, ignore_errors=True)
+
+
+def headless_page_net_main(a) -> int:
+    """Headless Firefox loads a real HTTP page through the guest TCP stack.
+
+    This is the network half of the headless path (the screenshot pixel
+    checker already exists), and it does not depend on the e10s content-frame
+    handoff: `--headless --screenshot` renders in the browser process.  The
+    fixture is an ordinary page served by the host over QEMU user networking,
+    so DNS is not exercised (the guest uses the slirp IP); the HTTP request,
+    response, HTML/CSS layout, font selection and the PNG write are real.
+
+    PASS requires:
+      * the shell returns and the command exits 0,
+      * `/disk/ff-net.png` exists, is a valid PNG of at least 320x240 and is
+        not a blank/background-only image (a real block-colour page),
+      * the fixture server recorded a GET for the exact path, and
+      * no forbidden marker (crash, headless-off, TLS fallback) appears.
+    """
+    import http.server
+    import threading
+    print("Firefox on FerrumOS: headless network page (guest TCP/HTTP)")
+    os.makedirs(BUILD, exist_ok=True)
+    image = a.image or a.net_image
+    if not a.skip_image_build and not a.image:
+        try:
+            image = window_image.ensure_image(out=a.net_image,
+                                              rebuild=a.rebuild_image)
+        except window_image.Skip as e:
+            print(f"firefox_test: SKIP network image: {e}", file=sys.stderr)
+            return 2
+    if not os.path.exists(image):
+        print(f"firefox_test: missing image {image}", file=sys.stderr)
+        return 2
+    header_ok, header_note = check_kernel_header(image)
+    print(f"kernel header: {'OK' if header_ok else 'BAD'}: {header_note}")
+    if not header_ok:
+        return 2
+
+    page = (b"<!doctype html><html><head><meta charset=utf-8>"
+            b"<title>FERRUM-HEADLESS-NET</title><style>"
+            b"html,body{margin:0;padding:0;width:100%;height:100%;"
+            b"background:#101820}"
+            b"#band{height:30vh;background:#ffffff;color:#000000;"
+            b"font:bold 40px sans-serif;display:flex;align-items:center;"
+            b"justify-content:center}#row{height:70vh;display:flex}"
+            b"#row div{flex:1 1 0}"
+            b"#r{background:#d00000}#g{background:#00a000}#b{background:#0000d0}"
+            b"</style></head><body><div id=band>FERRUM HEADLESS NETWORK</div>"
+            b"<div id=row><div id=r></div><div id=g></div><div id=b></div>"
+            b"</div></body></html>")
+    seen: list[str] = []
+    lock = threading.Lock()
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            with lock:
+                seen.append(self.path)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(page)))
+            self.end_headers()
+            self.wfile.write(page)
+
+        def log_message(self, *_a):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.2", 0), H)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    boot_dir = tempfile.mkdtemp(prefix="ferrum-ff-netheadless-")
+    boot_image = os.path.join(boot_dir, "disk.img")
+    sparse_copy(image, boot_image)
+    q = Qemu(boot_image, mode="bios",
+             memory=int(os.environ.get("FERRUM_FIREFOX_MEMORY", "2048")),
+             headless_nic="user,model=e1000")
+    report: dict = {"image": image, "url": f"http://10.0.2.2:1/netpage.html",
+                    "server_port": port, "paths": seen, "result": "FAIL"}
+    transcript = bytearray()
+    ok = False
+    try:
+        q.start()
+        boot = q.read_until(SHELL_PROMPT, 600)
+        transcript += boot
+        if re.search(SHELL_PROMPT, boot, re.M) is None:
+            raise Fail("netheadless: no shell prompt")
+        # QEMU user-net maps guest 10.0.2.2 to the host loopback, so serve on
+        # a host port and point the guest at the slirp gateway with that port.
+        # (The guest port is the host port: slirp forwards by port number.)
+        report["url"] = f"http://10.0.2.2:{port}/netpage.html"
+        # A profile on /disk makes every Firefox profile write an FFS2
+        # commit; under TCG that is tens of seconds each and dominates the
+        # run.  The README documents the supported alternative: an empty
+        # memfs profile keeps profile state off the disk while the PNG still
+        # lands on /disk.  This stage is about the network page, not profile
+        # persistence (the `nss`/`headless` stages cover the seeded profile).
+        # Use the same seeded profile the working `headless` stage uses.
+        # (A memfs copy would avoid per-write FFS2 commits, but the guest
+        # shell is a line-oriented console, not a PTY: interleaving setup
+        # commands with the harness's prompt reads misfires, and the staged
+        # profiles.ini names the /disk path absolutely.)  The stage timeout
+        # therefore covers the profile writes, which are slow under TCG.
+        cmd = ("linux /disk/firefox/firefox-bin --headless --no-remote "
+               f"--profile {PROFILE} --screenshot /disk/ff-net.png "
+               f"{report['url']}")
+        # `linux` spawns and returns; wait for the process to exit.  Startup
+        # under TCG is slow, and the first run also creates every profile
+        # file, so the wait uses the full stage timeout.
+        end = time.time() + max(a.timeout, 3600.0)
+        q.send(cmd)
+        while time.time() < end:
+            chunk = q.read_until(rb"(?!)", 5)
+            transcript += chunk
+            if b"linux: pid" in transcript and re.search(
+                    rb"linux: pid \d+ exited \(0\)", transcript):
+                break
+        exited = re.search(rb"linux: pid \d+ exited \(0\)", transcript)
+        report["exited_zero"] = exited is not None
+        if exited is None:
+            raise Fail("netheadless: Firefox did not exit 0; serial tail:\n"
+                       + bytes(transcript)[-4000:].decode("utf-8", "replace"))
+        with lock:
+            report["paths"] = list(seen)
+        if "/netpage.html" not in seen:
+            raise Fail("netheadless: the fixture server never received "
+                       f"GET /netpage.html (saw {seen})")
+        png_host = extract_guest(boot_image, "/disk/ff-net.png", boot_dir)
+        if not png_host:
+            raise Fail("netheadless: Firefox wrote no /disk/ff-net.png")
+        data = open(png_host, "rb").read()
+        stats = png_stats(data)
+        report["png"] = stats
+        report["png_host"] = png_host
+        os.replace(png_host, os.path.join(BUILD, "firefox-net-headless.png"))
+        report["png_host"] = os.path.join(BUILD, "firefox-net-headless.png")
+        if stats["width"] < 320 or stats["height"] < 240:
+            raise Fail(f"netheadless: PNG is {stats['width']}x{stats['height']}")
+        if stats["nonbackground_pct"] < 20.0:
+            raise Fail("netheadless: PNG is essentially blank "
+                       f"({stats['nonbackground_pct']}% non-background); the "
+                       "network page did not render")
+        if stats["red_pct"] < 1.0 or stats["green_pct"] < 1.0 \
+                or stats["blue_pct"] < 1.0:
+            raise Fail("netheadless: the three fixture blocks are not all "
+                       f"present (rgb {stats['red_pct']}/"
+                       f"{stats['green_pct']}/{stats['blue_pct']}%)")
+        ok = True
+        report["result"] = "PASS"
+        return 0
+    except Fail as e:
+        report["error"] = str(e)
+        print(f"  FAIL: {e}")
+        return 1
+    finally:
+        try:
+            q.stop()
+        except Exception:
+            pass
+        try:
+            srv.shutdown()
+        except Exception:
+            pass
+        with open(os.path.join(BUILD, "firefox-net-headless.log"), "wb") as f:
+            f.write(bytes(transcript))
+        with open(os.path.join(BUILD, "firefox-net-headless.json"), "w") as f:
+            json.dump(report, f, indent=1, sort_keys=True)
+            f.write("\n")
+        print(f"  serial: {os.path.join(BUILD, 'firefox-net-headless.log')}")
+        print(f"  report: {os.path.join(BUILD, 'firefox-net-headless.json')}")
+        if ok:
+            print(f"  png: {os.path.join(BUILD, 'firefox-net-headless.png')} "
+                  f"sha256 {file_sha256(os.path.join(BUILD, 'firefox-net-headless.png'))}")
+        shutil.rmtree(boot_dir, ignore_errors=True)
 
 
 def window_net_main(a) -> int:
@@ -4071,9 +4538,11 @@ def window_repeat_main(a) -> int:
 
 def window_main(a) -> int:
     audio = a.stage == "window-audio"
+    input_mode = a.stage == "window-input"
     page = a.stage == "window-page" or audio
     print("Firefox on FerrumOS: non-headless Wayland window "
           + ("(audio page)" if audio
+             else "(pointer/keyboard input)" if input_mode
              else "(local page)" if page else "(about:blank)"))
     if a.mode == "uefi":
         print("firefox_test: the window M1 stage is BIOS-only; UEFI is not "
@@ -4111,10 +4580,13 @@ def window_main(a) -> int:
     if not header_ok:
         return 2
     ok, report = run_window_stage(image, a.timeout, a.evidence_dir, page=page,
-                                  audio=audio)
+                                  audio=audio,
+                                  input_mode=input_mode,
+                                  url=(WINDOW_INPUT_URL if input_mode else None))
     print()
     print("Firefox Wayland window (M1: "
-          + ("local page content)" if page else "blank xdg_toplevel)"))
+          + ("pointer/keyboard input)" if input_mode else
+             "local page content)" if page else "blank xdg_toplevel)"))
     # Process-lifecycle evidence, printed in both outcomes: a content process
     # that exited or was killed and replaced is invisible to a "some content
     # process is alive" check, but it is exactly what the per-pid census and
@@ -4166,7 +4638,7 @@ def window_main(a) -> int:
                   f"NSpid={p['nspid']}")
         print("  PASS sandbox env: MOZ_DISABLE_CONTENT_SANDBOX is unset; "
               "MOZ_FORCE_DISABLE_E10S is unset; MOZ_SANDBOX_LOGGING=1")
-        if page:
+        if page and not input_mode:
             blocks = px["blocks"]
             print(f"  PASS page: {WINDOW_PAGE_URL} inside the mapped toplevel")
             print(f"  PASS pixels: QMP {px['scanout'][0]}x{px['scanout'][1]}, "
@@ -4183,6 +4655,22 @@ def window_main(a) -> int:
                   f"{px['band_text_pixels']} px "
                   f"(>={WINDOW_PAGE_TEXT_MIN}); blocks start y="
                   f"{px['block_top']}")
+        elif input_mode:
+            print(f"  PASS page: {report.get('page_url')} inside the mapped "
+                  "toplevel")
+            print(f"  PASS paint: QMP {px['scanout'][0]}x{px['scanout'][1]}, "
+                  f"dark bar {px['dark_px']} px, light panel "
+                  f"{px['light_px']} px, red button {px['red_px']} px")
+            inp = report.get("input", {})
+            b = inp.get("before", {})
+            a2 = inp.get("after_click", {})
+            print(f"  PASS pointer: QMP click at {a2.get('click')} -> page "
+                  f"listener toggled the button (red {b.get('red_px')} -> "
+                  f"{a2.get('red_px')} px, green {b.get('green_px')} -> "
+                  f"{a2.get('green_px')} px)")
+            t = inp.get("after_type", {})
+            print(f"  PASS keyboard: QMP keys {inp.get('qcodes')} typed into "
+                  f"the focused field -> toplevel title {t.get('title')!r}")
         else:
             print(f"  PASS pixels: QMP {px['scanout'][0]}x{px['scanout'][1]}, "
                   f"lower {int(WINDOW_CONTENT_BAND * 100)}% near-white "
@@ -4227,7 +4715,8 @@ def main() -> int:
     ap.add_argument("--stage", choices=("version", "wrapper", "headless", "page", "nss",
                                         "window", "window-page", "window-net",
                                         "window-audio", "window-audio-headless",
-                                        "window-nss",
+                                        "window-nss", "window-input",
+                                        "headless-net",
                                         "window-repeat", "all"),
                     default="all")
     ap.add_argument("--log", default=os.path.join(BUILD, "firefox-test.log"))
@@ -4244,7 +4733,7 @@ def main() -> int:
                     help="copy the window serial/JSON/PNG evidence here")
     a = ap.parse_args()
 
-    if a.stage in ("window", "window-page", "window-audio"):
+    if a.stage in ("window", "window-page", "window-audio", "window-input"):
         return window_main(a)
     if a.stage == "window-audio-headless":
         return window_audio_headless_main(a)
@@ -4252,6 +4741,8 @@ def main() -> int:
         return window_net_main(a)
     if a.stage == "window-nss":
         return window_nss_main(a)
+    if a.stage == "headless-net":
+        return headless_page_net_main(a)
     if a.stage == "window-repeat":
         return window_repeat_main(a)
 

@@ -53,6 +53,23 @@ pub struct Style {
     pub align_items: u8, // 1 start, 2 center, 3 end, 4 stretch
     pub flex_grow: u8,
     pub gap: i16,
+    /// 0 unset, 1 normal (collapsible whitespace, wrapping), 2 nowrap,
+    /// 3 pre (preserve whitespace and newlines).
+    pub white_space: u8,
+    /// 0 unset, 1 uppercase, 2 lowercase.  Text-transform applies to the
+    /// painted glyphs, not to the DOM text.
+    pub text_case: u8,
+    /// 0 unset, 1 line-through.
+    pub strike: u8,
+    /// Extra pixels between glyphs; /16 (CSS sub-pixel precision), 0 = none.
+    pub letter_spacing: i16,
+    /// -1 unset; 0..=100 percent when specified (opacity is inherited).
+    pub opacity: i16,
+    /// The resolved `opacity` as a 0..=255 multiplier (255 = fully opaque).
+    pub alpha: u8,
+    /// 1 when `box-sizing: border-box` was set; layout subtracts the
+    /// padding and border from the specified width/height.
+    pub border_box: u8,
 }
 
 pub const DISPLAY_NONE: u8 = 1;
@@ -104,6 +121,13 @@ impl Style {
             align_items: 0,
             flex_grow: 0,
             gap: I_UNSET,
+            white_space: 0,
+            text_case: 0,
+            strike: 0,
+            letter_spacing: 0,
+            opacity: I_UNSET,
+            alpha: 255,
+            border_box: 0,
         }
     }
 
@@ -119,6 +143,13 @@ impl Style {
         s.underline = self.underline;
         s.align = self.align;
         s.line_h = self.line_h;
+        // `white-space`, `text-transform`, `letter-spacing` and `opacity`
+        // are inherited CSS properties; the strike-through line is not.
+        s.white_space = self.white_space;
+        s.text_case = self.text_case;
+        s.letter_spacing = self.letter_spacing;
+        s.opacity = self.opacity;
+        s.alpha = self.alpha;
         s
     }
 
@@ -229,6 +260,24 @@ impl Style {
         if o.gap >= 0 {
             self.gap = o.gap;
         }
+        if o.white_space != 0 {
+            self.white_space = o.white_space;
+        }
+        if o.text_case != 0 {
+            self.text_case = o.text_case;
+        }
+        if o.strike != 0 {
+            self.strike = o.strike;
+        }
+        if o.letter_spacing != 0 {
+            self.letter_spacing = o.letter_spacing;
+        }
+        if o.opacity >= 0 {
+            self.opacity = o.opacity;
+        }
+        if o.border_box != 0 {
+            self.border_box = o.border_box;
+        }
     }
 
     pub fn finalize(&mut self) {
@@ -326,6 +375,14 @@ impl Style {
         if self.gap < 0 {
             self.gap = 0;
         }
+        if self.white_space == 0 {
+            self.white_space = 1;
+        }
+        if self.opacity < 0 {
+            self.opacity = 100;
+        }
+        // Percent (0..=100) -> 0..=255 multiplier.
+        self.alpha = ((self.opacity.clamp(0, 100) as u32 * 255 + 50) / 100) as u8;
     }
 
     #[inline]
@@ -341,6 +398,26 @@ impl Style {
     #[inline]
     pub fn is_underline(&self) -> bool {
         self.underline == 1
+    }
+
+    #[inline]
+    pub fn is_strike(&self) -> bool {
+        self.strike == 1
+    }
+
+    #[inline]
+    pub fn is_nowrap(&self) -> bool {
+        self.white_space == 2
+    }
+
+    #[inline]
+    pub fn is_pre(&self) -> bool {
+        self.white_space == 3
+    }
+
+    #[inline]
+    pub fn spacing_px(&self) -> i32 {
+        (self.letter_spacing as i32) / 16
     }
 
     #[inline]

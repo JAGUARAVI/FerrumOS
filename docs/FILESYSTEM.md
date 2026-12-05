@@ -1075,6 +1075,15 @@ Known gaps:
   is no kernel reflink.
 * **One transaction per mutation.**  No write-back cache, write coalescing or journal batching.  Every written
   block has a checksum entry and every mutation rebuilds the derived checksum/free/refcount/root trees.
+* **Grouping is explicit, not a cache.**  A caller that needs a burst (a
+  package install, a browser-profile flush) opens the grouped transaction
+  (`SYS_FS_TXN` 110, both ABIs, process leader only): mutations stay in the
+  in-memory dirty overlay and one final publish path-copies each changed tree
+  once.  This is explicit batching, not write-back: there is still no
+  background coalescing and no journal.  `tests/linux/fs_txn_probe.c` measures
+  the grouping (24 files: one or two publications, not 24), and
+  `/proc/ffs2stat` reports the per-mount `generation`/`sequence` a caller
+  samples before and after.
 * **FAT32 is not crash-safe.**  Duplicate FATs are written sequentially, FSInfo is a hint, and there is no
   journal.  FAT32 cannot persist mode/uid/gid, xattrs, ACLs, links or separate timestamps; non-ASCII LFN names
   decode as `?`.

@@ -1618,10 +1618,10 @@ pub fn remove(mount: u8) -> Result<(), Error> {
 ///
 /// The package manager brackets its install transaction with this call so
 /// hundreds of file/directory mutations produce one durable superblock
-/// publication instead of one per operation.  Only one native task may own a
-/// batch, and only one writable FerrumFS2 volume is selected (the data
-/// partition on this system).  Non-FFS2 roots simply report that no batch is
-/// available; callers must keep working unbatched.
+/// publication instead of one per operation.  Only one process leader may own
+/// a batch (native or Linux ABI), and only one writable FerrumFS2 volume is
+/// selected (the data partition on this system).  Non-FFS2 roots simply report
+/// that no batch is available; callers must keep working unbatched.
 pub fn ffs2_batch_begin(pid: u32) -> Result<(), Error> {
     let _g = MOUNT_LOCK.lock();
     if BATCH_OWNER.load(Ordering::Acquire) != 0 {
@@ -1679,6 +1679,56 @@ pub fn ffs2_batch_release(pid: u32) {
 
 pub fn ffs2_batch_owner() -> u32 {
     BATCH_OWNER.load(Ordering::Acquire)
+}
+
+/// One row of live FerrumFS2 state for `/proc/ffs2stat`.  This is the
+/// authoritative per-mount commit surface: `generation`, the committed
+/// `sequence`, the total/free block counts and whether a grouped commit is
+/// active.  A reader that needs "how many commits did this workload cost"
+/// samples `sequence` before and after the work.
+pub struct Ffs2Stat {
+    pub mount: u8,
+    pub point: [u8; MOUNT_PATH_MAX],
+    pub point_len: u8,
+    pub generation: u64,
+    pub sequence: u64,
+    pub total_blocks: u64,
+    pub free_blocks: u64,
+    pub batching: bool,
+    pub batch_owner: u32,
+}
+
+/// Visit every live FerrumFS2 mount.  The callback runs under the mount lock,
+/// so it must not call back into the mount layer.
+pub fn ffs2_for_each<F: FnMut(&Ffs2Stat)>(mut f: F) {
+    let _g = MOUNT_LOCK.lock();
+    unsafe {
+        for i in 1..MAX_MOUNTS {
+            let Some(m) = mnt_get(i) else { continue };
+            if !m.used {
+                continue;
+            }
+            let FsImpl::Ffs2(fs) = &m.fs else { continue };
+            let mut row = Ffs2Stat {
+                mount: i as u8,
+                point: m.point,
+                point_len: m.point_len,
+                generation: 0,
+                sequence: 0,
+                total_blocks: 0,
+                free_blocks: 0,
+                batching: fs.batch_active(),
+                batch_owner: BATCH_OWNER.load(Ordering::Acquire),
+            };
+            if let Some(sb) = fs.superblock() {
+                row.generation = sb.generation;
+                row.sequence = sb.sequence;
+                row.total_blocks = sb.total_blocks;
+            }
+            row.free_blocks = fs.free_blocks();
+            f(&row);
+        }
+    }
 }
 
 /// Encoded `st_dev` for a mount: memfs/devtmpfs are 0:0, block-backed mounts
