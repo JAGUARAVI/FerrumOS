@@ -224,7 +224,7 @@ def run_one(mode: str, work: str, keep: bool) -> tuple[bool, str, bytes]:
 
         # ---- pam_faillock unlock_time resets the tally ------------------
         # The window is measured from the authoritative realtime clock, so a
-        # shell `sleep 21` (unlock_time=20) must clear it.
+        # shell `sleep 21000` ms (unlock_time=20 s) must clear it.
         # pamlock has deny=2 unlock_time=20; two failures lock, a third
         # failure after expiry must count as the *first* of a new window, so
         # a second post-expiry failure locks again rather than a wrong-password
@@ -235,7 +235,8 @@ def run_one(mode: str, work: str, keep: bool) -> tuple[bool, str, bytes]:
         out = cmd(s, "run /disk/bin/pamtest bad pamlock ferrum wrong2", b"PAMTEST-RESULT", 900)
         transcript += out
         expect(out, b"PAMTEST-AUTH-DENIED code=11", 0, 10)
-        out = cmd(s, "sleep 21", b"ferrum:/# ", 60)
+        # The kernel monitor `sleep` takes milliseconds: 21 s = 21000.
+        out = cmd(s, "sleep 21000", b"ferrum:/# ", 120)
         out = cmd(s, "run /disk/bin/pamtest auth pamlock ferrum ferrum", b"PAMTEST-RESULT", 900)
         transcript += out
         expect(out, b"PAMTEST-AUTH-OK", 0, 10)

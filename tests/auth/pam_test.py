@@ -427,7 +427,8 @@ def run(work: str, image: str, keep: bool) -> tuple[bool, str, bytes]:
         out = cmd("run /disk/bin/pamtest bad pamlock ferrum ferrum",
                   b"PAMTEST-RESULT", 900)
         expect(out, b"PAMTEST-AUTH-DENIED code=11", "locked account rejects correct")
-        out = cmd("sleep 21", b"ferrum:/# ", 60)
+        # The kernel monitor `sleep` takes milliseconds: 21 s = 21000.
+        out = cmd("sleep 21000", b"ferrum:/# ", 120)
         out = cmd("run /disk/bin/pamtest auth pamlock ferrum ferrum",
                   b"PAMTEST-RESULT", 900)
         expect(out, b"PAMTEST-AUTH-OK", "lockout expires")
