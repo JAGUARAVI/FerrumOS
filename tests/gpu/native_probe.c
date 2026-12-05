@@ -103,7 +103,7 @@ struct ferrum_hw_info {
     uint32_t display_width, display_height, pitch, modes, heads;
     uint32_t psp_version, smu_version, link_rate, link_lanes, edid_ok;
     uint64_t wpr2_base, wpr2_size;
-    uint32_t gsp_state, submissions;
+    uint32_t gsp_state, submissions, irq_vector, irq_count;
     uint64_t last_fence;
     uint32_t reserved;
 };

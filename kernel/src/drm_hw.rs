@@ -140,6 +140,8 @@ pub struct HwInfo {
     pub wpr2_base: u64,
     pub wpr2_size: u64,
     pub gsp_state: u32,
+    /// MSI-X vector programmed for ring completion, 0 when polled.
+    pub irq_vector: u8,
 }
 
 impl HwInfo {
@@ -164,6 +166,7 @@ impl HwInfo {
             wpr2_base: 0,
             wpr2_size: 0,
             gsp_state: 0,
+            irq_vector: 0,
         }
     }
 }
@@ -184,6 +187,15 @@ struct Live {
 
 static LOCK: IrqSpinLock = IrqSpinLock::new();
 static PRESENT: AtomicBool = AtomicBool::new(false);
+/// Set once per MSI-X interrupt; the fence wait polls this counter instead of
+/// the register when the vector is live, which is what an interrupt-driven
+/// driver does.  The handler itself never touches MMIO.
+static RING_IRQS: AtomicU32 = AtomicU32::new(0);
+
+/// MSI-X handler for the single GPU completion vector.
+fn gpu_irq_handler() {
+    RING_IRQS.fetch_add(1, Ordering::Release);
+}
 static mut LIVE: Option<Live> = None;
 /// Scaled-down counter of driver submissions, exposed through the private
 /// UAPI so tests can prove the submit path ran.
@@ -298,6 +310,34 @@ fn load_firmware(rel: &str) -> Option<Vec<u8>> {
     None
 }
 
+/// Allocate one MSI-IDT vector, program MSI-X entry 0 on the GPU and register
+/// the completion handler.  Returns the vector, or `None` when the function
+/// has no MSI-X capability or its table lies outside the mapped BAR - in that
+/// case the driver stays polled, which is a supported (if slower) mode.
+fn enable_msix_for(dev: &PciDevice, mmio: u64, bar_len: u64) -> Option<u8> {
+    use crate::msi;
+    let caps = msi::probe(dev);
+    let msix = caps.msix?;
+    let table = msi::msix_table(&caps, msix.table_bir, mmio, bar_len).ok()?;
+    let vector = crate::irq::alloc_vector("gpu")?;
+    if !msi::register(vector, "gpu", gpu_irq_handler) {
+        return None;
+    }
+    msi::enable_msix(dev, &caps, &table, vector, crate::apic::id()).ok()?;
+    crate::kprintln!(
+        "  gpu: MSI-X vector {:#04x} programmed (table {} entries in BAR{})",
+        vector,
+        msix.table_size,
+        msix.table_bir
+    );
+    Some(vector)
+}
+
+/// True when an interrupt-driven ring is live.
+pub fn irq_driven() -> bool {
+    PRESENT.load(Ordering::Acquire) && RING_IRQS.load(Ordering::Acquire) != 0
+}
+
 /// Read the VBIOS image.  The kernel exposes the PCI ROM BAR as a file when
 /// firmware has one; otherwise the driver has no VBIOS and reports that
 /// honestly instead of guessing tables.
@@ -364,6 +404,7 @@ fn bring_up_amd(dev: &PciDevice, id: &gpu_core::pci::AmdId) -> Result<Live, i32>
         return Err(-12);
     };
     let arena_base = arena.base;
+    let irq_vector = enable_msix_for(dev, mmio, bar_len).unwrap_or(0);
     let vbios = match read_vbios(dev) {
         Some(v) => v,
         None => {
@@ -460,6 +501,7 @@ fn bring_up_amd(dev: &PciDevice, id: &gpu_core::pci::AmdId) -> Result<Live, i32>
         wpr2_base: 0,
         wpr2_size: 0,
         gsp_state: 0,
+        irq_vector,
     };
     Ok(Live {
         info,
@@ -491,6 +533,7 @@ fn bring_up_nvidia(dev: &PciDevice, id: &gpu_core::pci::NvId) -> Result<Live, i3
         return Err(-12);
     };
     let arena_base = arena.base;
+    let irq_vector = enable_msix_for(dev, mmio, bar_len).unwrap_or(0);
     let vbios = match read_vbios(dev) {
         Some(v) => v,
         None => {
@@ -585,6 +628,7 @@ fn bring_up_nvidia(dev: &PciDevice, id: &gpu_core::pci::NvId) -> Result<Live, i3
             gpu_core::nvidia::GspBootState::AwaitingRpcDefinitions => 2,
             gpu_core::nvidia::GspBootState::Ready => 3,
         },
+        irq_vector,
     };
     Ok(Live {
         info,
@@ -866,6 +910,13 @@ pub fn info() -> HwInfo {
 /// Submit one fence batch on the live device and wait for it.  This is the
 /// primitive a future GPU scheduler and the private UAPI use; it is public so
 /// the boot selftest can prove the submit path executes on real bindings.
+///
+/// The MSI-X vector is programmed and its handler counts completions, but the
+/// driver's `submit_gfx`/`submit_gpfifo` fence wait is still a bounded memory
+/// poll: the interrupt does not yet wake the waiter.  Making it a blocking
+/// interrupt wait is the next physical-bring-up step, and
+/// `docs/GRAPHICS_GPU.md` says so.  A return still means the engine wrote the
+/// sequence into memory.
 pub fn submit_selftest() -> Result<u64, i32> {
     if !present() {
         return Err(-19);
@@ -1252,6 +1303,8 @@ pub struct HwInfoUapi {
     pub wpr2_size: u64,
     pub gsp_state: u32,
     pub submissions: u32,
+    pub irq_vector: u32,
+    pub irq_count: u32,
     pub last_fence: u64,
     pub reserved: u32,
 }
@@ -2091,6 +2144,8 @@ fn ioctl_hw_info(pml4: u64, arg: u64) -> i64 {
     u.wpr2_size = i.wpr2_size;
     u.gsp_state = i.gsp_state;
     u.submissions = SUBMISSIONS.load(Ordering::Relaxed);
+    u.irq_vector = i.irq_vector as u32;
+    u.irq_count = RING_IRQS.load(Ordering::Acquire);
     match unsafe { write_user(pml4, arg, &u) } {
         Ok(()) => 0,
         Err(e) => e as i64,

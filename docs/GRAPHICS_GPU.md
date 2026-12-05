@@ -76,9 +76,11 @@ correct on silicon.  Specifically, the following are *not* hardware-proven:
 3. Display electrical behaviour: DP link training against a real sink,
    pre-emphasis/voltage-swing tables per silicon revision, and panel power
    sequencing.
-4. Interrupt delivery.  Both drivers poll their rings inside the submission
-   call.  MSI-X is discovered (`kernel/src/msi.rs`) but not wired to these
-   rings yet.
+4. Interrupt delivery.  A ring-completion MSI-X vector is allocated,
+   programmed and its handler counts interrupts (`irq_vector`/`irq_count` in
+   the HW_INFO UAPI), but `submit_gfx`/`submit_gpfifo` still *poll* the fence
+   in memory; the interrupt does not yet wake the waiter.  Converting the
+   wait to a blocking interrupt wait is the next step.
 5. GSP-RPC.  The queue mechanics and message framing are implemented; the
    *opcodes* are not published and are deliberately not invented.  A physical
    Turing+ bring-up must import the command definitions from the MIT-licensed
@@ -115,8 +117,9 @@ Smallest first step, then in order:
 3. Install `linux-firmware` under `/disk/lib/firmware` and confirm the PSP
    accepts each blob (the log distinguishes missing vs. rejected).
 4. Attach a DP/HDMI panel; verify EDID and link training, then a modeset.
-5. Wire one MSI-X vector per ring and replace the polled wait in
-   `gfx_kick_and_wait`/`submit_gpfifo` with an interrupt + fence wait.
+5. Replace the polled fence wait in `gfx_kick_and_wait`/`submit_gpfifo` with
+   a blocking wait on the (already programmed) completion vector, and add one
+   vector per ring.
 6. For NVIDIA Turing+: provide the GSP blobs, verify WPR2 lock and GSP-ready,
    then port the RPC opcode table from `open-gpu-kernel-modules` and issue the
    first real RPC (e.g. `GET_SUPPORTED_FEATURES`).
