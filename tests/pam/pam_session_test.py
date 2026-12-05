@@ -308,7 +308,9 @@ def c_client_phase(s, tag: str, transcript: bytearray) -> None:
     expect(out, b"PAMTEST-ENV FERRUM_PAM_ENV=1", 0, 10)
     expect(out, b"PAMTEST-ENV PAM_KEYINIT=unavailable", 0, 10)
     expect(out, b"PAMTEST-ENV PAM_GNOME_KEYRING=unavailable", 0, 10)
-    expect(out, b"PAMTEST-ENV PAM_LIMITS_NOFILE=1024", 0, 10)
+    # limits.d/10-nofile.conf overrides limits.conf (lexical order).
+    expect(out, b"PAMTEST-ENV PAM_LIMITS_NOFILE=2048", 0, 10)
+    expect(out, b"PAMTEST-ENV PAM_LIMITS_NOFILE_HARD=8192", 0, 10)
     expect(out, b"PAMTEST-ENV PAM_UMASK=0022", 0, 10)
     expect(out, b"PAMTEST-UMASK mode=644", 0, 10)
     out = cmd(s, "run /bin/loginctl --address /run/dbus/system_bus_socket list-sessions",

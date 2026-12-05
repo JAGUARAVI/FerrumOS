@@ -129,7 +129,9 @@ def make_image(work: str) -> str:
         "libpam_systemd.so", "libpam_loginuid.so", "libpam_securetty.so",
         "libpam_motd.so", "libpam_mail.so", "libpam_umask.so",
         "libpam_faillock.so", "libpam_pwquality.so", "libpam_keyinit.so",
-        "libpam_gnome_keyring.so", "pamtest",
+        "libpam_gnome_keyring.so", "libpam_access.so", "libpam_time.so",
+        "libpam_group.so", "libpam_faildelay.so", "libpam_mkhomedir.so",
+        "pamtest",
     )
     need = [os.path.join(PAM, n) for n in modules]
     for p in need:
@@ -146,13 +148,23 @@ def make_image(work: str) -> str:
         "pamtest", "ferrum-auth", "ferrum-account", "ferrum-password",
         "pamlock", "pamtty", "pambad", "pamdeny", "pampermit", "pamnologin",
         "common-auth", "common-account", "common-password", "common-session",
-        "gdm-password", "sddm", "polkit-1",
+        "gdm-password", "sddm", "polkit-1", "pamaccess", "pamtime",
+        "pamgroup", "pamhomedir", "pamdelay", "pamknown", "pamjump",
+        "pamjumpbad", "pamsubstack", "pamhist",
     )
     for name in services:
         files.append((os.path.join(ROOT, "tests", "pam", "pam.d", name),
                       "/etc/pam.d/" + name))
     files.append((os.path.join(ROOT, "tests", "pam", "limits.conf"),
                   "/etc/security/limits.conf"))
+    files.append((os.path.join(ROOT, "tests", "pam", "limits.d-nofile.conf"),
+                  "/etc/security/limits.d/10-nofile.conf"))
+    files.append((os.path.join(ROOT, "tests", "pam", "access.conf"),
+                  "/etc/security/access.conf"))
+    files.append((os.path.join(ROOT, "tests", "pam", "time.conf"),
+                  "/etc/security/time.conf"))
+    files.append((os.path.join(ROOT, "tests", "pam", "group.conf"),
+                  "/etc/security/group.conf"))
     files.append((os.path.join(ROOT, "tests", "pam", "securetty"),
                   "/etc/securetty"))
     files.append((os.path.join(ROOT, "tests", "pam", "environment"),
@@ -296,13 +308,70 @@ def run(work: str, image: str, keep: bool) -> tuple[bool, str, bytes]:
         expect(out, b"PAM-MSG-INFO Welcome to FerrumOS", "pam_motd")
         expect(out, b"PAM-MSG-INFO You have", "pam_mail message")
         expect(out, b"PAMTEST-ENV LANG=C.UTF-8", "pam_env LANG")
-        expect(out, b"PAMTEST-ENV PAM_LIMITS_NOFILE=1024", "pam_limits soft")
-        expect(out, b"PAMTEST-ENV PAM_LIMITS_NOFILE_HARD=4096", "pam_limits hard")
+        # limits.d/10-nofile.conf overrides limits.conf (lexical order).
+        expect(out, b"PAMTEST-ENV PAM_LIMITS_NOFILE=2048", "pam_limits soft")
+        expect(out, b"PAMTEST-ENV PAM_LIMITS_NOFILE_HARD=8192", "pam_limits hard")
         expect(out, b"PAMTEST-ENV PAM_LIMITS_ENFORCE=0", "limits honesty")
         expect(out, b"PAMTEST-SESSION-CLOSE rc=0", "session close")
         expect(out, b"PAMTEST-RESULT PASS", "session result")
         out = cmd("run /bin/loginctl --address /test/system_bus_socket list-sessions",
                   b"LOGINCTL-SESSIONS count=0", 60)
+
+        # Module-policy surfaces through the same real C client: pam_access
+        # reads access.conf, pam_time reads time.conf, pam_group grants real
+        # supplementary groups and pam_mkhomedir creates the home.
+        for command, rc, what in (
+            ("acct-rhost pamaccess ferrum 192.168.5.9 console", 0, "cidr allow"),
+            ("acct-rhost pamaccess ferrum 10.9.9.7 console", 6, "cidr deny"),
+            ("acct-rhost pamaccess blocked 192.168.5.9 console", 6, "account deny"),
+            ("acct-rhost pamtime ferrum 127.0.0.1 console", 0, "time allow"),
+            ("acct-rhost pamtime blocked 127.0.0.1 console", 6, "time deny"),
+        ):
+            out = cmd("run /disk/bin/pamtest " + command, b"PAMTEST-RESULT", 300)
+            expect(out, b"PAMTEST-ACCT rc=%d" % rc, what)
+        cmd("rm -rf /home/newuser 2>/dev/null", b"ferrum:/# ", 120)
+        out = cmd("run /disk/bin/pamtest session-modules pamhomedir newuser",
+                  b"PAMTEST-RESULT", 600)
+        expect(out, b"PAMTEST-SESSION-OPEN rc=0", "pam_mkhomedir open")
+        expect(out, b"PAMTEST-ENV PAM_MKHOMEDIR=1", "pam_mkhomedir marker")
+        expect(out, b"PAMTEST-UMASK mode=770", "pam_mkhomedir umask")
+        out = cmd("cat /home/newuser/.profile", b"ferrum:/# ", 120)
+        expect(out, b"FERRUM_SKEL=1", "pam_mkhomedir skel copy")
+        out = cmd("run /disk/bin/pamtest session-modules pamgroup ferrum",
+                  b"PAMTEST-RESULT", 600)
+        expect(out, b"PAMTEST-ENV PAM_GROUP_ADDED=25,29", "pam_group grant")
+        expect(out, b"PAMTEST-GROUPS uid=0", "kernel group view")
+        print("  PASS pam_access/pam_time/pam_group/pam_mkhomedir", flush=True)
+
+        # Control-flow semantics: jump/done/reset/substack and a bad jump.
+        out = cmd("run /disk/bin/pamtest auth pamjump ferrum ferrum",
+                  b"PAMTEST-RESULT", 1200)
+        expect(out, b"PAMTEST-AUTH-OK", "jump success path")
+        out = cmd("run /disk/bin/pamtest bad pamjump ferrum wrong",
+                  b"PAMTEST-RESULT", 1200)
+        expect(out, b"PAMTEST-AUTH-DENIED code=7", "jump deny path")
+        out = cmd("run /disk/bin/pamtest acct pamjump ferrum",
+                  b"PAMTEST-RESULT", 300)
+        expect(out, b"PAMTEST-ACCT rc=0", "reset control")
+        out = cmd("run /disk/bin/pamtest auth pamjumpbad ferrum ferrum",
+                  b"PAMTEST-RESULT", 300)
+        expect(out, b"PAMTEST-AUTH rc=6", "bad jump past end")
+        out = cmd("run /disk/bin/pamtest auth pamsubstack ferrum ferrum",
+                  b"PAMTEST-RESULT", 1200)
+        expect(out, b"PAMTEST-AUTH-OK", "substack success")
+        print("  PASS jump/done/reset/substack", flush=True)
+
+        # pam_unix remember=N: a token in history is rejected.
+        out = cmd("run /disk/bin/pamtest chauthtok pamhist ferrum ferrum Hist-Pass-77",
+                  b"PAMTEST-RESULT", 1800)
+        expect(out, b"PAMTEST-CHAUTHTOK-OK", "history first change")
+        out = cmd("run /disk/bin/pamtest chauthtok pamhist ferrum Hist-Pass-77 ferrum",
+                  b"PAMTEST-RESULT", 1800)
+        expect(out, b"PAMTEST-CHAUTHTOK-OK", "history change back")
+        out = cmd("run /disk/bin/pamtest chauthtok pamhist ferrum ferrum Hist-Pass-77",
+                  b"PAMTEST-RESULT", 1800)
+        expect(out, b"PAMTEST-CHAUTHTOK rc=20", "history reuse rejected")
+        print("  PASS pam_unix remember history", flush=True)
 
         # A live session is visible through logind while it is open.
         out = cmd("rm /tmp/pam-release", b"ferrum:/# ", 60)
