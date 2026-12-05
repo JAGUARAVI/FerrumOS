@@ -256,16 +256,16 @@ def make_disk(work: str, libs: list[tuple[str, str]]) -> str:
     shutil.copyfile(FS_BASE, fs)
     hostfs = build_hostfs()
     for name, src in BINS.items():
-        put(hostfs, fs, src, f"/disk/bin/{name}")
+        put(hostfs, fs, src, f"/bin/{name}")
     for src, guest in libs:
         put(hostfs, fs, src, guest)
     service = os.path.join(WORKBIN, "glib-service")
-    put(hostfs, fs, service, "/disk/bin/glib-service")
+    put(hostfs, fs, service, "/bin/glib-service")
     for name, text in SCRIPTS.items():
         path = os.path.join(work, name)
         with open(path, "w", encoding="ascii") as f:
             f.write(text)
-        put(hostfs, fs, path, f"/disk/scripts/{name}")
+        put(hostfs, fs, path, f"/scripts/{name}")
     with open(os.path.join(work, "glib-service.service"), "w",
               encoding="ascii") as f:
         f.write(SERVICE_FILE)
@@ -444,7 +444,9 @@ def run(disk: str, timeout: int, keep: bool) -> None:
         need(mon, b"Monitoring signals", "gdbus monitor ready")
         out = run_cmd(s, "run /bin/sh /disk/scripts/gdbus-arg-filter.sh",
                       b"ferrum:/# ", timeout)
-        sig = s.serial.read_until(b"org.ferrum.GlibService.Emitted", 180)
+        sig = out
+        if b"org.ferrum.GlibService.Emitted" not in sig:
+            sig += s.serial.read_until(b"org.ferrum.GlibService.Emitted", 180)
         if b"org.ferrum.GlibService.Emitted" not in sig:
             sig += s.serial.read_until(b"org.ferrum.GlibService.Emitted", 120)
         need(sig, b"org.ferrum.GlibService.Emitted", "gdbus monitor signal")
@@ -457,7 +459,9 @@ def run(disk: str, timeout: int, keep: bool) -> None:
                       b"ferrum:/# ", timeout)
         need(out, b"GLIB-SERVICE-PROPCHANGED version=2.0",
              "service emitted PropertiesChanged")
-        pc = s.serial.read_until(b"PropertiesChanged", 180)
+        pc = out
+        if b"PropertiesChanged" not in pc:
+            pc += s.serial.read_until(b"PropertiesChanged", 180)
         if b"PropertiesChanged" not in pc:
             pc += s.serial.read_until(b"PropertiesChanged", 120)
         need(pc, b"PropertiesChanged", "gdbus monitor PropertiesChanged")
@@ -477,7 +481,9 @@ def run(disk: str, timeout: int, keep: bool) -> None:
         need(bm, b"DBUS-MONITOR-READY mode=monitor", "BecomeMonitor CLI ready")
         out = run_cmd(s, "run /bin/sh /disk/scripts/gdbus-arg-filter.sh",
                       b"ferrum:/# ", timeout)
-        bmsig = s.serial.read_until(b"DBUS-MONITOR-DONE", 200)
+        bmsig = out
+        if b"DBUS-MONITOR-DONE" not in bmsig:
+            bmsig += s.serial.read_until(b"DBUS-MONITOR-DONE", 200)
         if b"DBUS-MONITOR-DONE" not in bmsig:
             bmsig += s.serial.read_until(b"DBUS-MONITOR-DONE", 120)
         need(bmsig, b"member=Emitted", "BecomeMonitor saw a routed signal")

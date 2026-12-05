@@ -14,6 +14,7 @@ pub const EAGAIN: c_int = -6;
 pub const EINTR: c_int = -7;
 pub const EINVAL: c_int = -1;
 pub const ENOENT: c_int = -3;
+pub const ENOEXEC: c_int = -8;
 
 pub const POLLIN: i16 = 0x001;
 pub const POLLOUT: i16 = 0x004;
@@ -573,10 +574,44 @@ pub fn spawn_env(path: &str, argv: &[&str], env: &[&str]) -> Result<i32, i32> {
         flags: 0,
     };
     let r = unsafe { crate::syscall1(SYS_SPAWN_EX, &req as *const SpawnReq as usize) };
-    if r < 0 {
-        Err(r as i32)
+    if r >= 0 {
+        return Ok(r as i32);
+    }
+    let err = r as i32;
+    // A non-native (Linux-ABI) image cannot be loaded by the native spawn
+    // path.  A real desktop service is usually a dynamic glibc/GDBus
+    // executable, so fall back to the kernel's Linux spawn when the native
+    // loader rejects the file.  Only ENOEXEC/ENOENT trigger the fallback: a
+    // genuine native spawn failure (ENOMEM, EINVAL) is reported unchanged.
+    if err != ENOEXEC && err != ENOENT {
+        return Err(err);
+    }
+    let mut av_exec: Vec<crate::ExecString> = Vec::with_capacity(argv.len());
+    for a in argv {
+        av_exec.push(crate::ExecString {
+            ptr: a.as_bytes().as_ptr() as usize,
+            len: a.len(),
+        });
+    }
+    let mut ev_exec: Vec<crate::ExecString> = Vec::with_capacity(env.len());
+    for e in env {
+        ev_exec.push(crate::ExecString {
+            ptr: e.as_bytes().as_ptr() as usize,
+            len: e.len(),
+        });
+    }
+    let lr = crate::spawn_linux(
+        path.as_bytes(),
+        &av_exec,
+        &ev_exec,
+        -1,
+        -1,
+        -1,
+    );
+    if lr < 0 {
+        Err(err)
     } else {
-        Ok(r as i32)
+        Ok(lr as i32)
     }
 }
 

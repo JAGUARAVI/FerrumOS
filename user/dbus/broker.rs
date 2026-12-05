@@ -3427,7 +3427,7 @@ fn bus_node_xml(path: &str) -> Option<String> {
     let mut s = String::new();
     s.push_str("<!DOCTYPE node PUBLIC \"-//freedesktop//DTD D-BUS Object Introspection 1.0//EN\"\n");
     s.push_str("\"http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd\">\n");
-    s.push_str(&format!("<node name=\"{}\"\n", path));
+    s.push_str(&format!("<node name=\"{}\">\n", path));
     s.push_str("<interface name=\"org.freedesktop.DBus.Introspectable\">\n");
     s.push_str("<method name=\"Introspect\"><arg name=\"xml_data\" type=\"s\" direction=\"out\"/></method>\n");
     s.push_str("</interface>\n");
