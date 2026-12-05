@@ -339,7 +339,11 @@ def run(work: str, image: str, keep: bool) -> tuple[bool, str, bytes]:
                   b"PAMTEST-RESULT", 600)
         expect(out, b"PAMTEST-SESSION-OPEN rc=0", "pam_mkhomedir open")
         expect(out, b"PAMTEST-ENV PAM_MKHOMEDIR=1", "pam_mkhomedir marker")
-        expect(out, b"PAMTEST-UMASK mode=770", "pam_mkhomedir umask")
+        # pam_mkhomedir's umask=0007 is applied to the process, and the
+        # client's umask probe creates a regular FILE (base 0666), so the
+        # expected mode is 0660.  The home DIRECTORY itself is 0770; 0770
+        # would be the answer for a 0777 base, not for this probe.
+        expect(out, b"PAMTEST-UMASK mode=660", "pam_mkhomedir umask")
         out = cmd("cat /home/newuser/.profile", b"ferrum:/# ", 120)
         expect(out, b"FERRUM_SKEL=1", "pam_mkhomedir skel copy")
         out = cmd("run /disk/bin/pamtest session-modules pamgroup ferrum",

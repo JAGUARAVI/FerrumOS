@@ -208,6 +208,16 @@ unsafe extern "C" fn open_session(
         return PAM_IGNORE;
     }
     let umask = arg(args, b"umask").and_then(parse_octal).unwrap_or(0o022);
+    // Linux-PAM's pam_mkhomedir also applies its `umask=` to the process, so
+    // the files a session creates later observe the login policy.  Set the
+    // kernel per-process umask through the native credential ABI (the same
+    // path pam_umask uses), not just the modes below.
+    {
+        let mut req = NativeCredV1::zeroed();
+        req.flags = CRED_SET_UMASK;
+        req.umask = umask;
+        let _ = cred_set(&req, 0);
+    }
     let r = mkdir(home);
     let created = r >= 0;
     if r < 0 && r != -9 {

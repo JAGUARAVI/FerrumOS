@@ -151,6 +151,14 @@ fn clock_minutes(s: &[u8]) -> Option<u32> {
     }
     let hh = (digits[0] - b'0') as u32 * 10 + (digits[1] - b'0') as u32;
     let mm = (digits[2] - b'0') as u32 * 10 + (digits[3] - b'0') as u32;
+    // Linux-PAM accepts 2400 as the exclusive end of the day (and only as an
+    // end bound).  Rejecting it made the common `Al0000-2400` all-day rule
+    // parse to None, so window_matches returned false and every all-day entry
+    // silently never matched -- the allow path denied and the negated deny
+    // path allowed.
+    if hh == 24 && mm == 0 {
+        return Some(24 * 60);
+    }
     if hh > 23 || mm > 59 {
         return None;
     }
@@ -163,14 +171,35 @@ fn window_matches(alt: &[u8], day_index: usize, minutes: u32) -> bool {
         Some(b'!') => (true, &alt[1..]),
         _ => (false, alt),
     };
-    if body.len() < 9 {
+    // Day tokens are exactly two characters (`Mo`, `Al`, `Wk`, `Wd`) and may
+    // be comma-separated.  The old code always consumed four characters, so
+    // the very common `Al0000-2400` form parsed "Al00" as the day token,
+    // day_bits returned None and the entry never matched at all -- which made
+    // an all-day allow deny and a negated all-day deny allow.
+    if body.len() < 2 {
         return false;
     }
-    let days = match day_bits(&body[..4]) {
-        Some(d) => d,
-        None => return false,
-    };
-    let rest = &body[4..];
+    let mut days: u8 = 0;
+    let mut used = 0usize;
+    loop {
+        if used + 2 > body.len() {
+            return false;
+        }
+        let Some(d) = day_bits(&body[used..used + 2]) else {
+            return false;
+        };
+        days |= d;
+        used += 2;
+        if body.get(used) == Some(&b',') {
+            used += 1;
+            continue;
+        }
+        break;
+    }
+    if days == 0 {
+        return false;
+    }
+    let rest = &body[used..];
     let Some(dash) = rest.iter().position(|&c| c == b'-') else {
         return false;
     };
