@@ -62,6 +62,7 @@ fn usage() -> &'static str {
        writefile PATH OFFSET HOSTFILE\n\
        truncate PATH SIZE\n\
        fallocate PATH OFFSET LENGTH\n\
+       punch PATH OFFSET LENGTH        (release blocks, keep size)\n\
        unlink PATH | rmdir PATH\n\
        rename SRC DST [replace|noreplace]\n\
        link SRC DST | reflink SRC DST | symlink TARGET PATH\n\
@@ -308,6 +309,13 @@ impl Runner {
                 self.writer.fallocate(p, off, len)?;
                 self.after_mutation()?;
             }
+            "punch" => {
+                let p = arg("path")?;
+                let off: u64 = arg("offset")?.parse().map_err(|_| "punch: bad offset")?;
+                let len: u64 = arg("length")?.parse().map_err(|_| "punch: bad length")?;
+                self.writer.punch_hole(p, off, len)?;
+                self.after_mutation()?;
+            }
             "unlink" => {
                 let p = arg("path")?;
                 self.writer.unlink(p)?;
@@ -414,6 +422,72 @@ impl Runner {
                     st.inodes,
                     st.free_inodes
                 );
+            }
+            "quota-set" => {
+                let kind = arg("kind")?;
+                let quota_type = match kind {
+                    "user" | "u" => ffs2_core::quota::QuotaType::User,
+                    "group" | "g" => ffs2_core::quota::QuotaType::Group,
+                    "project" | "p" => ffs2_core::quota::QuotaType::Project,
+                    other => return Err(format!("quota-set: unknown kind {other}").into()),
+                };
+                let id: u64 = arg("id")?.parse().map_err(|_| "quota-set: bad id")?;
+                let soft_bytes: u64 = arg("soft-bytes")?
+                    .parse()
+                    .map_err(|_| "quota-set: bad soft-bytes")?;
+                let hard_bytes: u64 = arg("hard-bytes")?
+                    .parse()
+                    .map_err(|_| "quota-set: bad hard-bytes")?;
+                let soft_inodes: u64 = arg("soft-inodes")?
+                    .parse()
+                    .map_err(|_| "quota-set: bad soft-inodes")?;
+                let hard_inodes: u64 = arg("hard-inodes")?
+                    .parse()
+                    .map_err(|_| "quota-set: bad hard-inodes")?;
+                let subject = ffs2_core::quota::QuotaSubject::new(quota_type, id);
+                let st = self.writer.state_mut();
+                st.quota_set(subject, soft_bytes, hard_bytes, soft_inodes, hard_inodes)?;
+                st.refresh_quota_usage();
+                drop(st);
+                self.after_mutation()?;
+            }
+            "quota-remove" => {
+                let kind = arg("kind")?;
+                let quota_type = match kind {
+                    "user" | "u" => ffs2_core::quota::QuotaType::User,
+                    "group" | "g" => ffs2_core::quota::QuotaType::Group,
+                    "project" | "p" => ffs2_core::quota::QuotaType::Project,
+                    other => return Err(format!("quota-remove: unknown kind {other}").into()),
+                };
+                let id: u64 = arg("id")?.parse().map_err(|_| "quota-remove: bad id")?;
+                let subject = ffs2_core::quota::QuotaSubject::new(quota_type, id);
+                if !self.writer.state_mut().quota_remove(subject) {
+                    return Err(format!("quota-remove: no {kind} quota for {id}").into());
+                }
+                self.after_mutation()?;
+            }
+            "quota-list" => {
+                let st = self.writer.state();
+                let mut rows: Vec<_> = st.quotas.iter().map(|(s, r)| (*s, *r)).collect();
+                rows.sort_by_key(|(s, _)| (s.quota_type.as_u8(), s.id));
+                for (subject, record) in rows {
+                    println!(
+                        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                        subject.quota_type.name(),
+                        subject.id,
+                        record.used_bytes,
+                        record.used_inodes,
+                        record.soft_bytes,
+                        record.hard_bytes,
+                        record.soft_inodes,
+                        record.hard_inodes
+                    );
+                }
+            }
+            "quota-sync" => {
+                let changed = self.writer.state_mut().refresh_quota_usage();
+                self.after_mutation()?;
+                println!("quota-sync: {changed} record(s) refreshed");
             }
             "dump" => self.dump(),
             "verify" => {

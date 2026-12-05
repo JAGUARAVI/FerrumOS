@@ -378,6 +378,8 @@ pub struct Fs2 {
     /// writable writer's in-memory dirty overlay and no metadata or superblock
     /// is written until the final durable sync.
     batching: bool,
+    /// Live inode count captured at mount for a read-only statfs.
+    inode_count: u64,
     /// Generation that was durable when the batch began.  A reload after a
     /// failed mutation uses it to remember whether a mid-batch sync published
     /// a generation.
@@ -432,6 +434,7 @@ impl Fs2 {
             writer: None,
             write_failed: false,
             batching: false,
+            inode_count: 0,
             batch_base_gen: 0,
         };
         // A superblock with the error flag set is still readable (read-only
@@ -441,6 +444,7 @@ impl Fs2 {
         if !root_inode.is_dir() || root_inode.parent_ino != ROOT_INO {
             return Err(Error::Corrupt);
         }
+        fs.inode_count = fs.count_inodes()?;
         fs.free_blocks = fs.validate_trees()?;
         if rw {
             match Ffs2Writer::load(&mut fs.dev, fs.sb, fs.roots, fs.root) {
@@ -517,12 +521,14 @@ impl Fs2 {
             writer: None,
             write_failed: false,
             batching: false,
+            inode_count: 0,
             batch_base_gen: 0,
         };
         let root_inode = fs.get_inode(ROOT_INO)?;
         if !root_inode.is_dir() || root_inode.parent_ino != ROOT_INO {
             return Err(Error::Corrupt);
         }
+        fs.inode_count = fs.count_inodes()?;
         fs.free_blocks = fs.validate_trees()?;
         crate::kprintln!(
             "ffs2: snapshot '{}' opened read-only (id={} gen={} records={})",
@@ -1156,6 +1162,43 @@ fn ffs2_op_name(op: u8) -> &'static str {
 
     pub fn total_blocks(&self) -> u64 {
         self.sb.total_blocks
+    }
+
+    /// `(used_inodes, free_inodes)` for statfs.  FFS2 has no fixed inode
+    /// table, so "free" is the allocator's headroom against the writer's
+    /// `MAX_INODES` cap: a volume that already holds the live count can still
+    /// create up to the cap.  A read-only mount reports the live count and 0
+    /// free because it cannot create anything.
+    /// Count live inodes once at mount for a read-only statfs view.  Bounded
+    /// by the writable-mount cap so a hostile image cannot make this walk
+    /// unbounded.
+    fn count_inodes(&mut self) -> Result<u64, Error> {
+        let root = self.roots.inode;
+        let seed = self.sb.checksum_seed;
+        let mut count = 0u64;
+        btree::iterate(&mut self.dev, TREE_INODE, &root, seed, &mut |_k, _v| {
+            count += 1;
+            if count > ffs2_rw::MAX_INODES as u64 {
+                return Err(FfsError::NoSpace);
+            }
+            Ok(())
+        })
+        .map_err(map_error)?;
+        Ok(count)
+    }
+
+    pub fn inode_totals(&self) -> (u64, u64) {
+        let used = match self.writer.as_ref() {
+            Some(w) => w.inodes.len() as u64,
+            None => self.inode_count,
+        };
+        let cap = ffs2_rw::MAX_INODES as u64;
+        if self.writer.is_some() {
+            (cap.max(used), cap.saturating_sub(used))
+        } else {
+            // A read-only mount can never create an inode.
+            (used, 0)
+        }
     }
 
     pub fn free_blocks(&self) -> u64 {

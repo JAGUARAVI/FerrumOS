@@ -199,13 +199,43 @@ actual item key length. Maximum key length is 277 bytes (a directory key with a
 | 7 | refcount | `physical u64, length u32` | 16 | refcount u32 |
 | 8 | snapshot | `snapshot_id u64` | 12 | 320-byte snapshot record |
 | 9 | orphan | `ino u64` | 12 | format-reserved |
-| 10 | quota | `type u8, id u64` | 13 | format-reserved |
+| 10 | quota | `type u8, id u64` | 13 | 64-byte quota record |
 | 11 | root | `tree_id u8` | 5 | root block + generation |
 
 The root tree uses ID 11. It stores roots for trees 1,2,3,5,6,7, plus optional
-tree 4 (xattrs) and tree 8 (snapshots). IDs 9 and 10 are format-reserved and
-refused by this increment. The inode does **not** carry `extent_root` or
-`xattr_root`.
+tree 4 (xattrs), tree 8 (snapshots) and tree 10 (quotas). ID 9 (orphan) remains
+format-reserved and is refused. The inode does **not** carry `extent_root`,
+`xattr_root` or `quota_root`. An absent optional tree is simply not listed, so
+a volume with no quotas has no tree-10 root and a pre-quota kernel refuses the
+id rather than treating quota blocks as free space.
+
+### 4.0a quota values
+
+Tree 10 keys are `(type u8, id u64)` where `type` is `0` user, `1` group,
+`2` project (any other value is refused) and `id` is the uid/gid/project id.
+Values are exactly 64 bytes, little-endian:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 4 | `version` = 1 |
+| 4 | 4 | `flags` = 0 (reserved; nonzero refuses) |
+| 8 | 8 | `used_bytes` |
+| 16 | 8 | `soft_bytes` (0 = unlimited) |
+| 24 | 8 | `hard_bytes` (0 = unlimited) |
+| 32 | 8 | `used_inodes` |
+| 40 | 8 | `soft_inodes` (0 = unlimited) |
+| 48 | 8 | `hard_inodes` (0 = unlimited) |
+| 56 | 8 | `grace_expiry_ns` (signed; 0 = no active grace) |
+
+`soft <= hard` when both are nonzero, and `used_*` must not exceed a nonzero
+`hard_*`. `used_bytes`/`used_inodes` are the allocation the record's subject
+held at the last quota-aware commit; the inode tree is the authoritative source
+and a writable mount recomputes these counters at load and on `fsquota sync`.
+fsck validates the encoding, type, limits and the over-hard invariant, but
+accepts a stale-but-sane usage because a crash between a data commit and the
+quota update leaves the record behind the inode tree rather than corrupt.
+Hard limits are enforced in the kernel write path (`EDQUOT`); a soft limit is
+recorded and reported but no grace-deadline timer is armed yet.
 
 ### 4.0 xattr values
 

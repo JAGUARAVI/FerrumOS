@@ -169,6 +169,72 @@ fn crash_replay_single_ops() {
         18,
     );
 
+    // Quota record creation + removal: the first quota builds tree 10, and
+    // removing the last record frees it.  Both must be old-or-new across a
+    // crash, and a torn quota tree must never leave a mountable half-state.
+    check_scenario(
+        "quota_create",
+        |_w| Ok(()),
+        |w| {
+            let st = w.state_mut();
+            st.quota_set(
+                ffs2_core::quota::QuotaSubject::user(1000),
+                1 << 20,
+                4 << 20,
+                128,
+                512,
+            )?;
+            Ok(())
+        },
+        &base,
+        20,
+    );
+    let pre = setup(&base, |w| {
+        let st = w.state_mut();
+        st.quota_set(
+            ffs2_core::quota::QuotaSubject::user(1000),
+            1 << 20,
+            4 << 20,
+            128,
+            512,
+        )?;
+        Ok(())
+    });
+    check_scenario(
+        "quota_remove",
+        |_w| Ok(()),
+        |w| {
+            w.state_mut()
+                .quota_remove(ffs2_core::quota::QuotaSubject::user(1000));
+            Ok(())
+        },
+        &pre,
+        21,
+    );
+
+    // fallocate: preallocate unwritten extents, then punch a hole.  The
+    // commit's free/refcount/checksum accounting must stay exact across a
+    // crash at every point.
+    let pre = setup(&base, |w| {
+        w.create("/pre", 0o644)?;
+        w.write_pattern("/pre", 0, 4096, 7)?;
+        w.fallocate("/pre", 4096, 16384)
+    });
+    check_scenario(
+        "fallocate_grow",
+        |_w| Ok(()),
+        |w| w.fallocate("/pre", 0, 8192),
+        &pre,
+        22,
+    );
+    check_scenario(
+        "punch_hole",
+        |_w| Ok(()),
+        |w| w.punch_hole("/pre", 4096, 4096),
+        &pre,
+        23,
+    );
+
     // deterministic batch: 8 creates + writes in one transaction
     check_scenario(
         "batch",

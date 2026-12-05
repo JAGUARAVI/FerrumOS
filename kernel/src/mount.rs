@@ -271,6 +271,9 @@ pub struct StatInfo {
     pub mode: u16,
     pub uid: u32,
     pub gid: u32,
+    /// Allocated size in 512-byte sectors (Linux `st_blocks`).  An FFS2 inode
+    /// stores 4 KiB blocks and is converted at this boundary; 0 means the
+    /// driver has no block map and callers fall back to `size/512`.
     pub blocks: u32,
     /// Hard-link count (`st_nlink`); 0 from a driver means "one".
     pub nlink: u32,
@@ -1829,6 +1832,7 @@ pub fn statfs(mount: u8) -> Option<StatFs> {
         };
         let (files, free_files) = match &m.fs {
             FsImpl::Ext(fs) => (fs.inodes_count() as u64, fs.free_inodes()),
+            FsImpl::Ffs2(fs) => fs.inode_totals(),
             _ => (0, 0),
         };
         Some(StatFs {
@@ -1922,7 +1926,14 @@ pub fn stat(mount: u8, id: u64) -> Result<StatInfo, Error> {
                     mode: st.mode as u16,
                     uid: st.uid,
                     gid: st.gid,
-                    blocks: st.blocks.min(u32::MAX as u64) as u32,
+                    // FFS2 stores `i_blocks` in 4 KiB filesystem blocks;
+                    // Linux `st_blocks` is 512-byte sectors.  Report the real
+                    // allocation so a sparse file's `du` and `st_blocks`
+                    // match the disk it occupies.
+                    blocks: st
+                        .blocks
+                        .saturating_mul((ffs2_core::block::BLOCK_SIZE / 512) as u64)
+                        .min(u32::MAX as u64) as u32,
                     nlink: st.nlink.max(1),
                 })
             }

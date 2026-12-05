@@ -8399,6 +8399,23 @@ pub unsafe fn read_vfs_file(path: &str) -> Result<alloc::vec::Vec<u8>, i32> {
 }
 
 fn fill_stat(st: &mut [u8; 144], mode: u32, size: u64, ino: u64, uid: u32, gid: u32, nlink: u32) {
+    fill_stat_blocks(st, mode, size, ino, uid, gid, nlink, size.div_ceil(512));
+}
+
+/// Same as [`fill_stat`] but reports a real `st_blocks` (512-byte sectors).
+/// A filesystem whose inode records its allocation passes the value; callers
+/// without a block map use `fill_stat`'s size-derived estimate.
+#[allow(clippy::too_many_arguments)]
+fn fill_stat_blocks(
+    st: &mut [u8; 144],
+    mode: u32,
+    size: u64,
+    ino: u64,
+    uid: u32,
+    gid: u32,
+    nlink: u32,
+    blocks_512: u64,
+) {
     st[8..16].copy_from_slice(&ino.to_le_bytes());
     st[16..24].copy_from_slice(&(nlink.max(1) as u64).to_le_bytes());
     st[24..28].copy_from_slice(&mode.to_le_bytes());
@@ -8406,7 +8423,7 @@ fn fill_stat(st: &mut [u8; 144], mode: u32, size: u64, ino: u64, uid: u32, gid: 
     st[32..36].copy_from_slice(&gid.to_le_bytes());
     st[48..56].copy_from_slice(&size.to_le_bytes());
     st[56..64].copy_from_slice(&4096u64.to_le_bytes());
-    st[64..72].copy_from_slice(&size.div_ceil(512).to_le_bytes());
+    st[64..72].copy_from_slice(&blocks_512.to_le_bytes());
 }
 
 /// `st_dev` is the encoded mount device; zero means memfs/devtmpfs.  The
@@ -8426,7 +8443,12 @@ fn fill_stat_times(st: &mut [u8; 144], atime: u64, mtime: u64, ctime: u64) {
 }
 
 fn fill_stat_info(st: &mut [u8; 144], info: &crate::mount::StatInfo) {
-    fill_stat(
+    let blocks_512 = if info.blocks != 0 {
+        info.blocks as u64
+    } else {
+        info.size.div_ceil(512)
+    };
+    fill_stat_blocks(
         st,
         info.mode as u32,
         info.size,
@@ -8434,6 +8456,7 @@ fn fill_stat_info(st: &mut [u8; 144], info: &crate::mount::StatInfo) {
         info.uid,
         info.gid,
         info.nlink,
+        blocks_512,
     );
     set_dev(st, info.dev);
     fill_stat_times(st, info.atime, info.mtime, info.ctime);

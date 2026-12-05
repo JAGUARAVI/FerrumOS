@@ -451,6 +451,91 @@ def mark_dirty(img: str) -> None:
         raise Fail(f"dirty flag did not stick: {facts.get('Volume Flags')!r}")
 
 
+class NvmeQemu:
+    """q35 + a real 4Kn NVMe namespace, used to mount a 4096-byte-NTFS image.
+
+    The IDE devices QEMU 8.2 exposes cannot report a 4096-byte logical sector
+    (`ide-hd` rejects `logical_block_size=4096`), so a genuine 4Kn mount has to
+    go through NVMe, exactly like `make test-4kn` does for FAT32/FFS2.
+    """
+
+    def __init__(self, boot, nvme_image):
+        self.dir = tempfile.mkdtemp(prefix="ferrum-ntfs4k-", dir=os.environ.get("TEST_TMPDIR", "/tmp"))
+        self.sock = os.path.join(self.dir, "serial.sock")
+        self.cmd = [
+            "qemu-system-x86_64", "-M", "q35", "-cpu", "max", "-m", "1024",
+            "-drive", f"file={boot},format=raw,if=ide,index=0",
+            "-drive", f"file={nvme_image},format=raw,if=none,id=nvme4k",
+            "-device",
+            "nvme,drive=nvme4k,serial=FERRUMNTFS4K,"
+            "logical_block_size=4096,physical_block_size=4096",
+            "-nic", "none", "-display", "none", "-no-reboot",
+            "-serial", f"unix:{self.sock},server=on,wait=on",
+        ]
+        self.proc = None
+        self.ser = None
+        self.buf = b""
+
+    def start(self):
+        self.proc = subprocess.Popen(
+            self.cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.time() + 600
+        while time.time() < deadline:
+            try:
+                s = socket.socket(socket.AF_UNIX)
+                s.connect(self.sock)
+                s.settimeout(0.05)
+                self.ser = s
+                return
+            except OSError:
+                if self.proc.poll() is not None:
+                    break
+                time.sleep(0.05)
+        raise Fail("cannot connect to the 4Kn QEMU serial socket")
+
+    def _pump(self):
+        try:
+            data = self.ser.recv(1024 * 1024)
+            if data:
+                self.buf += data
+        except socket.timeout:
+            pass
+
+    def read_until(self, pattern, timeout):
+        end = time.time() + timeout
+        while time.time() < end:
+            m = re.search(pattern, self.buf)
+            if m:
+                out = self.buf[: m.end()]
+                self.buf = self.buf[m.end():]
+                return out
+            self._pump()
+        return b""
+
+    def send(self, text, timeout=1800):
+        self.ser.sendall(text.encode() + b"\n")
+        # Mirror the IDE `Qemu.send` contract: return the raw bytes; the caller
+        # applies `strip` exactly once.
+        return self.read_until(PROMPT, timeout)
+
+    def stop(self):
+        if self.proc and self.proc.poll() is None:
+            try:
+                self.proc.kill()
+            except OSError:
+                pass
+            try:
+                self.proc.wait(10)
+            except subprocess.TimeoutExpired:
+                pass
+        try:
+            if self.ser:
+                self.ser.close()
+        except OSError:
+            pass
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+
 class Qemu:
     def __init__(self, boot, ide_drives):
         self.dir = tempfile.mkdtemp(prefix="ferrum-ntfs-qemu-", dir=os.environ.get("TEST_TMPDIR", "/tmp"))
@@ -748,7 +833,12 @@ def main() -> int:
         build_fixture(work, script, small_img, mnt, "small")
         shutil.copyfile(small_img, dirty_img)
         mark_dirty(dirty_img)
+        # The 4Kn fixture is a real volume with the small volume's contents:
+        # boot 3 mounts it over a genuine 4096-byte NVMe namespace and reads
+        # every file, so the fixture must exercise MFT records, INDX blocks
+        # and multi-cluster data on 4Kn media.
         mkntfs(bad4k_img, 32, 4096, 4096, "FERRUM4K")
+        build_fixture(work, script, bad4k_img, mnt, "small")
         images = {
             "main": main_img, "frag": frag_img, "small": small_img,
             "dirty": dirty_img, "bad4k": bad4k_img,
@@ -941,16 +1031,63 @@ def main() -> int:
             check_mount(failures, pd, "/mnt/dirty", small_img)
             notes.append("dirty volume: mounted ro with named warning, files readable")
 
+            # The 4096-byte-sector image is not an IDE device: IDE cannot
+            # report a 4Kn logical sector, so mounting it here must be refused
+            # by the sector-size check (a 4096-byte BPB on a 512-byte device
+            # would misaddress every LCN).
             bad = cmd2("mount ntfs ata1m /mnt/bad4k ro")
-            expect(failures, bad, "boot sector bytes-per-sector 4096", "4Kn refusal diagnostic")
+            expect(failures, bad, "does not match the device logical sector size",
+                   "4Kn-on-512n refusal diagnostic")
             if re.search(r"(?m)^/mnt/bad4k\s", cmd2("mounts")):
-                failures.append("the refused 4Kn mount left an entry in `mounts`")
-            notes.append("4Kn-shaped image refused by name (no 4Kn claim)")
+                failures.append("the mismatched-sector mount left an entry in `mounts`")
+            notes.append("4096-byte BPB on a 512-byte IDE device refused by the sector check")
 
             cmd2("shutdown", 60)
             time.sleep(1)
         finally:
             q.stop()
+
+        # ---------------- boot 3: real 4Kn NVMe mount ----------------------
+        q4 = NvmeQemu(boot, bad4k_img)
+        q4.start()
+        out4 = {}
+        try:
+            boot_text = strip(q4.read_until(PROMPT, 3600))
+            out4["<boot>"] = boot_text
+            if not boot_text:
+                boot_text = strip(q4.buf)
+            if "4096 B LBA" not in boot_text:
+                raise Fail(f"boot 3 did not see the 4Kn NVMe namespace; got:\n{boot_text[-4000:]}")
+
+            def cmd4(text, timeout=1800):
+                out = strip(q4.send(text, timeout))
+                if PANIC.search(out):
+                    failures.append(f"boot4kn `{text}` produced a panic marker")
+                out4[text] = out
+                return out
+
+            blk4 = cmd4("blk")
+            expect(failures, blk4, "nvme0", "4Kn NVMe inventory")
+            expect(failures, blk4, "4096 B (4Kn)", "4Kn geometry line")
+
+            # The NTFS image is a raw whole-disk volume (mkntfs writes the BPB
+            # at LBA 0), so it mounts as nvme0:0, not a partition.
+            m4 = cmd4("mount ntfs nvme0:0 /mnt/n4kn ro")
+            expect(failures, m4, "mount: nvme0:0 on /mnt/n4kn (ntfs, ro)", "4Kn NTFS mount")
+            check_geometry(failures, m4, bad4k_img, "4kn")
+            out = cmd4("run /disk/bin/ntfsprobe /mnt/n4kn 4kn", 1800)
+            expect(failures, out, "NTFSPROBE-OK", "4Kn probe")
+            pd = parse_probe(out, "/mnt/n4kn")
+            for path in ("/hello.txt", "/big.bin", "/dir/nested.txt"):
+                check_stat(failures, pd, path, bad4k_img, force=True)
+                check_hash(failures, pd, path, bad4k_img)
+            check_mount(failures, pd, "/mnt/n4kn", bad4k_img, force=True)
+            notes.append("4Kn NVMe NTFS volume mounted read-only and read exactly")
+
+            cmd4("shutdown", 60)
+            time.sleep(1)
+        finally:
+            q4.stop()
     except Fail as e:
         failures.append(str(e))
     finally:

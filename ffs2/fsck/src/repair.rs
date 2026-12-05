@@ -45,7 +45,7 @@ use ffs2_core::inode::{Inode, INODE_RECORD_SIZE, INODE_FLAG_KNOWN};
 use ffs2_core::key::{
     cmp_keys, decode_checksum_key, decode_directory_key, decode_extent_key, decode_inode_key,
     decode_root_key, make_directory_key, tree_name, TREE_CHECKSUM, TREE_DIRECTORY, TREE_EXTENT,
-    TREE_FREE, TREE_INODE, TREE_REFCOUNT, TREE_ROOT, TREE_SNAPSHOT, TREE_XATTR,
+    TREE_FREE, TREE_INODE, TREE_QUOTA, TREE_REFCOUNT, TREE_ROOT, TREE_SNAPSHOT, TREE_XATTR,
 };
 use ffs2_core::node::{
     encode_empty_node_seeded, NodeEncoder, NodeView, MAX_NODE_ITEMS, NODE_HEADER_SIZE,
@@ -349,6 +349,7 @@ fn load_trees(
                 | TREE_REFCOUNT
                 | TREE_XATTR
                 | TREE_SNAPSHOT
+                | TREE_QUOTA
         ) {
             return refused(format!("root tree lists unsupported tree id {id}"));
         }
@@ -400,6 +401,9 @@ fn load_trees(
     ];
     if roots.contains_key(&TREE_XATTR) {
         ids.push(TREE_XATTR);
+    }
+    if roots.contains_key(&TREE_QUOTA) {
+        ids.push(TREE_QUOTA);
     }
     for id in ids {
         let entry = roots[&id];

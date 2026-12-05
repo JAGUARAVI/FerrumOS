@@ -2055,6 +2055,15 @@ test-ffs2-snap: $(BIOS_IMG) ffs2-tools
 	@echo "== FerrumFS2 persistent snapshots (M2)"
 	@set -eu; python3 tests/fs/ffs2_snapshot_test.py
 
+# Host on-disk quota (tree 10) + fallocate/punch format tests, then the guest
+# serial path: fsquota set/list, quota-hard-limit EDQUOT, fallocate mode 0,
+# KEEP_SIZE and PUNCH_HOLE through the Linux ABI, and statvfs/st_blocks.
+test-ffs2-quota: $(BIOS_IMG) ffs2-tools
+	@echo "== FFS2 quota tree + fallocate/punch host-format suite"
+	@set -eu; python3 tests/ffs2/test_quota.py
+	@echo "== FFS2 quota + fallocate guest serial path (BIOS)"
+	@set -eu; python3 tests/fs/ffs2_quota_guest_test.py
+
 # Opt-in commit-latency benchmark: a 1.5 GiB FFS2 volume with ~99k allocated
 # blocks and repeated small profile-like writes.  The image is cached under
 # build/ (1.5 GiB sparse), so the first run builds it and later runs reuse it.

@@ -159,7 +159,9 @@ impl Refusal {
         match self {
             Refusal::NotNtfs => "no NTFS boot sector (OEM name is not \"NTFS    \")",
             Refusal::BootSignature => "boot sector does not end in 0xAA55",
-            Refusal::SectorSize(_) => "unsupported logical sector size (512-byte sectors only)",
+            Refusal::SectorSize(_) => {
+                "boot sector bytes-per-sector must be 512 or 4096 and match the device"
+            }
             Refusal::ClusterSize(_) => "unsupported cluster size",
             Refusal::Geometry(r) => r,
             Refusal::RecordSize(_) => "unsupported MFT record size",
@@ -195,8 +197,8 @@ pub fn log_write_refusal() {
 fn log_refusal(r: Refusal) {
     match r {
         Refusal::SectorSize(n) => crate::kprintln!(
-            "ntfs: mount refused: boot sector bytes-per-sector {} does not match the \
-             512-byte logical sector this driver supports",
+            "ntfs: mount refused: boot sector bytes-per-sector {} is not 512/4096 or \
+             does not match the device logical sector size",
             n
         ),
         Refusal::ClusterSize(n) => {
@@ -424,6 +426,9 @@ impl Ntfs {
             )));
         }
         let dev_ss = dev.sector_size() as u32;
+        // The NTFS boot sector is the first 512 bytes on every volume; the
+        // BPB's own bytes-per-sector field may describe a 4096-byte sector,
+        // and the block layer's byte reader handles the split.
         let mut boot = [0u8; 512];
         dev.read_bytes(0, &mut boot).map_err(|_| MountError::Io)?;
         if &boot[3..11] != b"NTFS    " {
@@ -435,7 +440,12 @@ impl Ntfs {
             return Err(MountError::Refused(Refusal::BootSignature));
         }
         let bps = get_u16(&boot, 0x0B)? as u32;
-        if bps != 512 || bps != dev_ss {
+        // NTFS stores its own logical sector size (512 or 4096).  It must
+        // equal the device logical sector size: a 512-byte BPB on a 4Kn
+        // device would make every LCN/offset ambiguous, and a 4096-byte BPB
+        // on a 512n device is inconsistent with the GPT/MBR it sits on.
+        // The update-sequence unit stays NTFS's fixed 512 bytes regardless.
+        if (bps != 512 && bps != 4096) || bps != dev_ss {
             log_refusal(Refusal::SectorSize(bps));
             return Err(MountError::Refused(Refusal::SectorSize(bps)));
         }

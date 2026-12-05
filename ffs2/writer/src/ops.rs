@@ -984,6 +984,100 @@ pub fn fallocate<D: BlockDevice>(
     Ok(())
 }
 
+/// Punch a hole: release every data block the file maps inside
+/// `[offset, offset+len)` and leave a sparse gap.  The file size never
+/// changes.  Inline content is zeroed in place (it has no block mapping).
+///
+/// Edge blocks keep their surviving bytes: the two partially covered blocks
+/// are rewritten as fresh written blocks before the whole interior range is
+/// dropped, so a punch that starts or ends mid-block cannot corrupt data
+/// around the hole.
+pub fn punch_hole<D: BlockDevice>(
+    state: &mut State,
+    dev: &mut D,
+    path: &str,
+    offset: u64,
+    len: u64,
+) -> WResult<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    let end = offset
+        .checked_add(len)
+        .ok_or(WriteError::Invalid("punch range overflows"))?;
+    let ino = resolve(state, path)?;
+    let inode = *state.inodes.get(&ino).ok_or(WriteError::NotFound)?;
+    if !inode.is_file() {
+        return Err(WriteError::IsDirectory);
+    }
+    let size = inode.size;
+    let end = end.min(size);
+    if offset >= end {
+        return Ok(());
+    }
+    if inode.inline_len > 0 {
+        let mut buf = inode.inline_data[..inode.inline_len as usize].to_vec();
+        let from = (offset as usize).min(buf.len());
+        let to = (end as usize).min(buf.len());
+        buf[from..to].fill(0);
+        set_inline(state.inodes.get_mut(&ino).ok_or(WriteError::NotFound)?, &buf)?;
+        state.touch_inode(ino);
+        return Ok(());
+    }
+    let seed = state.seed();
+    let start_block = offset / BLOCK_SIZE as u64;
+    let end_block = (end + BLOCK_SIZE as u64 - 1) / BLOCK_SIZE as u64;
+    let mut first_whole = start_block;
+    let mut last_whole = end_block;
+    let mut edges: Vec<(u64, ffs2_core::Block, u32)> = Vec::new();
+    // An edge the file does not map is already a sparse hole; punching it must
+    // not allocate a zero block.
+    if offset % BLOCK_SIZE as u64 != 0 {
+        if state.extent_span_at(ino, start_block).is_some() {
+            let mut block = read_block_contents(state, dev, ino, start_block)?;
+            let from = (offset % BLOCK_SIZE as u64) as usize;
+            // A punch wholly inside this block must stop at `end`, not at the
+            // block boundary.
+            let to = if end <= (start_block + 1) * BLOCK_SIZE as u64 {
+                (end - start_block * BLOCK_SIZE as u64) as usize
+            } else {
+                BLOCK_SIZE
+            };
+            block[from..to].fill(0);
+            let crc = ffs2_core::crc::crc32c_seeded(seed, &block);
+            edges.push((start_block, block, crc));
+        }
+        first_whole = start_block + 1;
+    }
+    if end % BLOCK_SIZE as u64 != 0 && end_block > first_whole {
+        let last = end_block - 1;
+        if state.extent_span_at(ino, last).is_some() {
+            let mut block = read_block_contents(state, dev, ino, last)?;
+            let to = (end % BLOCK_SIZE as u64) as usize;
+            block[..to].fill(0);
+            let crc = ffs2_core::crc::crc32c_seeded(seed, &block);
+            edges.push((last, block, crc));
+        }
+        last_whole = last;
+    }
+    state.require_data_space(edges.len() as u64)?;
+    for (logical, block, crc) in &edges {
+        clear_range(state, ino, *logical, *logical + 1)?;
+        let phys = state.alloc_data_run(1)?;
+        ffs2_core::block::write_block(dev, phys, block)?;
+        state.checksums.insert(phys, *crc);
+        insert_new_extent(state, ino, *logical, phys, 1, 0, *crc);
+    }
+    if first_whole < last_whole {
+        clear_range(state, ino, first_whole, last_whole)?;
+    }
+    let blocks = recompute_blocks(state, ino);
+    let inode = state.inodes.get_mut(&ino).ok_or(WriteError::NotFound)?;
+    inode.blocks = blocks;
+    state.touch_inode(ino);
+    Ok(())
+}
+
 /// Create a symlink with an inline target (targets <= 80 bytes).
 pub fn symlink(state: &mut State, target: &str, path: &str) -> WResult<u64> {
     if target.as_bytes().len() > MAX_INLINE {
