@@ -137,7 +137,9 @@ class Serial:
         self.send(line)
         m, full = self.wait_for(prompt, timeout, start)
         if m is None:
-            tail = strip_ansi(full[-2000:]) if full else ""
+            # `wait_for` returns already-stripped text; keep the last part for
+            # the diagnostic instead of re-running the bytes ANSI stripper.
+            tail = full[-2000:] if full else ""
             raise TestError(
                 f"timeout waiting for prompt after {line!r}; tail={tail!r}")
         return full[start:m.start()]

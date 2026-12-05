@@ -2411,6 +2411,26 @@ pub fn link_up() -> bool {
     with_net(|n| refresh_link_locked(n) && n.present)
 }
 
+/// Live carrier state straight from the driver, bypassing the two-sample
+/// debounce.  A control request that is about to transmit (`dhcp`, `set`) must
+/// report ENETDOWN as soon as the cable is out, not 250 ms later when the
+/// debouncer has two samples; the debounced value still drives routing and
+/// neighbour-cache invalidation.  Falls back to the debounced view when the
+/// driver has no live sample.
+pub fn carrier_up() -> bool {
+    with_net(|n| {
+        if !n.present {
+            return false;
+        }
+        for nic in 0..netif::MAX_NICS {
+            if n.nic_present[nic] {
+                return n.nics[nic].link_up();
+            }
+        }
+        n.link
+    })
+}
+
 /// Driver name for `net`/`ifconfig` and boot diagnostics.
 pub fn driver_name() -> &'static str {
     with_net(|n| if n.present { n.nics[0].name() } else { "none" })

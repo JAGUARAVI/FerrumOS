@@ -4280,6 +4280,11 @@ unsafe fn net_recv_fd(id: u16, pml4: u64, ptr: u64, len: usize, nonblock: bool) 
         0 => 0,
         -2 => EAGAIN as i64,
         -1 if crate::net::socket_is_listening(id) => ENOTCONN as i64,
+        // `socket_recv` returns a negative errno for a pending ICMP-derived
+        // error (e.g. -ECONNREFUSED); passing it through is what lets a
+        // connected UDP client observe the error on read.  Turning it into EIO
+        // hid the errno from userspace.
+        n if n < -2 => n,
         n if n < 0 => EIO as i64,
         n => {
             let n = n as usize;
@@ -12971,6 +12976,8 @@ unsafe fn fd_read_kernel(
                 0 => 0,
                 -2 => EAGAIN as i64,
                 -1 if crate::net::socket_is_listening(id) => ENOTCONN as i64,
+                // Preserve a queued ICMP-derived errno (e.g. ECONNREFUSED).
+                n if n < -2 => n,
                 n if n < 0 => EIO as i64,
                 n => n,
             }
@@ -15539,6 +15546,9 @@ fn sys_recvmsg(r: &LinuxRegs) -> i64 {
                 let n = match n {
                     0 => 0,
                     -2 => return EAGAIN as i64,
+                    // Preserve `recv`'s queued errno (ECONNREFUSED from an
+                    // ICMP error) instead of collapsing it to EIO.
+                    v if v < -2 => return v,
                     v if v < 0 => return EIO as i64,
                     v => v as usize,
                 };

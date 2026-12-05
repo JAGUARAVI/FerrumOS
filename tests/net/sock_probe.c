@@ -209,7 +209,15 @@ static void udperr(const char *ip, int port) {
         }
         if (err == ECONNREFUSED)
             break;
-        poll(&pf, 1, 100);
+        if (poll(&pf, 1, 100) > 0) {
+            // A queued ICMP error makes the socket readable; recv then
+            // returns -1 with the errno (Linux semantics).
+            char b[8];
+            if (recv(fd, b, sizeof(b), MSG_DONTWAIT) < 0 && errno == ECONNREFUSED) {
+                err = errno;
+                break;
+            }
+        }
     }
     if (err == 0) {
         /* An error queued while the socket was not readable is still

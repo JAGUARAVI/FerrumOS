@@ -399,13 +399,29 @@ def run_icmp_error_peer(disk: str, workdir: str):
         sp = int(re.search(rb"UDPerr-SPORT (\d+)", m).group(1))
         state["probe_sport"] = sp
         # The probe exits after its bounded wait; only then is it safe to run
-        # another shell command on the same serial line.
-        res = strip(ser.wait(rb"UDPerr-RESULT[^\r\n]*", 600))
+        # another shell command on the same serial line.  If its RESULT line
+        # never arrives (a bounded poll miss), record that as a probe timeout
+        # and still judge the kernel path from the counters below.
+        try:
+            res = strip(ser.wait(rb"UDPerr-RESULT[^\r\n]*", 600))
+        except TimeoutError:
+            res = "UDPerr-RESULT (probe timed out waiting for SO_ERROR)"
+        # The prompt may already be buffered from the probe's exit; clear any
+        # leftover so `net` output is unambiguous.
+        ser.drain()
+        # `net` prints ~22 lines; wait for the last distinctive line and scan
+        # the whole returned chunk instead of relying on the prompt echo alone.
+        ser.send("net")
+        try:
+            diag = strip(ser.wait(rb"ipv4 frag drop bad=", 240))
+        except TimeoutError:
+            with ser.lock:
+                tail = strip(ser.buf[-1500:])
+            return False, f"ICMP peer: no `net` output; serial tail={tail!r}"
         try:
             ser.wait(PROMPT, 120)
         except TimeoutError:
             pass
-        diag = strip(ser.cmd("net", timeout=180))
         dm = re.search(
             r"icmp-errors rx=(\d+) admitted=(\d+) mapped=(\d+) stored=(\d+)", diag)
         icmp_diag = dm.groups() if dm else None
