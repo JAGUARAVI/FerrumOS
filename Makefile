@@ -1113,6 +1113,15 @@ test-audio-alsa: $(BIOS_IMG) hostfs
 	@echo "== ALSA /dev/snd + libasound playback test (q35, intel-hda, WAV capture)"
 	@set -eu; python3 tests/audio/alsa_test.py
 
+# ALSA mmap PCM: a dynamically linked libasound client negotiates
+# SND_PCM_ACCESS_MMAP_INTERLEAVED, maps the kernel DMA ring plus the status and
+# control pages, writes the tone straight into the shared ring (zero copy) and
+# gains appl_ptr through the control page.  The QEMU WAV capture proves the
+# mapped ring actually reaches the HDA engine at the right frequency.
+test-audio-mmap: $(BIOS_IMG) hostfs
+	@echo "== ALSA mmap PCM + real libasound test (q35, intel-hda, WAV capture)"
+	@set -eu; python3 tests/audio/mmap_test.py
+
 # Unprivileged desktop audio: boot the DM, authenticate `ferrum` through PAM
 # and logind, and run /bin/audiosession as uid 1000.  The gate proves
 # /dev/snd/* + /dev/audio are root-owned 0666, opens them unprivileged, checks
