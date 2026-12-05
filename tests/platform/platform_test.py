@@ -283,13 +283,20 @@ def build_qemu_cmd(image: str, serial_path: str, monitor_path: str,
                        f"addr=0x0,disable-modern=off,disable-legacy=on",
         ]
     # An MSI-X capable NVMe controller on the root complex (the kernel's NVMe
-    # driver uses a 4 KiB-probe path and one completion vector).
+    # driver uses a 4 KiB-probe path and one completion vector).  It is
+    # attached to an nvme-subsys and given SR-IOV parameters, which is the
+    # only QEMU 8.2 device that can expose a real SR-IOV capability without
+    # vfio host hardware; the guest must discover the PF's VF count and VF
+    # device id from the extended capability.
     nvme_img = os.path.join(os.path.dirname(serial_path), "nvme-scratch.img")
     with open(nvme_img, "wb") as fh:
         fh.truncate(16 * 1024 * 1024)
     cmd += [
+        "-device", "nvme-subsys,id=subsys0,nqn=ferrum",
         "-drive", f"file={nvme_img},format=raw,if=none,id=nvmedisk",
-        "-device", "nvme,drive=nvmedisk,serial=FERRUM01",
+        "-device", "nvme,serial=FERRUM01,id=nvme0,subsys=subsys0,"
+                   "sriov_max_vfs=4,sriov_vq_flexible=8,sriov_vi_flexible=4",
+        "-device", "nvme-ns,drive=nvmedisk,bus=nvme0",
     ]
     # The `edu` DMA engine on its own root port: the IOMMU self-test bus
     # master.  vendor:device 1234:11e8.
@@ -473,6 +480,20 @@ def check_platform_report(text: str, failures: list[str], with_iommu: bool,
     # At least one bridge window must be non-empty (the root port windows).
     expect(r"boot\.pci\.bridge \S+ mem 0x[0-9a-f]+-0x[0-9a-f]+ sec=[0-9a-f]{2}",
            text, f"{label}: bridge window", failures)
+    # SR-IOV: the NVMe PF must advertise its VFs.  QEMU cannot create the VF
+    # devices without vfio host hardware, so the gate asserts the *capability*
+    # (VF count, VF device id, first-VF RID) and never claims working VFs.
+    sri = re.search(r"boot\.pci\.sriov \S+ vfs=(\d+) enabled=(\d+) "
+                    r"vfdev=([0-9a-f]{4}) bar0=0x([0-9a-f]+)", text)
+    if sri is None:
+        failures.append(f"{label}: SR-IOV capability not reported")
+    else:
+        if int(sri.group(1)) < 1:
+            failures.append(f"{label}: SR-IOV vfs=0")
+        if int(sri.group(3), 16) == 0:
+            failures.append(f"{label}: SR-IOV vf device id is zero")
+    expect(r"boot\.pci\.summary .*sriov_pfs=([1-9]\d*)", text,
+           f"{label}: SR-IOV PF count", failures)
     # Extended capabilities exist for at least one function, and ECAM is what
     # made them readable.
     ext = re.search(r"boot\.pci\.ext \S+ n=(\d+) hash=0x([0-9a-f]+)", text)
