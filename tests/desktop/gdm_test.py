@@ -188,12 +188,18 @@ def run(image: str, keep: bool) -> tuple[bool, str, bytes]:
         ):
             geom[name] = full.rect(s, pat, name)
         time.sleep(1.0)
-        sw, sh, px = full.shot(s, "gdm-first")
+        ppm = os.path.join(BUILD, "gdm-first.ppm")
+        s.qmp.screendump(ppm)
+        sw, sh, px = w.read_ppm(ppm)
+        if w.save_png(ppm, os.path.join(BUILD, "gdm-first.png")):
+            out("  wrote build/gdm-first.png")
         full.check(px, sw, sh, geom["card"][0] + 20, geom["card"][1] + 30, SURFACE0, "gdm card")
         full.check(px, sw, sh, geom["pass"][0] + 12, geom["pass"][1] + 12, MANTLE, "password")
         full.check(px, sw, sh, geom["session"][0] + 12, geom["session"][1] + 12, SURFACE1, "session")
         full.check(px, sw, sh, geom["button"][0] + 12, geom["button"][1] + 12, ACCENT, "sign in")
-        full.check(px, sw, sh, geom["list"][0] + 8, geom["list"][1] + 8, BASE, "account pane")
+        # Probe the pane's left margin, clear of the selected row's fill.
+        full.check(px, sw, sh, geom["list"][0] + 3, geom["list"][1] + 12, BASE,
+                   "account pane")
         out("  PASS GDM greeter pixels (card/password/session/button/account pane)")
 
         # Log in as ferrum.
@@ -204,7 +210,8 @@ def run(image: str, keep: bool) -> tuple[bool, str, bytes]:
         pw = geom["pass"]
         full.click(s, pw[0] + 40, pw[1] + pw[3] // 2, sw, sh)
         full.type_text(s, "ferrum")
-        full.select_session(s, SESSION_ID)
+        # Tab from the password field focuses the session chooser.
+        full.select_session(s, SESSION_ID, marker=b"GDM-GREETER-SESSION-SELECT")
         full.key(s, "ret", 0.3)
         full.expect(s, b"GDM-GREETER-SUBMIT user=ferrum", start, 180)
         full.expect(s, b"GDM-AUTH-OK user=ferrum uid=1000", start, 900)
@@ -233,7 +240,11 @@ def run(image: str, keep: bool) -> tuple[bool, str, bytes]:
             fail("gdm did not remember ferrum")
         transcript += text
         out("  PASS gdm logout + remembered account")
-        sw, sh, px = full.shot(s, "gdm-return")
+        ppm = os.path.join(BUILD, "gdm-return.ppm")
+        s.qmp.screendump(ppm)
+        sw, sh, px = w.read_ppm(ppm)
+        if w.save_png(ppm, os.path.join(BUILD, "gdm-return.png")):
+            out("  wrote build/gdm-return.png")
 
         power = geom["power"]
         pstart = len(s.serial.all)

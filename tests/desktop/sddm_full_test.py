@@ -114,6 +114,38 @@ def hostfs_put(image: str, src: str, dst: str) -> None:
         raise w.Fail(f"hostfs put {src} -> {dst}: {r.stdout}{r.stderr}")
 
 
+def fs_partition_lba(disk: str) -> tuple[int, int]:
+    """Locate the FFS2 (MBR type 0x99) partition in the hybrid image."""
+    with open(disk, "rb") as f:
+        f.seek(446)
+        mbr = f.read(16 * 4)
+    for i in range(4):
+        e = mbr[i * 16:(i + 1) * 16]
+        if len(e) < 16 or e[4] != 0x99:
+            continue
+        lba = int.from_bytes(e[8:12], "little")
+        cnt = int.from_bytes(e[12:16], "little")
+        return lba, cnt
+    raise w.Fail("FFS2 partition not found in the MBR")
+
+
+def check_ffs2(disk: str, work: str) -> None:
+    """Host fsck of the post-poweroff FFS2 generation."""
+    lba, sectors = fs_partition_lba(disk)
+    raw = os.path.join(work, "post-run-ffs2.img")
+    r = subprocess.run(["dd", "if=" + disk, "of=" + raw, "bs=512",
+                        "skip=" + str(lba), "count=" + str(sectors),
+                        "status=none"], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise w.Fail("cannot extract the FFS2 partition: " + r.stderr)
+    r = subprocess.run([HOSTFS, "--image", raw, "--check"],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        raise w.Fail("FFS2 is corrupt after the SDDM run:\n" +
+                     (r.stdout + r.stderr)[-4000:])
+    out("  PASS post-poweroff FFS2 check")
+
+
 def hostfs_check(image: str) -> None:
     r = subprocess.run([HOSTFS, "--image", image, "--check"],
                        capture_output=True, text=True)
@@ -396,7 +428,8 @@ def greeter_pixels(s, stage: str):
     return sw, sh, g
 
 
-def select_session(s, target: str, timeout: float = 180) -> None:
+def select_session(s, target: str, timeout: float = 180,
+                   marker: bytes = b"SDDM-GREETER-SESSION-SELECT") -> None:
     """Focus the chooser and cycle until the greeter reports `target`.
 
     The installed-session order is the product's sorted id order and changes
@@ -408,7 +441,7 @@ def select_session(s, target: str, timeout: float = 180) -> None:
         key(s, "down")
         end = time.time() + timeout
         while time.time() < end:
-            m = re.search(rb"SDDM-GREETER-SESSION-SELECT id=(\S+)",
+            m = re.search(marker + rb" id=(\S+)",
                           bytes(s.serial.all)[mark:])
             if m:
                 if m.group(1).decode("ascii", "replace") == target:
@@ -713,6 +746,8 @@ def main() -> int:
         image = args.image or make_image(work)
         out(f"  work={work}")
         ok, why, transcript = run(work, image, args.keep)
+        if ok and not args.image:
+            check_ffs2(image, work)
         if not ok:
             out(f"SDDM-FULL: FAIL {why}")
             out(transcript[-12000:].decode("utf-8", "replace"))
