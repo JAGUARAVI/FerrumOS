@@ -420,12 +420,15 @@ def write_report(root_stats: dict) -> None:
         "package": PKG,
         "package_bytes": os.path.getsize(PKG),
         "package_sha256": sha256_file(PKG),
-        "gcc_package": GCC_PKG,
-        "gcc_package_bytes": os.path.getsize(GCC_PKG),
-        "repository_image": REPO_IMG,
+        # `--single` builds only the combined package; `--volumes` also builds
+        # the standalone GCC package and the two FFS2 volumes.
+        "gcc_package": GCC_PKG if os.path.exists(GCC_PKG) else None,
+        "gcc_package_bytes": os.path.getsize(GCC_PKG)
+        if os.path.exists(GCC_PKG) else None,
+        "repository_image": REPO_IMG if os.path.exists(REPO_IMG) else None,
         "repository_image_bytes": os.path.getsize(REPO_IMG)
         if os.path.exists(REPO_IMG) else None,
-        "target_image": TARGET_IMG,
+        "target_image": TARGET_IMG if os.path.exists(TARGET_IMG) else None,
         "target_image_bytes": os.path.getsize(TARGET_IMG)
         if os.path.exists(TARGET_IMG) else None,
         "staged": root_stats,
