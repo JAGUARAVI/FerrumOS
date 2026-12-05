@@ -1012,12 +1012,8 @@ def main() -> int:
         # tiled layout first.  `movefocus r` uses Hyprland's own focus path,
         # which is independent of QMP pointer coordinates in the nested
         # output.
-        for _ in range(4):
-            aw = probe(s, "activewindow")
-            if b"floating=0" in aw:
-                break
-            combo(s, "meta_l", "right")
-            time.sleep(1.0)
+        probe(s, "dispatch focuswindow class:de-term")
+        time.sleep(1.0)
         aw_before = probe(s, "activewindow")
         m = re.search(rb"HYPRPROBE-ACTIVEWINDOW[^\n]*?address=(?:0x)?([0-9a-f]+)", aw_before)
         if not m:
@@ -1084,14 +1080,10 @@ def main() -> int:
         out("== close a client through Hyprland (Super+Q / killactive)")
         before_close = probe(s, "clients")
         n_before = len(re.findall(rb"HYPRPROBE-CLIENT ", before_close))
-        # Focus a tiled terminal through Hyprland's focus path (`movefocus`
-        # is unbound from pointer coordinates in the nested output).
-        for _ in range(4):
-            aw = probe(s, "activewindow")
-            if b"floating=0" in aw:
-                break
-            combo(s, "meta_l", "right")
-            time.sleep(1.0)
+        # Focus a tiled terminal through Hyprland's own dispatcher; pointer
+        # coordinates in the nested output are unreliable.
+        probe(s, "dispatch focuswindow class:de-term")
+        time.sleep(1.0)
         time.sleep(1.0)
         combo(s, "meta_l", "q")
         closed = False
@@ -1123,9 +1115,14 @@ def main() -> int:
 
         # The GTK shell is the logout surface: focus it before sending `q`.
         # The earlier close test deliberately focused a terminal, so without
-        # this click the key would go to that terminal's PTY instead.
-        click(s, green[0][0], green[0][1], width, height)
-        time.sleep(1.5)
+        # this the key would go to that terminal's PTY.  Focus through
+        # Hyprland (movefocus) and require the floating GTK client.
+        probe(s, "dispatch focuswindow class:de-session-client")
+        time.sleep(1.0)
+        aw = probe(s, "activewindow")
+        if b"class=de-session-client" not in aw:
+            fail("could not focus the GTK logout surface; active window: "
+                 + aw.decode(errors="replace")[-2000:])
         end = len(s.serial.all)
         key(s, "q", 0.3)
         expect(s, b"SESSION-CLIENT-EXIT pid=", end, 300)
