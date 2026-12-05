@@ -26,8 +26,8 @@ set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
 QT_PREFIX=${FERRUM_QT_PREFIX:-/tmp/opencode/Qt/6.9.3/gcc_64}
-QS_SRC=${FERRUM_QUICKSHELL_SRC:-/tmp/opencode/qs-full/quickshell}
-QS_BUILD=${FERRUM_QUICKSHELL_BUILD:-/tmp/opencode/qsbuild69}
+QS_SRC=${FERRUM_QUICKSHELL_SRC:-$ROOT/build/quickshell-src}
+QS_BUILD=${FERRUM_QUICKSHELL_BUILD:-$ROOT/build/qsbuild69}
 QT_VERSION=6.9.3
 QT_ARCH=linux_gcc_64
 QS_TAG=v0.3.2

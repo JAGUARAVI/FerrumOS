@@ -66,6 +66,15 @@ struct MemFd {
     refs: u32,
     /// Live mappings registered by `sys_mmap`; never decremented below zero.
     maps: u32,
+    /// Pages referenced by *private* (COW) VMAs.  A private mapping does not
+    /// share the object's pages, but it must keep the object alive: a lazy
+    /// fault re-reads the backing store through `memfd::read`, which is what
+    /// Linux's `mmap` gets from holding a `struct file` reference until the
+    /// mapping disappears.  Without this, `mmap(fd, MAP_PRIVATE)` followed by
+    /// `close(fd)` freed the object, and the first touch of a lazy
+    /// (PROT_NONE-then-mprotect) mapping died with SIGSEGV — exactly how
+    /// Qt's QV4 heap reservation crashed.
+    priv_pages: u32,
     size: u64,
     seals: u32,
     /// Physical page per file page; 0 = hole (reads as zero).
@@ -95,7 +104,7 @@ pub fn create(_flags: u32, allow_sealing: bool) -> Option<u16> {
     for i in 0..MAX_MEMFDS {
         let free = match unsafe { &MEMFDS[i] } {
             None => true,
-            Some(m) => m.refs == 0 && m.maps == 0,
+            Some(m) => m.refs == 0 && m.maps == 0 && m.priv_pages == 0,
         };
         if free {
             unsafe {
@@ -103,6 +112,7 @@ pub fn create(_flags: u32, allow_sealing: bool) -> Option<u16> {
                     used: true,
                     refs: 1,
                     maps: 0,
+                    priv_pages: 0,
                     size: 0,
                     seals: if allow_sealing { 0 } else { F_SEAL_SEAL },
                     pages: Vec::new(),
@@ -123,6 +133,54 @@ pub fn retain(id: u16) {
     }
 }
 
+/// One reference per page of a private (COW) VMA.  The VMA table holds this
+/// reference for as long as the mapping exists, independent of the
+/// descriptor, exactly like Linux's `mmap` reference on `struct file`.
+pub fn hold_map(id: u16, pages: u32) {
+    if pages == 0 {
+        return;
+    }
+    let _g = MEMFD_LOCK.lock();
+    if let Some(Some(m)) = unsafe { MEMFDS.get_mut(id as usize) } {
+        if m.used {
+            m.priv_pages = m.priv_pages.saturating_add(pages);
+        }
+    }
+}
+
+/// Drop page references taken by `hold_map` when a private VMA is unmapped,
+/// replaced or its address space dies.
+pub fn put_map(id: u16, pages: u32) {
+    if pages == 0 {
+        return;
+    }
+    let mut free = Vec::new();
+    {
+        let _g = MEMFD_LOCK.lock();
+        if let Some(slot) = unsafe { MEMFDS.get_mut(id as usize) } {
+            if let Some(m) = slot {
+                if m.used {
+                    m.priv_pages = m.priv_pages.saturating_sub(pages);
+                    if m.refs == 0 && m.maps == 0 && m.priv_pages == 0 {
+                        free = core::mem::take(&mut m.pages);
+                        m.used = false;
+                    }
+                }
+            }
+            if let Some(m) = slot {
+                if !m.used {
+                    *slot = None;
+                }
+            }
+        }
+    }
+    for pa in free {
+        if pa != 0 {
+            pmm::free_page(pa);
+        }
+    }
+}
+
 pub fn release(id: u16) {
     let mut pages: Vec<u64> = Vec::new();
     let mut free_slot = false;
@@ -132,7 +190,7 @@ pub fn release(id: u16) {
             if let Some(m) = slot {
                 if m.used {
                     m.refs = m.refs.saturating_sub(1);
-                    if m.refs == 0 && m.maps == 0 {
+                    if m.refs == 0 && m.maps == 0 && m.priv_pages == 0 {
                         m.used = false;
                         pages = core::mem::take(&mut m.pages);
                         free_slot = true;
@@ -298,7 +356,8 @@ pub unsafe fn unmap_space(pml4: u64) {
         let free = {
             let _g = MEMFD_LOCK.lock();
             match unsafe { MEMFDS.get_mut(id as usize) } {
-                Some(Some(m)) => m.used && m.refs == 0 && m.maps == 0,
+                Some(Some(m)) => m.used && m.refs == 0 && m.maps == 0
+                    && m.priv_pages == 0,
                 _ => false,
             }
         };
@@ -314,7 +373,7 @@ fn release_zero(id: u16) {
         let _g = MEMFD_LOCK.lock();
         if let Some(slot) = unsafe { MEMFDS.get_mut(id as usize) } {
             if let Some(m) = slot {
-                if m.refs == 0 && m.maps == 0 {
+                if m.refs == 0 && m.maps == 0 && m.priv_pages == 0 {
                     pages = core::mem::take(&mut m.pages);
                     *slot = None;
                 }

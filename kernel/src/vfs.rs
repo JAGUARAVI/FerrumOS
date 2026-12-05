@@ -2376,6 +2376,21 @@ pub unsafe fn mkdir_result_mode(path: &str, requested: u16) -> Result<u32, Error
     if p.is_empty() || p == "/" {
         return Ok(0);
     }
+    // Linux accepts a trailing `.` or `..` component and reports EEXIST once
+    // the directory exists; Qt's QDir::mkpath(".") relies on that shape
+    // (`mkdir("<dir>/.")` then stat).  Without this, a perfectly ordinary
+    // mkpath fails and the caller cannot create its runtime directory.
+    if p == "." || p == ".." || p.ends_with("/.") || p.ends_with("/..") {
+        if let Ok(idx) = lookup_result(p) {
+            if is_dir(idx) {
+                return Ok(idx);
+            }
+            return Err(Error::NotDirectory);
+        }
+        // A trailing `.`/`..` whose target does not exist is ENOENT, the same
+        // answer Linux gives: no new name is being created.
+        return Err(Error::NotFound);
+    }
     if let Ok(idx) = lookup_result(p) {
         if is_dir(idx) {
             return Ok(idx);

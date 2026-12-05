@@ -54,9 +54,10 @@ MKPKG = os.path.join(ROOT, "tools", "mkpkg.py")
 # (Qt via aqtinstall, QuickShell via cmake+ninja); git-ignored.
 QT_PREFIX = os.environ.get("FERRUM_QT_PREFIX",
                            "/tmp/opencode/Qt/6.9.3/gcc_64")
-QS_BUILD = os.environ.get("FERRUM_QUICKSHELL_BUILD", "/tmp/opencode/qsbuild69")
+QS_BUILD = os.environ.get("FERRUM_QUICKSHELL_BUILD",
+                        os.path.join(BUILD, "qsbuild69"))
 QS_SOURCE = os.environ.get("FERRUM_QUICKSHELL_SRC",
-                           "/tmp/opencode/qs-full/quickshell")
+                           os.path.join(BUILD, "quickshell-src"))
 DOTS_SOURCE = os.environ.get("FERRUM_END4_SRC",
                              "/tmp/opencode/qs-full/dots-full")
 
@@ -73,6 +74,13 @@ QT_PLUGIN_DIRS = [
     "platforminputcontexts",
     "tls",
     "networkinformation",
+]
+
+# Plugins the runtime must carry; checked by `--verify`.
+QT_PLUGIN_REQUIRED = [
+    "platforms/libqwayland-generic.so",
+    "platforms/libqwayland-egl.so",
+    "wayland-shell-integration/libxdg-shell.so",
 ]
 
 # Every Qt shared library the QuickShell binary or a plugin loads.  `ldd` on
@@ -120,7 +128,6 @@ QT_QML_MODULES = [
     "QtWayland",
     "Qt5Compat",
     "QtPositioning",
-    "QtMultimedia",
 ]
 
 # QML modules that must exist for `--verify` (the actual imports of the
@@ -195,6 +202,9 @@ def ldd_closure(path: str) -> list[tuple[str, str]]:
 
 
 RUNTIME: dict[str, str] = {}
+# Plugin/importer files have their own copy step; their shared-object
+# dependencies go into RUNTIME like everything else.
+PLUGINS: dict[str, str] = {}
 
 
 def collect_runtime(path: str) -> None:
@@ -275,11 +285,19 @@ def qt_libs() -> list[str]:
     return found
 
 
-def stage_qt_runtime(tree: str) -> None:
-    for p in qt_libs():
-        collect_runtime(p)
+def stage_qt_plugins(tree: str) -> None:
+    """Copy the Qt plugin subtrees the shell needs.
+
+    Collecting each plugin's shared-object closure is not enough: the plugin
+    file itself must be installed where Qt looks for it.  The platform
+    plugin (`libqwayland-generic.so`) is what makes Qt render through
+    wl_shm; without it Qt aborts with "Could not find the Qt platform plugin".
+    """
+    root = os.path.join(QT_PREFIX, "plugins")
+    if not os.path.isdir(root):
+        fail(f"missing Qt plugin tree {root}")
     for rel in QT_PLUGIN_DIRS:
-        src = os.path.join(QT_PREFIX, "plugins", rel)
+        src = os.path.join(root, rel)
         if not os.path.isdir(src):
             continue
         for entry in sorted(os.listdir(src)):
@@ -287,14 +305,24 @@ def stage_qt_runtime(tree: str) -> None:
             if not os.path.isfile(p) or ".so" not in entry:
                 continue
             collect_runtime(p)
-    # qt.conf is looked up next to the QtCore library; the packaged libraries
-    # are at /disk/lib and the plugin/importer trees under /disk/lib/qt6.
-    # The launcher also exports QT_PLUGIN_PATH/QML_IMPORT_PATH explicitly so a
-    # missing qt.conf cannot silently fall back to the host build prefix.
-    os.makedirs(os.path.join(tree, "lib", "qt6"), exist_ok=True)
+            PLUGINS["lib/qt6/plugins/" + rel + "/" + entry] = p
+    # Qt also looks for `qt.conf` next to the QtCore library; the launcher
+    # exports QT_PLUGIN_PATH, and this file keeps the default lookup honest.
+    os.makedirs(os.path.join(tree, "lib"), exist_ok=True)
     with open(os.path.join(tree, "lib", "qt.conf"), "w", encoding="utf-8") as f:
         f.write("[Paths]\nPrefix=/disk\nPlugins=lib/qt6/plugins\n"
                 "Qml=lib/qt6/qml\nImports=lib/qt6/qml\n")
+    for rel in QT_PLUGIN_REQUIRED:
+        if "lib/qt6/plugins/" + rel not in PLUGINS:
+            fail(f"Qt plugin {rel} is missing from the package stage")
+        copy_into(tree, PLUGINS["lib/qt6/plugins/" + rel],
+                  "lib/qt6/plugins/" + rel)
+
+
+def stage_qt_runtime(tree: str) -> None:
+    for p in qt_libs():
+        collect_runtime(p)
+    stage_qt_plugins(tree)
 
 
 def stage_qt_qml(tree: str) -> None:
@@ -428,6 +456,17 @@ def package_qt_runtime(out_dir: str, stage_root: str) -> list[str]:
         for rel, src in group:
             copy_into(stage, src, rel)
             total += os.path.getsize(src)
+        if suffix.startswith("qt6"):
+            # Plugins belong to the Qt package (their library closure is
+            # already in RUNTIME); copying them here keeps them in the
+            # emitted payload.
+            for rel, src in sorted(PLUGINS.items()):
+                copy_into(stage, src, rel)
+                total += os.path.getsize(src)
+            with open(os.path.join(stage, "lib", "qt.conf"), "w",
+                      encoding="utf-8") as f:
+                f.write("[Paths]\nPrefix=/disk\nPlugins=lib/qt6/plugins\n"
+                        "Qml=lib/qt6/qml\nImports=lib/qt6/qml\n")
         desc = ("FerrumOS Qt 6.9.3 runtime closure (Core/Gui/Qml/Quick/"
                 "Wayland/DBus/Network/Svg/ShaderTools/ICU)"
                 if suffix.startswith("qt6") else
@@ -448,6 +487,7 @@ def build_packages(out_dir: str, stage_root: str) -> list[str]:
     os.makedirs(out_dir, exist_ok=True)
     os.makedirs(stage_root, exist_ok=True)
     RUNTIME.clear()
+    PLUGINS.clear()
     emitted: list[str] = []
 
     qt_stage = make_stage(stage_root, "ferrum-qt6-runtime")
@@ -469,7 +509,8 @@ def build_packages(out_dir: str, stage_root: str) -> list[str]:
     # import the Qt QML tree, so both runtime packages are dependencies.
     write_manifest(qs_stage, "ferrum-quickshell", QS_VERSION,
                    "QuickShell 0.3.2 QtQuick Wayland shell + endpoint panel",
-                   depends=qt_names + ["ferrum-qt6-qml"])
+                   depends=["ferrum-qt6-runtime", "ferrum-system-runtime",
+                            "ferrum-qt6-qml"])
     emitted.append("ferrum-quickshell")
     emit(out_dir, qs_stage, "ferrum-quickshell", QS_VERSION)
 

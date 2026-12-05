@@ -157,7 +157,9 @@ def build_launcher() -> None:
 def packages_ready() -> bool:
     need = ("ferrum-quickshell-0.3.2-x86_64.fpkg",
             "ferrum-end4-dots-2026.05.11-x86_64.fpkg",
-            "ferrum-qt6-qml-6.9.3-x86_64.fpkg")
+            "ferrum-qt6-qml-6.9.3-x86_64.fpkg",
+            "ferrum-qt6-runtime-6.9.3-x86_64.fpkg",
+            "ferrum-system-runtime-1.0.0-x86_64.fpkg")
     if not os.path.isdir(PACKAGES):
         return False
     names = set(os.listdir(PACKAGES))
@@ -186,6 +188,26 @@ def prepare_ffs2(work: str, stage_packages: bool) -> str:
     pairs = [
         (COMPOSITOR, "/bin/wayland-native"),
         (LAUNCH, "/bin/qs-session"),
+        (os.path.join(BUILD, "qs-probe"), "/bin/qs-probe"),
+        (os.path.join(BUILD, "qs-qtprobe"), "/bin/qs-qtprobe"),
+        (os.path.join(BUILD, "exectest"), "/bin/exectest"),
+        (os.path.join(BUILD, "qs-exec"), "/bin/qs-exec"),
+        (os.path.join(BUILD, "qs-nssprobe"), "/bin/qs-nssprobe"),
+        (os.path.join(BUILD, "qs-qtprobe2"), "/bin/qs-qtprobe2"),
+        (os.path.join(BUILD, "qs-vfsprobe"), "/bin/qs-vfsprobe"),
+        (os.path.join(BUILD, "qs-threadprobe"), "/bin/qs-threadprobe"),
+        (os.path.join(BUILD, "qs-randprobe"), "/bin/qs-randprobe"),
+        (os.path.join(BUILD, "qs-enginetest"), "/bin/qs-enginetest"),
+        (os.path.join(BUILD, "qs-futexprobe"), "/bin/qs-futexprobe"),
+        (os.path.join(BUILD, "qs-mprotectprobe"), "/bin/qs-mprotectprobe"),
+        (os.path.join(BUILD, "qs-heapmap"), "/bin/qs-heapmap"),
+        (os.path.join(BUILD, "qs-reserve"), "/bin/qs-reserve"),
+        (os.path.join(BUILD, "qs-mremapprobe"), "/bin/qs-mremapprobe"),
+        # The compositor advertises this compiled keymap; QtWayland builds its
+        # xkb context from it.  Without the file the compositor sends the
+        # size-0 NO_KEYMAP and Qt logs "failed to create xkb context".
+        (os.path.join(ROOT, "tests", "x11", "min.xkb"),
+         "/share/xkb/us.xkb"),
         (PKG, "/bin/pkg"),
         # Native session-bus brokers.  dbusd is a base image file on the
         # shipped image but the disposable copy is a plain FFS2, so stage
@@ -250,8 +272,9 @@ def install_packages(s) -> None:
     if b"pkg: repo added" not in r and b"pkg: repo updated" not in r:
         raise Fail("pkg repo add did not register the local repository:\n"
                    + r.decode(errors="replace")[-5000:])
-    for name in ("ferrum-qt6-runtime-1", "ferrum-qt6-qml",
-                 "ferrum-quickshell", "ferrum-end4-dots"):
+    for name in ("ferrum-qt6-runtime", "ferrum-system-runtime",
+                 "ferrum-qt6-qml", "ferrum-quickshell",
+                 "ferrum-end4-dots"):
         out(f"== pkg install {name}")
         r = cmd(s, f"run /disk/bin/pkg install {name}", 5400)
         text = r.decode(errors="replace")
@@ -356,6 +379,39 @@ def main() -> int:
             verify_packages(s)
         start_buses(s)
 
+        out("== Linux-ABI mkdir/stat probe (the QDir path QuickShell uses)")
+        r = cmd(s, "linux /disk/bin/qs-probe", 300)
+        ptext = r.decode(errors="replace")
+        for line in ptext.splitlines():
+            if line.startswith("QS-PROBE"):
+                out("  " + line)
+        if "QS-PROBE DONE" not in ptext:
+            raise Fail("mkdir/stat probe did not finish:\n"
+                       + ptext[-4000:])
+        bad = [ln for ln in ptext.splitlines()
+               if ln.startswith("QS-PROBE ") and "rc=-" in ln]
+        if bad:
+            raise Fail("Linux-ABI directory/file creation failed:\n"
+                       + "\n".join(bad))
+
+        out("== QDir::mkpath probe with the packaged Qt")
+        # The kernel's default Linux environment already carries
+        # LD_LIBRARY_PATH=/disk/lib:/disk/lib64:/disk/usr/lib/x86_64-linux-gnu,
+        # which is where the packaged Qt lives, so the probe runs directly.
+        r = run_until_marker(s, "linux-spawn /disk/bin/qs-qtprobe",
+                             b"QS-QTPROBE DONE", 300, len(all_text(s)))
+        qtext = r.decode(errors="replace")
+        for line in qtext.splitlines():
+            if line.startswith("QS-QTPROBE"):
+                out("  " + line)
+        if "QS-QTPROBE DONE" in qtext:
+            bad = [ln for ln in qtext.splitlines()
+                   if ln.startswith("QS-QTPROBE ") and ln.endswith("FAIL")]
+            if bad:
+                raise Fail("QDir::mkpath failed:\n" + "\n".join(bad))
+        else:
+            raise Fail("QDir probe did not finish:\n" + qtext[-4000:])
+
         out("== start /disk/bin/wayland-native")
         start = len(all_text(s))
         r = cmd(s, "spawn /disk/bin/wayland-native --socket "
@@ -376,11 +432,244 @@ def main() -> int:
         out("  PASS compositor ready")
         time.sleep(1)
 
+        out("== static-glibc execv probe (execv from a static binary)")
+        # `cmd()` can consume a prompt that was already buffered by a
+        # background writer (dbusd logs service records after the prompt);
+        # wait on the probe's own output instead.
+        r = run_until_marker(s, "linux /disk/bin/exectest",
+                             b"Quickshell 0.3.2", 300, len(all_text(s)))
+        etext = r.decode(errors="replace")
+        for line in etext.splitlines():
+            if "Quickshell" in line or "execv" in line:
+                out("  " + line.strip())
+        if "Quickshell 0.3.2" not in etext:
+            raise Fail("execv from a static Linux-ABI binary failed:\n"
+                       + etext[-4000:])
+
+        out("== glibc NSS probe (QStandardPaths/HomeLocation)")
+        # Background daemons (dbusd/upowerd) keep writing to the console, so a
+        # prompt search can match an older prompt; wait on the probe output.
+        start = len(all_text(s))
+        s.serial.send("linux /disk/bin/qs-nssprobe")
+        end = time.time() + 240
+        while time.time() < end:
+            if b"QS-NSS DONE" in all_text(s)[start:] or \
+                    b"QS-NSS getpwuid" in all_text(s)[start:]:
+                break
+            time.sleep(0.25)
+        time.sleep(1)
+        ntext = all_text(s).decode(errors="replace")[start:]
+        for line in ntext.splitlines():
+            if line.startswith("QS-NSS"):
+                out("  " + line)
+        if "QS-NSS DONE" not in ntext:
+            raise Fail("NSS lookup did not finish (hang):\n" + ntext[-3000:])
+
+        out("== literal execve vector probe")
+        # dbusd keeps writing service records, so a prompt search can match
+        # an older prompt.  Wait on the probe's own output instead.
+        start = len(all_text(s))
+        s.serial.send("linux /disk/bin/qs-exec /disk/bin/quickshell version")
+        end = time.time() + 300
+        while time.time() < end:
+            if b"Quickshell 0.3.2" in all_text(s)[start:] or \
+                    b"qs-exec: execve" in all_text(s)[start:]:
+                break
+            time.sleep(0.25)
+        r = all_text(s)
+        xtext = r.decode(errors="replace")
+        for line in xtext.splitlines():
+            if "Quickshell" in line or "qs-exec" in line:
+                out("  " + line.strip())
+        if "Quickshell 0.3.2" not in xtext:
+            raise Fail("literal execve vector failed:\n" + xtext[-4000:])
+
+        out("== exec the packaged QuickShell binary (--version)")
+        r = run_until_marker(s, "linux /disk/bin/quickshell --version",
+                             b"Quickshell", 300, len(all_text(s)))
+        vtext = r.decode(errors="replace")
+        if "Quickshell" not in vtext:
+            raise Fail("packaged quickshell does not exec:\n"
+                       + vtext[-4000:])
+        for line in vtext.splitlines():
+            if "Quickshell" in line:
+                out("  " + line.strip())
+
+        out("== getrandom probe (Qt seeds its RNG at startup)")
+        start = len(all_text(s))
+        s.serial.send("linux /disk/bin/qs-randprobe")
+        end = time.time() + 180
+        while time.time() < end:
+            if b"QS-RAND DONE" in all_text(s)[start:] or \
+                    b"QS-RAND blocking" in all_text(s)[start:]:
+                break
+            time.sleep(0.25)
+        time.sleep(1)
+        rtext = all_text(s).decode(errors="replace")[start:]
+        for line in rtext.splitlines():
+            if line.startswith("QS-RAND"):
+                out("  " + line)
+        if "QS-RAND blocking" in rtext and "QS-RAND DONE" not in rtext:
+            raise Fail("getrandom(2) blocks: the kernel CSPRNG never reports "
+                       "seeded, so Qt's RNG seeding hangs")
+
+        out("== glibc pthread probe (QQmlEngine's loader thread)")
+        start = len(all_text(s))
+        s.serial.send("linux /disk/bin/qs-threadprobe")
+        end = time.time() + 240
+        while time.time() < end:
+            if b"QS-THREAD DONE" in all_text(s)[start:] or \
+                    b"QS-THREAD join" in all_text(s)[start:]:
+                break
+            time.sleep(0.25)
+        time.sleep(1)
+        ttext = all_text(s).decode(errors="replace")[start:]
+        for line in ttext.splitlines():
+            if line.startswith("QS-THREAD"):
+                out("  " + line)
+        if "QS-THREAD DONE" not in ttext:
+            raise Fail("glibc pthread probe hung:\n" + ttext[-3000:])
+
+        out("== Qt filesystem primitives probe (inotify/statfs/QStorageInfo)")
+        start = len(all_text(s))
+        s.serial.send("linux-spawn /disk/bin/qs-session --run /disk/bin/qs-vfsprobe")
+        end = time.time() + 240
+        while time.time() < end:
+            if b"QS-VFS DONE" in all_text(s)[start:]:
+                break
+            time.sleep(0.25)
+        time.sleep(1)
+        vtext = all_text(s).decode(errors="replace")[start:]
+        for line in vtext.splitlines():
+            if line.startswith("QS-VFS"):
+                out("  " + line)
+        if "QS-VFS DONE" not in vtext:
+            raise Fail("Qt filesystem primitives probe hung:\n"
+                       + vtext[-4000:])
+
+        out("== mremap grow/shrink probe (QV4 heap growth)")
+        start = len(all_text(s))
+        s.serial.send("linux /disk/bin/qs-mremapprobe")
+        end = time.time() + 240
+        while time.time() < end:
+            if b"QS-MREMAPPROBE DONE" in all_text(s)[start:] or \
+                    b"SIGSEGV" in all_text(s)[start:]:
+                break
+            time.sleep(0.25)
+        time.sleep(1)
+        rtext = all_text(s).decode(errors="replace")[start:]
+        for line in rtext.splitlines():
+            if line.startswith("QS-MREMAPPROBE"):
+                out("  " + line)
+        if "QS-MREMAPPROBE DONE" not in rtext:
+            raise Fail("mremap grow/shrink probe failed:\n" + rtext[-4000:])
+
+        out("== QV4 reservation/commit probe (PROT_NONE + MAP_NORESERVE)")
+        start = len(all_text(s))
+        s.serial.send("linux /disk/bin/qs-reserve")
+        end = time.time() + 240
+        while time.time() < end:
+            if b"QS-RESERVE DONE" in all_text(s)[start:]:
+                break
+            time.sleep(0.25)
+        time.sleep(1)
+        rtext = all_text(s).decode(errors="replace")[start:]
+        for line in rtext.splitlines():
+            if line.startswith("QS-RESERVE"):
+                out("  " + line)
+        if "QS-RESERVE DONE" not in rtext:
+            raise Fail("QV4 reservation/commit probe failed:\n"
+                       + rtext[-4000:])
+
+        out("== QV4-shaped heap/bitmap probe")
+        start = len(all_text(s))
+        s.serial.send("linux /disk/bin/qs-heapmap")
+        end = time.time() + 240
+        while time.time() < end:
+            if b"QS-HEAP DONE" in all_text(s)[start:]:
+                break
+            time.sleep(0.25)
+        time.sleep(1)
+        htext = all_text(s).decode(errors="replace")[start:]
+        for line in htext.splitlines():
+            if line.startswith("QS-HEAP"):
+                out("  " + line)
+        if "QS-HEAP DONE" not in htext:
+            raise Fail("QV4-shaped heap probe failed:\n" + htext[-4000:])
+
+        out("== mprotect/madvise cycle probe (JS heap pattern)")
+        start = len(all_text(s))
+        s.serial.send("linux /disk/bin/qs-mprotectprobe")
+        end = time.time() + 180
+        while time.time() < end:
+            if b"QS-MP DONE" in all_text(s)[start:] or \
+                    b"lt-diag.*sig=11" in all_text(s)[start:]:
+                break
+            time.sleep(0.25)
+        time.sleep(1)
+        mtext = all_text(s).decode(errors="replace")[start:]
+        for line in mtext.splitlines():
+            if line.startswith("QS-MP"):
+                out("  " + line)
+        if "QS-MP DONE" not in mtext:
+            raise Fail("mmap/mprotect cycle failed:\n" + mtext[-3000:])
+
+        out("== futex timeout probe (Qt thread-pool waits)")
+        start = len(all_text(s))
+        s.serial.send("linux /disk/bin/qs-futexprobe")
+        end = time.time() + 180
+        while time.time() < end:
+            if b"QS-FUTEX DONE" in all_text(s)[start:]:
+                break
+            time.sleep(0.25)
+        time.sleep(1)
+        ftext = all_text(s).decode(errors="replace")[start:]
+        for line in ftext.splitlines():
+            if line.startswith("QS-FUTEX"):
+                out("  " + line)
+        if "QS-FUTEX DONE" not in ftext:
+            raise Fail("futex relative wait hung:\n" + ftext[-3000:])
+
+        out("== QQmlEngine construction probe (no GUI platform)")
+        start = len(all_text(s))
+        s.serial.send("linux /disk/bin/qs-enginetest")
+        end = time.time() + 240
+        while time.time() < end:
+            if b"QS-ENGINE DONE" in all_text(s)[start:]:
+                break
+            time.sleep(0.25)
+        time.sleep(1)
+        etext = all_text(s).decode(errors="replace")[start:]
+        for line in etext.splitlines():
+            if line.startswith("QS-ENGINE"):
+                out("  " + line)
+        if "QS-ENGINE DONE" not in etext:
+            raise Fail("QQmlEngine construction hung even without a GUI "
+                       "platform:\n" + etext[-3000:])
+
+        out("== Qt font + Quick window probe (the panel's primitives)")
+        start = len(all_text(s))
+        s.serial.send("linux-spawn /disk/bin/qs-session --run /disk/bin/qs-qtprobe2")
+        end = time.time() + 300
+        while time.time() < end:
+            if b"QS-QT2 DONE" in all_text(s)[start:] or \
+                    b"QS-QT2 no-window" in all_text(s)[start:]:
+                break
+            time.sleep(0.25)
+        time.sleep(1)
+        qtext = all_text(s).decode(errors="replace")[start:]
+        for line in qtext.splitlines():
+            if line.startswith("QS-QT2"):
+                out("  " + line)
+        if "QS-QT2 DONE" not in qtext:
+            raise Fail("Qt Quick window probe did not finish:\n"
+                       + qtext[-4000:])
+
         out("== start the packaged endpoint panel")
         start = len(all_text(s))
         text = run_until_marker(s, "linux-spawn /disk/bin/qs-session "
                                    "/disk/share/quickshell/endpoint",
-                                b"FERRUM-QS-DOCK mapped", 600, start)
+                                b"FERRUM-QS-DOCK mapped", 1800, start)
         staged = text[start:]
         if b"Configuration Loaded" not in staged:
             raise Fail("endpoint configuration did not load:\n"

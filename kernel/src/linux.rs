@@ -5150,6 +5150,8 @@ unsafe fn vma_remove_range(pml4: u64, start: u64, end: u64) -> bool {
     // unmap is refused rather than risking an over-release.
     let mut rel = [(0u16, 0u32); 64];
     let mut nrel = 0usize;
+    let mut mrel = [(0u16, 0u32); 64];
+    let mut nmrel = 0usize;
     for v in VMA_SPACES[si].vmas.iter() {
         if v.kind == VMA_SECRET && v.end > start && v.start < end {
             if nrel == rel.len() {
@@ -5160,6 +5162,15 @@ unsafe fn vma_remove_range(pml4: u64, start: u64, end: u64) -> bool {
             rel[nrel] = (v.node as u16, ((hi - lo) / 4096) as u32);
             nrel += 1;
         }
+        if v.kind == VMA_MEMFD && v.end > start && v.start < end {
+            if nmrel == mrel.len() {
+                return false;
+            }
+            let lo = v.start.max(start);
+            let hi = v.end.min(end);
+            mrel[nmrel] = (v.node as u16, ((hi - lo) / 4096) as u32);
+            nmrel += 1;
+        }
     }
     let ok = VMA_SPACES[si].remove_range(start, end);
     if !ok {
@@ -5168,6 +5179,9 @@ unsafe fn vma_remove_range(pml4: u64, start: u64, end: u64) -> bool {
     }
     for i in 0..nrel {
         crate::secretmem::put_map(rel[i].0, rel[i].1);
+    }
+    for i in 0..nmrel {
+        crate::memfd::put_map(mrel[i].0, mrel[i].1);
     }
     true
 }
@@ -5180,6 +5194,8 @@ unsafe fn vma_add(v: Vma) -> bool {
     // the same bounded stack array as vma_remove_range.
     let mut rel = [(0u16, 0u32); 64];
     let mut nrel = 0usize;
+    let mut mrel = [(0u16, 0u32); 64];
+    let mut nmrel = 0usize;
     for old in VMA_SPACES[si].vmas.iter() {
         if old.kind == VMA_SECRET && old.end > v.start && old.start < v.end {
             if nrel == rel.len() {
@@ -5190,11 +5206,28 @@ unsafe fn vma_add(v: Vma) -> bool {
             rel[nrel] = (old.node as u16, ((hi - lo) / 4096) as u32);
             nrel += 1;
         }
+        if old.kind == VMA_MEMFD && old.end > v.start && old.start < v.end {
+            if nmrel == mrel.len() {
+                return false;
+            }
+            let lo = old.start.max(v.start);
+            let hi = old.end.min(v.end);
+            mrel[nmrel] = (old.node as u16, ((hi - lo) / 4096) as u32);
+            nmrel += 1;
+        }
     }
     if !VMA_SPACES[si].remove_range(v.start, v.end) { return false; }
     if !VMA_SPACES[si].insert(v) { return false; }
     for i in 0..nrel {
         crate::secretmem::put_map(rel[i].0, rel[i].1);
+    }
+    for i in 0..nmrel {
+        crate::memfd::put_map(mrel[i].0, mrel[i].1);
+    }
+    if v.kind == VMA_MEMFD && v.end > v.start {
+        // Hold one object reference per page so closing the descriptor cannot
+        // free the backing store while a lazy fault can still read it.
+        crate::memfd::hold_map(v.node as u16, ((v.end - v.start) / 4096) as u32);
     }
     true
 }
@@ -5224,6 +5257,11 @@ unsafe fn vma_clone(src: u64, dst: u64) -> bool {
     for v in nv.iter() {
         if v.kind == VMA_URING && v.end > v.start {
             io_uring::map_hold(v.node as u16, ((v.end - v.start) / 4096) as u32);
+        }
+        if v.kind == VMA_MEMFD && v.end > v.start {
+            // The child's copy is a distinct VMA with its own lifetime; it
+            // must keep the memfd object alive independently of the parent.
+            crate::memfd::hold_map(v.node as u16, ((v.end - v.start) / 4096) as u32);
         }
     }
     VMA_SPACES.push(VmaSpace {
@@ -5325,6 +5363,12 @@ unsafe fn vma_clear(pml4: u64) {
                     ((v.end - v.start) / 4096) as u32,
                 );
             }
+            if v.kind == VMA_MEMFD && v.end > v.start {
+                crate::memfd::put_map(
+                    v.node as u16,
+                    ((v.end - v.start) / 4096) as u32,
+                );
+            }
         }
         VMA_SPACES.swap_remove(si);
     }
@@ -5383,7 +5427,19 @@ unsafe fn vma_extend(pml4: u64, start: u64, old_end: u64, new_end: u64) -> bool 
     let vmas = &mut VMA_SPACES[si].vmas;
     let i = vmas.partition_point(|v| v.start < start);
     if i < vmas.len() && vmas[i].start == start && vmas[i].end == old_end {
+        let grown_pages = ((new_end - old_end) / 4096) as u32;
+        let memfd_id = if vmas[i].kind == VMA_MEMFD {
+            Some(vmas[i].node as u16)
+        } else {
+            None
+        };
         vmas[i].end = new_end;
+        if let Some(id) = memfd_id {
+            // The new tail is a lazy private memfd range too, so it needs the
+            // same object lifetime as the pages it grew from.
+            drop(vmas);
+            crate::memfd::hold_map(id, grown_pages);
+        }
         true
     } else {
         false
@@ -13469,10 +13525,15 @@ fn sys_sendfile(r: &LinuxRegs) -> i64 {
         }
         let in_open = in_ref.0;
         let out_open = out_ref.0;
-        if (*in_open).kind != crate::pipe::FD_FILE {
+        if !matches!(
+            (*in_open).kind,
+            crate::pipe::FD_FILE | crate::pipe::FD_MEMFD
+        ) {
             return EINVAL as i64;
         }
-        if !fdtable::file_node_valid(in_open) {
+        if (*in_open).kind == crate::pipe::FD_FILE
+            && !fdtable::file_node_valid(in_open)
+        {
             return ESTALE as i64;
         }
         if (*in_open).flags & fdtable::O_ACCMODE == fdtable::O_WRONLY {
@@ -13498,6 +13559,7 @@ fn sys_sendfile(r: &LinuxRegs) -> i64 {
             return EINVAL as i64;
         }
         let pml4 = (*sched::current()).pml4;
+        let in_kind = (*in_open).kind;
         let node = (*in_open).node;
         let mut off = if off_ptr != 0 {
             match read_offset_ptr(pml4, off_ptr) {
@@ -13507,20 +13569,36 @@ fn sys_sendfile(r: &LinuxRegs) -> i64 {
         } else {
             (*in_open).offset
         };
-        let size = crate::vfs::size(node);
+        // A memfd is a regular file from Linux's point of view: it is the
+        // input Qt's logging uses to copy its in-memory log into a real file,
+        // and `sendfile(memfd -> file)` is the standard shape.  Reading it
+        // must go through the memfd object, not the VFS node index.
+        let in_size = if in_kind == crate::pipe::FD_MEMFD {
+            crate::memfd::size((*in_open).pipe)
+        } else {
+            crate::vfs::size(node)
+        };
         let nonblock = (*out_open).flags & fdtable::O_NONBLOCK != 0;
         let mut total = 0usize;
-        while total < count && off < size {
-            let n = (count - total).min(4096).min((size - off) as usize);
+        while total < count && off < in_size {
+            let n = (count - total).min(4096).min((in_size - off) as usize);
             let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); 4096];
             let buf = stack_buf(&mut raw, n);
-            let k = match crate::vfs::read_at_result(node, off, buf) {
-                Ok(k) => k,
-                Err(e) => {
-                    if total > 0 {
-                        break;
+            let k = if in_kind == crate::pipe::FD_MEMFD {
+                match crate::memfd::read((*in_open).pipe, off, buf) {
+                    Ok(k) => k,
+                    Err(e) if total > 0 => break,
+                    Err(e) => return e as i64,
+                }
+            } else {
+                match crate::vfs::read_at_result(node, off, buf) {
+                    Ok(k) => k,
+                    Err(e) => {
+                        if total > 0 {
+                            break;
+                        }
+                        return crate::mount::errno(e);
                     }
-                    return crate::mount::errno(e);
                 }
             };
             if k == 0 {
@@ -26481,11 +26559,13 @@ pub fn deliver_user_fault(f: &mut crate::idt::TrapFrame, sig: u64) -> bool {
             // that dies at document handoff never reaches a `wait4` the
             // parent treats as a crash, so the kernel record is the only
             // place the signal and the faulting instruction appear together.
+            let cr2 = crate::cpu::read_cr2();
             lt_diag(format_args!(
                 "signal sig={} pid={} tgid={} name={} rip={:#x} err={:#x} cr2={:#x}",
                 sig, (*cur).id, (*cur).tgid, lt_comm(cur), f.rip, f.error,
-                crate::cpu::read_cr2()));
+                cr2));
             lt_note_fault_site(cur, f.rip);
+            lt_note_cr2_site(cur, cr2, f.error);
         }
         match current_sig() {
             Some(st) => st.pending |= sig_bit(sig),
@@ -26533,6 +26613,37 @@ unsafe fn lt_note_fault_site(t: *mut sched::Task, ip: u64) {
         "fault-site ip={:#x} pid={} tgid={} name={} file={} fileoff={:#x} vma=[{:#x},{:#x}) read={} write={} exec={}",
         ip, id, tgid, name, path, v.file_off + (ip - v.start), v.start, v.end,
         v.readable, v.writable, v.exec));
+}
+
+/// Describe the mapping that owns the faulting *address* (CR2), not just the
+/// faulting instruction.  A data fault inside a JIT/GC heap is only
+/// diagnosable if the record says whether the page has a VMA at all, which
+/// VMA, and whether a PTE exists.  "no VMA" plus a plausible heap address
+/// means the kernel lost the mapping; "VMA present, PTE absent" is a normal
+/// demand-zero fault that the handler should have resolved.
+unsafe fn lt_note_cr2_site(t: *mut sched::Task, cr2: u64, err: u64) {
+    if t.is_null() || cr2 == 0 {
+        return;
+    }
+    let pml4 = (*t).pml4;
+    let (id, tgid, name) = ((*t).id, (*t).tgid, lt_comm(t));
+    let pte = if user_pte_ptr(pml4, cr2).is_some() {
+        "present"
+    } else if vmm::walk(pml4, cr2 & !0xfff).is_some() {
+        "nonpresent"
+    } else {
+        "none"
+    };
+    match vma_find(pml4, cr2) {
+        Some(v) => lt_diag(format_args!(
+            "fault-cr2 cr2={:#x} pid={} tgid={} name={} err={:#x} pte={} vma=[{:#x},{:#x}) kind={} r={} w={} x={} fileoff={:#x}",
+            cr2, id, tgid, name, err, pte, v.start, v.end, v.kind,
+            v.readable, v.writable, v.exec,
+            if v.kind == VMA_FILE { v.file_off + (cr2 - v.start) } else { 0 })),
+        None => lt_diag(format_args!(
+            "fault-cr2 cr2={:#x} pid={} tgid={} name={} err={:#x} pte={} no-vma",
+            cr2, id, tgid, name, err, pte)),
+    }
 }
 
 /// A signal whose default action is to die is about to be delivered to a
