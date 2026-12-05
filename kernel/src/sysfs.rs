@@ -227,6 +227,13 @@ const K_PLATFORM_ACPI_SLEEP: u8 = 59;
 const K_PLATFORM_ACPI_OBJECTS: u8 = 60;
 const K_PLATFORM_DISPLAY: u8 = 61;
 const K_PLATFORM_DISPLAY_EDID: u8 = 62;
+const K_THERMAL_DIR: u8 = 63;
+const K_THERMAL_TEMP: u8 = 64;
+const K_THERMAL_TYPE: u8 = 65;
+const K_BATTERY_DIR: u8 = 66;
+const K_BATTERY_CAPACITY: u8 = 67;
+const K_BATTERY_STATUS: u8 = 68;
+const K_BATTERY_UEVENT: u8 = 69;
 const K_KERNEL_MM_DIR: u8 = 166;
 const K_THP_ENABLED: u8 = 167;
 const K_THP_DEFRAG: u8 = 168;
@@ -1384,7 +1391,50 @@ pub fn resolve(path: &str) -> Option<Entry> {
             return Some(dir_entry(K_CLASS_EMPTY, CLASS_EMPTY_POWER_SUPPLY))
         }
         "/sys/class/thermal" => {
-            return Some(dir_entry(K_CLASS_EMPTY, CLASS_EMPTY_THERMAL))
+            if crate::acpi_platform::thermal_count() == 0 {
+                return Some(dir_entry(K_CLASS_EMPTY, CLASS_EMPTY_THERMAL));
+            }
+            return Some(dir_entry(K_THERMAL_DIR, 0));
+        }
+        _ if path.starts_with("/sys/class/thermal/thermal_zone") => {
+            let rest = &path["/sys/class/thermal/thermal_zone".len()..];
+            let (idx_s, leaf) = match rest.split_once('/') {
+                Some((i, l)) => (i, Some(l)),
+                None => (rest, None),
+            };
+            let idx: u16 = idx_s.parse::<u16>().ok()?;
+            if idx as u32 >= crate::acpi_platform::thermal_count() {
+                return None;
+            }
+            return Some(match leaf {
+                None => dir_entry(K_THERMAL_DIR, idx),
+                Some("temp") => Entry::new(K_THERMAL_TEMP, idx),
+                Some("type") => Entry::new(K_THERMAL_TYPE, idx),
+                Some(_) => return None,
+            });
+        }
+        "/sys/class/power_supply" if crate::acpi_platform::battery_count() > 0 => {
+            return Some(dir_entry(K_BATTERY_DIR, 0))
+        }
+        _ if path.starts_with("/sys/class/power_supply/BAT") => {
+            let rest = path
+                .strip_prefix("/sys/class/power_supply/BAT")
+                .unwrap_or("");
+            let (idx_s, leaf) = match rest.split_once('/') {
+                Some((i, l)) => (i, Some(l)),
+                None => (rest, None),
+            };
+            let idx: u16 = idx_s.parse::<u16>().ok()?;
+            if idx as u32 >= crate::acpi_platform::battery_count() {
+                return None;
+            }
+            return Some(match leaf {
+                None => dir_entry(K_BATTERY_DIR, idx),
+                Some("capacity") => Entry::new(K_BATTERY_CAPACITY, idx),
+                Some("status") => Entry::new(K_BATTERY_STATUS, idx),
+                Some("uevent") => Entry::new(K_BATTERY_UEVENT, idx),
+                Some(_) => return None,
+            });
         }
         "/sys/class/leds" => return Some(dir_entry(K_CLASS_EMPTY, CLASS_EMPTY_LEDS)),
         "/sys/class/hwmon" => return Some(dir_entry(K_CLASS_EMPTY, CLASS_EMPTY_HWMON)),
@@ -1738,6 +1788,8 @@ pub fn is_dir(e: Entry) -> bool {
             | K_PCI_DRIVERS
             | K_PLATFORM_DIR
             | K_PLATFORM_IOMMU
+            | K_THERMAL_DIR
+            | K_BATTERY_DIR
             | K_FS
             | K_FS_NAME
             | K_MODULE
@@ -2754,6 +2806,8 @@ fn generate(e: Entry, out: &mut Sink) -> Result<(), i64> {
         | K_PCI_SUBSYS_VENDOR | K_PCI_SUBSYS_DEVICE | K_PCI_IRQ
         | K_PCI_UEVENT => emit_pci(e, out)?,
         K_POWER_STATE | K_POWER_DISK => emit_simple(e, out)?,
+        K_THERMAL_TEMP | K_THERMAL_TYPE | K_BATTERY_CAPACITY
+        | K_BATTERY_STATUS | K_BATTERY_UEVENT => emit_thermal_battery(e, out)?,
         K_PLATFORM_IOMMU_STATE | K_PLATFORM_IOMMU_UNITS
         | K_PLATFORM_IOMMU_DOMAINS | K_PLATFORM_PCIE_ECAM
         | K_PLATFORM_PCIE_DEVICES | K_PLATFORM_ACPI_SLEEP
@@ -3562,6 +3616,31 @@ pub fn getdents(e: Entry, start: u64, out: &mut [u8]) -> Result<(usize, u64), i6
             emit!(b"iommu", ino_of(K_PLATFORM_IOMMU, 0), 4u8);
             emit!(b"pcie", ino_of(K_PLATFORM_PCIE_ECAM, 0), 4u8);
         }
+        K_THERMAL_DIR => {
+            if e.arg == 0 {
+                for i in 0..crate::acpi_platform::thermal_count() {
+                    let mut b = [0u8; 16];
+                    let n = format_into(&mut b, format_args!("thermal_zone{}", i));
+                    emit!(&b[..n], ino_of(K_THERMAL_DIR, i as u16), 4u8);
+                }
+            } else {
+                emit!(b"temp", ino_of(K_THERMAL_TEMP, e.arg), 8u8);
+                emit!(b"type", ino_of(K_THERMAL_TYPE, e.arg), 8u8);
+            }
+        }
+        K_BATTERY_DIR => {
+            if e.arg == 0 {
+                for i in 0..crate::acpi_platform::battery_count() {
+                    let mut b = [0u8; 16];
+                    let n = format_into(&mut b, format_args!("BAT{}", i));
+                    emit!(&b[..n], ino_of(K_BATTERY_DIR, i as u16), 4u8);
+                }
+            } else {
+                emit!(b"capacity", ino_of(K_BATTERY_CAPACITY, e.arg), 8u8);
+                emit!(b"status", ino_of(K_BATTERY_STATUS, e.arg), 8u8);
+                emit!(b"uevent", ino_of(K_BATTERY_UEVENT, e.arg), 8u8);
+            }
+        }
         K_PLATFORM_IOMMU => {
             emit!(b"state", ino_of(K_PLATFORM_IOMMU_STATE, 0), 8u8);
             emit!(b"units", ino_of(K_PLATFORM_IOMMU_UNITS, 0), 8u8);
@@ -3570,6 +3649,74 @@ pub fn getdents(e: Entry, start: u64, out: &mut [u8]) -> Result<(usize, u64), i6
         _ => {}
     }
     Ok((used, idx))
+}
+
+/// `/sys/class/thermal` and `/sys/class/power_supply` values from the ACPI
+/// objects the kernel actually parsed.  `temp` is millidegrees Celsius, the
+/// Linux ABI unit; `capacity` is a 0..=100 integer, `status` one of the
+/// kernel's known states.
+fn emit_thermal_battery(e: Entry, out: &mut Sink) -> Result<(), i64> {
+    match e.kind {
+        K_THERMAL_TEMP => {
+            let Some(t) = crate::acpi_platform::thermal_at(e.arg as usize) else {
+                return Err(ENOENT);
+            };
+            if t.kind != crate::acpi_platform::ThermalKind::Fixed {
+                // A method-only _TMP cannot be sampled without an EC; report
+                // no data rather than a fabricated temperature.
+                return Err(EINVAL);
+            }
+            out.line(format_args!("{}\n", t.celsius() * 1000));
+            Ok(())
+        }
+        K_THERMAL_TYPE => {
+            let Some(t) = crate::acpi_platform::thermal_at(e.arg as usize) else {
+                return Err(ENOENT);
+            };
+            let _ = t;
+            out.line(format_args!("acpi\n"));
+            Ok(())
+        }
+        K_BATTERY_CAPACITY => {
+            let Some(b) = crate::acpi_platform::battery_at(e.arg as usize) else {
+                return Err(ENOENT);
+            };
+            out.line(format_args!("{}\n", b.capacity_percent()));
+            Ok(())
+        }
+        K_BATTERY_STATUS => {
+            let Some(b) = crate::acpi_platform::battery_at(e.arg as usize) else {
+                return Err(ENOENT);
+            };
+            let s = if !b.present {
+                "Not present"
+            } else if b.charging {
+                "Charging"
+            } else if b.discharging {
+                "Discharging"
+            } else if b.critical {
+                "Critical"
+            } else {
+                "Full"
+            };
+            out.line(format_args!("{}\n", s));
+            Ok(())
+        }
+        K_BATTERY_UEVENT => {
+            let Some(b) = crate::acpi_platform::battery_at(e.arg as usize) else {
+                return Err(ENOENT);
+            };
+            out.line(format_args!(
+                "POWER_SUPPLY_NAME=BAT{}\nPOWER_SUPPLY_STATUS={}\nPOWER_SUPPLY_CAPACITY={}\nPOWER_SUPPLY_VOLTAGE_MIN_DESIGN={}\n",
+                e.arg,
+                if b.present { "Full" } else { "Not present" },
+                b.capacity_percent(),
+                b.design_voltage_mv * 1000
+            ));
+            Ok(())
+        }
+        _ => Err(EINVAL),
+    }
 }
 
 /// Live platform attribute values.  Each one reads the same state the boot

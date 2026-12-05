@@ -17,6 +17,12 @@ DefinitionBlock ("", "SSDT", 2, "FERRUM", "PLATTEST", 0x00000001)
                 0, 52000, 48000, 1, 11000,
                 3000, 1500, 100, 100, "LION", "FER", "0", "0001"
             })
+            Name (_BST, Package (4) {
+                0,        // state: idle/full
+                0,        // present rate (unknown)
+                48000,    // remaining capacity (mWh)
+                11000     // present voltage (mV)
+            })
         }
     }
 }

@@ -817,6 +817,8 @@ unsafe fn handle_named_package(
         parse_fixed_tmp(data, start, end);
     } else if name_is(&name, b"_BIF") {
         parse_battery_info(data, start, end);
+    } else if name_is(&name, b"_BST") {
+        parse_battery_state(data, start, end);
     }
 }
 
@@ -1090,6 +1092,36 @@ unsafe fn parse_battery_info(data: &[u8], start: usize, end: usize) {
         );
         BATTERY_COUNT.store((n + 1) as u32, Ordering::Release);
     }
+}
+
+/// `_BST`: { battery state, present rate, remaining capacity, present
+/// voltage }.  State bit 0 = discharging, bit 1 = charging, bit 2 = critical.
+unsafe fn parse_battery_state(data: &[u8], start: usize, end: usize) {
+    let mut p = start;
+    let _count = data.get(p).copied().unwrap_or(0);
+    p += 1;
+    let mut vals = [0u32; 4];
+    let mut i = 0usize;
+    while i < 4 && p < end {
+        let mut q = p;
+        if let Some(v) = aml_int(data, &mut q) {
+            vals[i] = v as u32;
+            p = q;
+            i += 1;
+        } else {
+            p += 1;
+        }
+    }
+    let n = BATTERY_COUNT.load(Ordering::Acquire) as usize;
+    if n == 0 {
+        return;
+    }
+    let b = &mut *core::ptr::addr_of_mut!(BATTERY[n - 1]);
+    b.discharging = vals[0] & 1 != 0;
+    b.charging = vals[0] & 2 != 0;
+    b.critical = vals[0] & 4 != 0;
+    b.remaining = vals[2];
+    b.present = b.present || vals[2] != 0;
 }
 
 /// Scan the DSDT and any SSDTs for the objects above.  Bounded to 4 MiB of

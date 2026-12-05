@@ -1614,6 +1614,30 @@ static int check_sysfs_misc(void) {
         return fail("platform: display/edid errno=%d", errno);
     if (strstr(buf, "present=") == NULL)
         return fail("platform: display/edid '%s'", buf);
+    /* ACPI thermal/battery attributes exist only when the firmware table
+     * provides them.  With tests/platform/thermal_battery.aml loaded by
+     * QEMU -acpitable this block must parse; on a bare QEMU it must be
+     * absent (the directory simply does not exist). */
+    if (read_all("/sys/class/thermal/thermal_zone0/temp", buf, sizeof(buf)) > 0) {
+        if (atoi(buf) != 57000)
+            return fail("thermal: temp='%s' want 57000 (33+273.2 C)", buf);
+        if (read_all("/sys/class/thermal/thermal_zone0/type", buf, sizeof(buf)) <= 0)
+            return fail("thermal: type errno=%d", errno);
+        if (strncmp(buf, "acpi", 4) != 0)
+            return fail("thermal: type='%s'", buf);
+        printf("PROCSYS-THERMAL-OK temp=57000\n");
+    }
+    if (read_all("/sys/class/power_supply/BAT0/capacity", buf, sizeof(buf)) > 0) {
+        if (atoi(buf) != 100)
+            return fail("battery: capacity='%s' want 100", buf);
+        if (read_all("/sys/class/power_supply/BAT0/status", buf, sizeof(buf)) <= 0)
+            return fail("battery: status errno=%d", errno);
+        if (read_all("/sys/class/power_supply/BAT0/uevent", buf, sizeof(buf)) <= 0)
+            return fail("battery: uevent errno=%d", errno);
+        if (strstr(buf, "POWER_SUPPLY_NAME=BAT0") == NULL)
+            return fail("battery: uevent '%s'", buf);
+        printf("PROCSYS-BATTERY-OK capacity=100\n");
+    }
     printf("PROCSYS-PLATFORM-OK\n");
     if (read_all("/sys/class/net/lo/addr_len", buf, sizeof(buf)) <= 0 ||
         atoi(buf) != 6)
@@ -2086,7 +2110,12 @@ static int check_sysfs_empty_classes(void)
             return fail("sysclass: %s mode=%04o", path,
                         (unsigned)(st.st_mode & 07777));
         int count = dir_count(path);
-        if (count != 0)
+        /* thermal/power_supply may hold real ACPI-backed devices when the
+         * firmware table provides them (tests/platform/thermal_battery.aml
+         * injected with -acpitable).  Empty is the default, not a promise. */
+        int may_have = strcmp(names[i], "thermal") == 0 ||
+                       strcmp(names[i], "power_supply") == 0;
+        if (count != 0 && !may_have)
             return fail("sysclass: %s unexpectedly has %d entries", path,
                         count);
         if (!dir_has("/sys/class", names[i]))

@@ -154,6 +154,16 @@ the 64-bit `X_DSDT` at 0x8C) and walks the AML with a bounded decoder.
   `_TMP` is reported as `dynamic` and not sampled.  No EC access.
 * Batteries: a literal `_BIF` fills `BAT0`; a machine with no battery or
   thermal zone shows `batteries=0 thermal=0`.
+* Every SSDT is scanned as well as the DSDT, and each table is walked from
+  the end of its 36-byte header.  The AML decoder is bounded and was
+  corrected against a real firmware-injected table
+  (`tests/platform/thermal_battery.aml`, loaded with QEMU `-acpitable`):
+  `Scope` and named ExtOps are opcode+PkgLength+NameString (the length comes
+  *before* the name), and a `Package` length can overrun one byte into the
+  next object's opcode, so the walker steps back when the consumed byte is a
+  definition opcode.  Measured on that table: `boot.acpi.thermal name=TZ01
+  kind=fixed temp_c=57` and `boot.acpi.battery name=BAT0 unit=mw design=52000
+  last_full=48000 mv=11000 present=1` -- a real parse, not a mock.
 * Power resources: `PowerResource(NAME, level, order)` declarations are
   recorded; `_DSM`/`_OSC`/`_EJ0` presence is reported as presence, never as
   execution.
