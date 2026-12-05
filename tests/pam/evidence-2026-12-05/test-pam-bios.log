@@ -1,0 +1,1658 @@
+[pam] libpam.so.0 + 16 modules + C client
+  pam: libpam_unix.so
+    (warnings: /home/ubuntu/ferrum-worktrees/pam-full/build/pam/libpam_unix.so.build.log)
+    ok dso libpam_unix.so (2 LOAD, entry 0x120)
+  pam: libpam_permit.so
+    (warnings: /home/ubuntu/ferrum-worktrees/pam-full/build/pam/libpam_permit.so.build.log)
+    ok dso libpam_permit.so (2 LOAD, entry 0x120)
+  pam: libpam_deny.so
+    (warnings: /home/ubuntu/ferrum-worktrees/pam-full/build/pam/libpam_deny.so.build.log)
+    ok dso libpam_deny.so (2 LOAD, entry 0x120)
+  pam: libpam_limits.so
+    (warnings: /home/ubuntu/ferrum-worktrees/pam-full/build/pam/libpam_limits.so.build.log)
+    ok dso libpam_limits.so (2 LOAD, entry 0x120)
+  pam: libpam_env.so
+    (warnings: /home/ubuntu/ferrum-worktrees/pam-full/build/pam/libpam_env.so.build.log)
+    ok dso libpam_env.so (2 LOAD, entry 0x120)
+  pam: libpam_nologin.so
+    (warnings: /home/ubuntu/ferrum-worktrees/pam-full/build/pam/libpam_nologin.so.build.log)
+    ok dso libpam_nologin.so (2 LOAD, entry 0x120)
+  pam: libpam_systemd.so
+    (warnings: /home/ubuntu/ferrum-worktrees/pam-full/build/pam/libpam_systemd.so.build.log)
+    ok dso libpam_systemd.so (2 LOAD, entry 0x120)
+  pam: libpam_loginuid.so
+    (warnings: /home/ubuntu/ferrum-worktrees/pam-full/build/pam/libpam_loginuid.so.build.log)
+    ok dso libpam_loginuid.so (2 LOAD, entry 0x120)
+  pam: libpam_securetty.so
+    (warnings: /home/ubuntu/ferrum-worktrees/pam-full/build/pam/libpam_securetty.so.build.log)
+    ok dso libpam_securetty.so (2 LOAD, entry 0x120)
+  pam: libpam_motd.so
+    (warnings: /home/ubuntu/ferrum-worktrees/pam-full/build/pam/libpam_motd.so.build.log)
+    ok dso libpam_motd.so (2 LOAD, entry 0x120)
+  pam: libpam_mail.so
+    (warnings: /home/ubuntu/ferrum-worktrees/pam-full/build/pam/libpam_mail.so.build.log)
+    ok dso libpam_mail.so (2 LOAD, entry 0x120)
+  pam: libpam_umask.so
+    (warnings: /home/ubuntu/ferrum-worktrees/pam-full/build/pam/libpam_umask.so.build.log)
+    ok dso libpam_umask.so (2 LOAD, entry 0x120)
+  pam: libpam_faillock.so
+    (warnings: /home/ubuntu/ferrum-worktrees/pam-full/build/pam/libpam_faillock.so.build.log)
+    ok dso libpam_faillock.so (2 LOAD, entry 0x120)
+  pam: libpam_pwquality.so
+    (warnings: /home/ubuntu/ferrum-worktrees/pam-full/build/pam/libpam_pwquality.so.build.log)
+    ok dso libpam_pwquality.so (2 LOAD, entry 0x120)
+  pam: libpam_keyinit.so
+    (warnings: /home/ubuntu/ferrum-worktrees/pam-full/build/pam/libpam_keyinit.so.build.log)
+    ok dso libpam_keyinit.so (2 LOAD, entry 0x120)
+  pam: libpam_gnome_keyring.so
+    (warnings: /home/ubuntu/ferrum-worktrees/pam-full/build/pam/libpam_gnome_keyring.so.build.log)
+    ok dso libpam_gnome_keyring.so (2 LOAD, entry 0x120)
+  pam: libpam_access.so
+    (warnings: /home/ubuntu/ferrum-worktrees/pam-full/build/pam/libpam_access.so.build.log)
+    ok dso libpam_access.so (2 LOAD, entry 0x120)
+  pam: libpam_time.so
+    (warnings: /home/ubuntu/ferrum-worktrees/pam-full/build/pam/libpam_time.so.build.log)
+    ok dso libpam_time.so (2 LOAD, entry 0x120)
+  pam: libpam_group.so
+    (warnings: /home/ubuntu/ferrum-worktrees/pam-full/build/pam/libpam_group.so.build.log)
+    ok dso libpam_group.so (2 LOAD, entry 0x120)
+  pam: libpam_faildelay.so
+    (warnings: /home/ubuntu/ferrum-worktrees/pam-full/build/pam/libpam_faildelay.so.build.log)
+    ok dso libpam_faildelay.so (2 LOAD, entry 0x120)
+  pam: libpam_mkhomedir.so
+    (warnings: /home/ubuntu/ferrum-worktrees/pam-full/build/pam/libpam_mkhomedir.so.build.log)
+    ok dso libpam_mkhomedir.so (2 LOAD, entry 0x120)
+  pam: libpam.so.0
+    (warnings: /home/ubuntu/ferrum-worktrees/pam-full/build/pam/libpam.so.0.build.log)
+    ok dso libpam.so.0 (2 LOAD, entry 0x120)
+    ok interp pamtest (2 LOAD, entry 0x170)
+pam: libpam.so.0 + 16 modules + pamtest OK -> /home/ubuntu/ferrum-worktrees/pam-full/build/pam
+[dm] greeter + ferrum-session + dm-auth + dm
+wayland: built with warnings (full log: build/diskbin/wayland.build.log)
+wayland-native: built with warnings (full log: build/diskbin/wayland-native.build.log)
+wlclient-native: built with warnings (full log: build/diskbin/wlclient-native.build.log)
+wl_shm_client: built with warnings (full log: build/diskbin/wl_shm_client.build.log)
+    ok static wayland-native (2 LOAD, entry 0x10000400000)
+    ok static wlclient-native (2 LOAD, entry 0x10000400000)
+validate /home/ubuntu/ferrum-worktrees/pam-full/build/diskbin/wayland: static ET_EXEC LOAD 0x400000..0x597008 OK
+validate /home/ubuntu/ferrum-worktrees/pam-full/build/diskbin/wl_shm_client: static ET_EXEC LOAD 0x400000..0x4e1228 OK
+ferrum-desktop: built with warnings (full log: build/diskbin/ferrum-desktop.build.log)
+    ok static ferrum-desktop (2 LOAD, entry 0x10000400000)
+ferrum-desktop: 397440 bytes
+  dbusd        built (with warnings)
+    warning: methods `as_i32` and `as_u64` are never used
+       --> /home/ubuntu/ferrum-worktrees/pam-full/user/dbus/wire.rs:116:12
+        |
+     97 | impl Value {
+        | ---------- methods in this implementation
+    ...
+    116 |     pub fn as_i32(&self) -> Option<i32> {
+        |            ^^^^^^
+    ...
+    122 |     pub fn as_u64(&self) -> Option<u64> {
+        |            ^^^^^^
+        |
+        = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+    
+    warning: suspicious definition of the runtime `memcpy` symbol used by the standard library
+       --> /home/ubuntu/ferrum-worktrees/pam-full/user/dbus/../userlib.rs:828:1
+        |
+    828 | pub unsafe extern "C" fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+        | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        |
+        = note: expected `unsafe extern "C" fn(*mut c_void, *const c_void, usize) -> *mut c_void` (for the current target)
+                found    `unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8`
+        = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memcpy")]`, or `#[link_name = "memcpy"]`
+        = help: allow this lint if the signature is compatible
+        = note: `#[warn(suspicious_runtime_symbol_definitions)]` on by default
+    
+    warning: suspicious definition of the runtime `memmove` symbol used by the standard library
+       --> /home/ubuntu/ferrum-worktrees/pam-full/user/dbus/../userlib.rs:846:1
+        |
+    846 | pub unsafe extern "C" fn memmove(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+        | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        |
+        = note: expected `unsafe extern "C" fn(*mut c_void, *const c_void, usize) -> *mut c_void` (for the current target)
+                found    `unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8`
+        = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memmove")]`, or `#[link_name = "memmove"]`
+        = help: allow this lint if the signature is compatible
+    
+    warning: suspicious definition of the runtime `memset` symbol used by the standard library
+       --> /home/ubuntu/ferrum-worktrees/pam-full/user/dbus/../userlib.rs:881:1
+        |
+    881 | pub unsafe extern "C" fn memset(dst: *mut u8, c: i32, n: usize) -> *mut u8 {
+        | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        |
+        = note: expected `unsafe extern "C" fn(*mut c_void, i32, usize) -> *mut c_void` (for the current target)
+                found    `unsafe extern "C" fn(*mut u8, i32, usize) -> *mut u8`
+        = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memset")]`, or `#[link_name = "memset"]`
+        = help: allow this lint if the signature is compatible
+    
+    warning: suspicious definition of the runtime `memcmp` symbol used by the standard library
+       --> /home/ubuntu/ferrum-worktrees/pam-full/user/dbus/../userlib.rs:903:1
+        |
+    903 | pub unsafe extern "C" fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
+        | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        |
+        = note: expected `unsafe extern "C" fn(*const c_void, *const c_void, usize) -> i32` (for the current target)
+                found    `unsafe extern "C" fn(*const u8, *const u8, usize) -> i32`
+        = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memcmp")]`, or `#[link_name = "memcmp"]`
+        = help: allow this lint if the signature is compatible
+    
+    warning: suspicious definition of the runtime `bcmp` symbol used by the standard library
+       --> /home/ubuntu/ferrum-worktrees/pam-full/user/dbus/../userlib.rs:928:1
+        |
+    928 | pub unsafe extern "C" fn bcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
+        | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        |
+        = note: expected `unsafe extern "C" fn(*const c_void, *const c_void, usize) -> i32` (for the current target)
+                found    `unsafe extern "C" fn(*const u8, *const u8, usize) -> i32`
+        = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "bcmp")]`, or `#[link_name = "bcmp"]`
+        = help: allow this lint if the signature is compatible
+    
+    warning: suspicious definition of the runtime `strlen` symbol used by the standard library
+       --> /home/ubuntu/ferrum-worktrees/pam-full/user/dbus/../userlib.rs:935:1
+        |
+    935 | pub unsafe extern "C" fn strlen(s: *const u8) -> usize {
+        | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        |
+        = note: expected `unsafe extern "C" fn(*const i8) -> usize` (for the current target)
+                found    `unsafe extern "C" fn(*const u8) -> usize`
+        = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "strlen")]`, or `#[link_name = "strlen"]`
+        = help: allow this lint if the signature is compatible
+    
+    warning: direct cast of function item into an integer
+        --> /home/ubuntu/ferrum-worktrees/pam-full/user/dbus/../userlib.rs:3550:39
+         |
+    3550 |     act.restorer = __ferrum_sigreturn as usize as u64;
+         |                                       ^^^^^^^^
+         |
+         = note: `#[warn(function_casts_as_integer)]` on by default
+    help: first cast to a pointer `as *const ()`
+         |
+    3550 |     act.restorer = __ferrum_sigreturn as *const () as usize as u64;
+         |                                       ++++++++++++
+    
+    warning: direct cast of function item into an integer
+        --> /home/ubuntu/ferrum-worktrees/pam-full/user/dbus/../userlib.rs:3862:31
+         |
+    3862 |             thread_trampoline as usize,
+         |                               ^^^^^^^^
+         |
+    help: first cast to a pointer `as *const ()`
+         |
+    3862 |             thread_trampoline as *const () as usize,
+         |                               ++++++++++++
+    
+    warning: 9 warnings emitted
+    
+    ok static dbusd (2 LOAD, entry 0x10000400000)
+  dbus         built (with warnings)
+    warning: methods `as_i32` and `as_u64` are never used
+       --> /home/ubuntu/ferrum-worktrees/pam-full/user/dbus/wire.rs:116:12
+        |
+     97 | impl Value {
+        | ---------- methods in this implementation
+    ...
+    116 |     pub fn as_i32(&self) -> Option<i32> {
+        |            ^^^^^^
+    ...
+    122 |     pub fn as_u64(&self) -> Option<u64> {
+        |            ^^^^^^
+        |
+        = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+    
+    warning: field `flags` is never read
+       --> /home/ubuntu/ferrum-worktrees/pam-full/user/dbus/wire.rs:777:9
+        |
+    775 | pub struct Message {
+        |            ------- field in this struct
+    776 |     pub kind: u8,
+    777 |     pub flags: u8,
+        |         ^^^^^
+    
+    warning: methods `take_fds` and `wants_reply` are never used
+       --> /home/ubuntu/ferrum-worktrees/pam-full/user/dbus/wire.rs:796:12
+        |
+    792 | impl Message {
+        | ------------ methods in this implementation
+    ...
+    796 |     pub fn take_fds(&mut self) -> Vec<i32> {
+        |            ^^^^^^^^
+    ...
+    799 |     pub fn wants_reply(&self) -> bool {
+        |            ^^^^^^^^^^^
+    
+    warning: suspicious definition of the runtime `memcpy` symbol used by the standard library
+       --> /home/ubuntu/ferrum-worktrees/pam-full/user/dbus/../userlib.rs:828:1
+        |
+    828 | pub unsafe extern "C" fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+        | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        |
+        = note: expected `unsafe extern "C" fn(*mut c_void, *const c_void, usize) -> *mut c_void` (for the current target)
+                found    `unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8`
+        = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memcpy")]`, or `#[link_name = "memcpy"]`
+        = help: allow this lint if the signature is compatible
+        = note: `#[warn(suspicious_runtime_symbol_definitions)]` on by default
+    
+    warning: suspicious definition of the runtime `memmove` symbol used by the standard library
+       --> /home/ubuntu/ferrum-worktrees/pam-full/user/dbus/../userlib.rs:846:1
+        |
+    846 | pub unsafe extern "C" fn memmove(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+        | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        |
+        = note: expected `unsafe extern "C" fn(*mut c_void, *const c_void, usize) -> *mut c_void` (for the current target)
+                found    `unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8`
+        = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memmove")]`, or `#[link_name = "memmove"]`
+        = help: allow this lint if the signature is compatible
+    
+    warning: suspicious definition of the runtime `memset` symbol used by the standard library
+       --> /home/ubuntu/ferrum-worktrees/pam-full/user/dbus/../userlib.rs:881:1
+        |
+    881 | pub unsafe extern "C" fn memset(dst: *mut u8, c: i32, n: usize) -> *mut u8 {
+        | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        |
+        = note: expected `unsafe extern "C" fn(*mut c_void, i32, usize) -> *mut c_void` (for the current target)
+                found    `unsafe extern "C" fn(*mut u8, i32, usize) -> *mut u8`
+        = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memset")]`, or `#[link_name = "memset"]`
+        = help: allow this lint if the signature is compatible
+    
+    warning: suspicious definition of the runtime `memcmp` symbol used by the standard library
+       --> /home/ubuntu/ferrum-worktrees/pam-full/user/dbus/../userlib.rs:903:1
+        |
+    903 | pub unsafe extern "C" fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
+        | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        |
+        = note: expected `unsafe extern "C" fn(*const c_void, *const c_void, usize) -> i32` (for the current target)
+                found    `unsafe extern "C" fn(*const u8, *const u8, usize) -> i32`
+        = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memcmp")]`, or `#[link_name = "memcmp"]`
+        = help: allow this lint if the signature is compatible
+    
+    warning: suspicious definition of the runtime `bcmp` symbol used by the standard library
+       --> /home/ubuntu/ferrum-worktrees/pam-full/user/dbus/../userlib.rs:928:1
+        |
+    928 | pub unsafe extern "C" fn bcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
+        | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        |
+        = note: expected `unsafe extern "C" fn(*const c_void, *const c_void, usize) -> i32` (for the current target)
+                found    `unsafe extern "C" fn(*const u8, *const u8, usize) -> i32`
+        = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "bcmp")]`, or `#[link_name = "bcmp"]`
+        = help: allow this lint if the signature is compatible
+    
+    warning: suspicious definition of the runtime `strlen` symbol used by the standard library
+       --> /home/ubuntu/ferrum-worktrees/pam-full/user/dbus/../userlib.rs:935:1
+        |
+    935 | pub unsafe extern "C" fn strlen(s: *const u8) -> usize {
+        | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        |
+        = note: expected `unsafe extern "C" fn(*const i8) -> usize` (for the current target)
+                found    `unsafe extern "C" fn(*const u8) -> usize`
+        = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "strlen")]`, or `#[link_name = "strlen"]`
+        = help: allow this lint if the signature is compatible
+    
+    warning: direct cast of function item into an integer
+        --> /home/ubuntu/ferrum-worktrees/pam-full/user/dbus/../userlib.rs:3550:39
+         |
+    3550 |     act.restorer = __ferrum_sigreturn as usize as u64;
+         |                                       ^^^^^^^^
+         |
+         = note: `#[warn(function_casts_as_integer)]` on by default
+    help: first cast to a pointer `as *const ()`
+         |
+    3550 |     act.restorer = __ferrum_sigreturn as *const () as usize as u64;
+         |                                       ++++++++++++
+    
+    warning: direct cast of function item into an integer
+        --> /home/ubuntu/ferrum-worktrees/pam-full/user/dbus/../userlib.rs:3862:31
+         |
+    3862 |             thread_trampoline as usize,
+         |                               ^^^^^^^^
+         |
+    help: first cast to a pointer `as *const ()`
+         |
+    3862 |             thread_trampoline as *const () as usize,
+         |                               ++++++++++++
+    
+    warning: 11 warnings emitted
+    
+    ok static dbus (2 LOAD, entry 0x10000400000)
+  dbus-demo    built (with warnings)
+    warning: methods `as_i32` and `as_u64` are never used
+       --> /home/ubuntu/ferrum-worktrees/pam-full/user/dbus/wire.rs:116:12
+        |
+     97 | impl Value {
+        | ---------- methods in this implementation
+    ...
+    116 |     pub fn as_i32(&self) -> Option<i32> {
+        |            ^^^^^^
+    ...
+    122 |     pub fn as_u64(&self) -> Option<u64> {
+        |            ^^^^^^
+        |
+        = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+    
+    warning: field `flags` is never read
+       --> /home/ubuntu/ferrum-worktrees/pam-full/user/dbus/wire.rs:777:9
+        |
+    775 | pub struct Message {
+        |            ------- field in this struct
+    776 |     pub kind: u8,
+    777 |     pub flags: u8,
+        |         ^^^^^
+    
+    warning: methods `take_fds` and `wants_reply` are never used
+       --> /home/ubuntu/ferrum-worktrees/pam-full/user/dbus/wire.rs:796:12
+        |
+    792 | impl Message {
+        | ------------ methods in this implementation
+    ...
+    796 |     pub fn take_fds(&mut self) -> Vec<i32> {
+        |            ^^^^^^^^
+    ...
+    799 |     pub fn wants_reply(&self) -> bool {
+        |            ^^^^^^^^^^^
+    
+    warning: suspicious definition of the runtime `memcpy` symbol used by the standard library
+       --> /home/ubuntu/ferrum-worktrees/pam-full/user/dbus/../userlib.rs:828:1
+        |
+    828 | pub unsafe extern "C" fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+        | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        |
+        = note: expected `unsafe extern "C" fn(*mut c_void, *const c_void, usize) -> *mut c_void` (for the current target)
+                found    `unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8`
+        = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memcpy")]`, or `#[link_name = "memcpy"]`
+        = help: allow this lint if the signature is compatible
+        = note: `#[warn(suspicious_runtime_symbol_definitions)]` on by default
+    
+    warning: suspicious definition of the runtime `memmove` symbol used by the standard library
+       --> /home/ubuntu/ferrum-worktrees/pam-full/user/dbus/../userlib.rs:846:1
+        |
+    846 | pub unsafe extern "C" fn memmove(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+        | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        |
+        = note: expected `unsafe extern "C" fn(*mut c_void, *const c_void, usize) -> *mut c_void` (for the current target)
+                found    `unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8`
+        = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memmove")]`, or `#[link_name = "memmove"]`
+        = help: allow this lint if the signature is compatible
+    
+    warning: suspicious definition of the runtime `memset` symbol used by the standard library
+       --> /home/ubuntu/ferrum-worktrees/pam-full/user/dbus/../userlib.rs:881:1
+        |
+    881 | pub unsafe extern "C" fn memset(dst: *mut u8, c: i32, n: usize) -> *mut u8 {
+        | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        |
+        = note: expected `unsafe extern "C" fn(*mut c_void, i32, usize) -> *mut c_void` (for the current target)
+                found    `unsafe extern "C" fn(*mut u8, i32, usize) -> *mut u8`
+        = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memset")]`, or `#[link_name = "memset"]`
+        = help: allow this lint if the signature is compatible
+    
+    warning: suspicious definition of the runtime `memcmp` symbol used by the standard library
+       --> /home/ubuntu/ferrum-worktrees/pam-full/user/dbus/../userlib.rs:903:1
+        |
+    903 | pub unsafe extern "C" fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
+        | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        |
+        = note: expected `unsafe extern "C" fn(*const c_void, *const c_void, usize) -> i32` (for the current target)
+                found    `unsafe extern "C" fn(*const u8, *const u8, usize) -> i32`
+        = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memcmp")]`, or `#[link_name = "memcmp"]`
+        = help: allow this lint if the signature is compatible
+    
+    warning: suspicious definition of the runtime `bcmp` symbol used by the standard library
+       --> /home/ubuntu/ferrum-worktrees/pam-full/user/dbus/../userlib.rs:928:1
+        |
+    928 | pub unsafe extern "C" fn bcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
+        | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        |
+        = note: expected `unsafe extern "C" fn(*const c_void, *const c_void, usize) -> i32` (for the current target)
+                found    `unsafe extern "C" fn(*const u8, *const u8, usize) -> i32`
+        = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "bcmp")]`, or `#[link_name = "bcmp"]`
+        = help: allow this lint if the signature is compatible
+    
+    warning: suspicious definition of the runtime `strlen` symbol used by the standard library
+       --> /home/ubuntu/ferrum-worktrees/pam-full/user/dbus/../userlib.rs:935:1
+        |
+    935 | pub unsafe extern "C" fn strlen(s: *const u8) -> usize {
+        | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        |
+        = note: expected `unsafe extern "C" fn(*const i8) -> usize` (for the current target)
+                found    `unsafe extern "C" fn(*const u8) -> usize`
+        = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "strlen")]`, or `#[link_name = "strlen"]`
+        = help: allow this lint if the signature is compatible
+    
+    warning: direct cast of function item into an integer
+        --> /home/ubuntu/ferrum-worktrees/pam-full/user/dbus/../userlib.rs:3550:39
+         |
+    3550 |     act.restorer = __ferrum_sigreturn as usize as u64;
+         |                                       ^^^^^^^^
+         |
+         = note: `#[warn(function_casts_as_integer)]` on by default
+    help: first cast to a pointer `as *const ()`
+         |
+    3550 |     act.restorer = __ferrum_sigreturn as *const () as usize as u64;
+         |                                       ++++++++++++
+    
+    warning: direct cast of function item into an integer
+        --> /home/ubuntu/ferrum-worktrees/pam-full/user/dbus/../userlib.rs:3862:31
+         |
+    3862 |             thread_trampoline as usize,
+         |                               ^^^^^^^^
+         |
+    help: first cast to a pointer `as *const ()`
+         |
+    3862 |             thread_trampoline as *const () as usize,
+         |                               ++++++++++++
+    
+    warning: 11 warnings emitted
+    
+    ok static dbus-demo (2 LOAD, entry 0x10000400000)
+  dbus-test-service built (with warnings)
+    warning: field `verbose` is never read
+      --> /home/ubuntu/ferrum-worktrees/pam-full/user/dbus/dbus-test-service.rs:46:5
+       |
+    42 | struct Svc {
+       |        --- field in this struct
+    ...
+    46 |     verbose: bool,
+       |     ^^^^^^^
+       |
+       = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+    
+    warning: method `log` is never used
+      --> /home/ubuntu/ferrum-worktrees/pam-full/user/dbus/dbus-test-service.rs:59:8
+       |
+    58 | impl Svc {
+       | -------- method in this implementation
+    59 |     fn log(&self, args: core::fmt::Arguments<'_>) {
+       |        ^^^
+    
+    warning: methods `as_i32` and `as_u64` are never used
+       --> /home/ubuntu/ferrum-worktrees/pam-full/user/dbus/wire.rs:116:12
+        |
+     97 | impl Value {
+        | ---------- methods in this implementation
+    ...
+    116 |     pub fn as_i32(&self) -> Option<i32> {
+        |            ^^^^^^
+    ...
+    122 |     pub fn as_u64(&self) -> Option<u64> {
+        |            ^^^^^^
+    
+    warning: field `flags` is never read
+       --> /home/ubuntu/ferrum-worktrees/pam-full/user/dbus/wire.rs:777:9
+        |
+    775 | pub struct Message {
+        |            ------- field in this struct
+    776 |     pub kind: u8,
+    777 |     pub flags: u8,
+        |         ^^^^^
+    
+    warning: methods `take_fds` and `wants_reply` are never used
+       --> /home/ubuntu/ferrum-worktrees/pam-full/user/dbus/wire.rs:796:12
+        |
+    792 | impl Message {
+        | ------------ methods in this implementation
+    ...
+    796 |     pub fn take_fds(&mut self) -> Vec<i32> {
+        |            ^^^^^^^^
+    ...
+    799 |     pub fn wants_reply(&self) -> bool {
+        |            ^^^^^^^^^^^
+    
+    warning: suspicious definition of the runtime `memcpy` symbol used by the standard library
+       --> /home/ubuntu/ferrum-worktrees/pam-full/user/dbus/../userlib.rs:828:1
+        |
+    828 | pub unsafe extern "C" fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+        | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        |
+        = note: expected `unsafe extern "C" fn(*mut c_void, *const c_void, usize) -> *mut c_void` (for the current target)
+                found    `unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8`
+        = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memcpy")]`, or `#[link_name = "memcpy"]`
+        = help: allow this lint if the signature is compatible
+        = note: `#[warn(suspicious_runtime_symbol_definitions)]` on by default
+    
+    warning: suspicious definition of the runtime `memmove` symbol used by the standard library
+       --> /home/ubuntu/ferrum-worktrees/pam-full/user/dbus/../userlib.rs:846:1
+        |
+    846 | pub unsafe extern "C" fn memmove(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+        | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        |
+        = note: expected `unsafe extern "C" fn(*mut c_void, *const c_void, usize) -> *mut c_void` (for the current target)
+                found    `unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8`
+        = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memmove")]`, or `#[link_name = "memmove"]`
+        = help: allow this lint if the signature is compatible
+    
+    warning: suspicious definition of the runtime `memset` symbol used by the standard library
+       --> /home/ubuntu/ferrum-worktrees/pam-full/user/dbus/../userlib.rs:881:1
+        |
+    881 | pub unsafe extern "C" fn memset(dst: *mut u8, c: i32, n: usize) -> *mut u8 {
+        | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        |
+        = note: expected `unsafe extern "C" fn(*mut c_void, i32, usize) -> *mut c_void` (for the current target)
+                found    `unsafe extern "C" fn(*mut u8, i32, usize) -> *mut u8`
+        = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memset")]`, or `#[link_name = "memset"]`
+        = help: allow this lint if the signature is compatible
+    
+    warning: suspicious definition of the runtime `memcmp` symbol used by the standard library
+       --> /home/ubuntu/ferrum-worktrees/pam-full/user/dbus/../userlib.rs:903:1
+        |
+    903 | pub unsafe extern "C" fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
+        | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        |
+        = note: expected `unsafe extern "C" fn(*const c_void, *const c_void, usize) -> i32` (for the current target)
+                found    `unsafe extern "C" fn(*const u8, *const u8, usize) -> i32`
+        = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memcmp")]`, or `#[link_name = "memcmp"]`
+        = help: allow this lint if the signature is compatible
+    
+    warning: suspicious definition of the runtime `bcmp` symbol used by the standard library
+       --> /home/ubuntu/ferrum-worktrees/pam-full/user/dbus/../userlib.rs:928:1
+        |
+    928 | pub unsafe extern "C" fn bcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
+        | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        |
+        = note: expected `unsafe extern "C" fn(*const c_void, *const c_void, usize) -> i32` (for the current target)
+                found    `unsafe extern "C" fn(*const u8, *const u8, usize) -> i32`
+        = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "bcmp")]`, or `#[link_name = "bcmp"]`
+        = help: allow this lint if the signature is compatible
+    
+    warning: suspicious definition of the runtime `strlen` symbol used by the standard library
+       --> /home/ubuntu/ferrum-worktrees/pam-full/user/dbus/../userlib.rs:935:1
+        |
+    935 | pub unsafe extern "C" fn strlen(s: *const u8) -> usize {
+        | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        |
+        = note: expected `unsafe extern "C" fn(*const i8) -> usize` (for the current target)
+                found    `unsafe extern "C" fn(*const u8) -> usize`
+        = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "strlen")]`, or `#[link_name = "strlen"]`
+        = help: allow this lint if the signature is compatible
+    
+    warning: direct cast of function item into an integer
+        --> /home/ubuntu/ferrum-worktrees/pam-full/user/dbus/../userlib.rs:3550:39
+         |
+    3550 |     act.restorer = __ferrum_sigreturn as usize as u64;
+         |                                       ^^^^^^^^
+         |
+         = note: `#[warn(function_casts_as_integer)]` on by default
+    help: first cast to a pointer `as *const ()`
+         |
+    3550 |     act.restorer = __ferrum_sigreturn as *const () as usize as u64;
+         |                                       ++++++++++++
+    
+    warning: direct cast of function item into an integer
+        --> /home/ubuntu/ferrum-worktrees/pam-full/user/dbus/../userlib.rs:3862:31
+         |
+    3862 |             thread_trampoline as usize,
+         |                               ^^^^^^^^
+         |
+    help: first cast to a pointer `as *const ()`
+         |
+    3862 |             thread_trampoline as *const () as usize,
+         |                               ++++++++++++
+    
+    warning: 13 warnings emitted
+    
+    ok static dbus-test-service (2 LOAD, entry 0x10000400000)
+  dbus-selftest built (with warnings)
+    warning: method `as_i32` is never used
+       --> /home/ubuntu/ferrum-worktrees/pam-full/user/dbus/wire.rs:116:12
+        |
+     97 | impl Value {
+        | ---------- method in this implementation
+    ...
+    116 |     pub fn as_i32(&self) -> Option<i32> {
+        |            ^^^^^^
+        |
+        = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+    
+    warning: suspicious definition of the runtime `memcpy` symbol used by the standard library
+       --> /home/ubuntu/ferrum-worktrees/pam-full/user/dbus/../userlib.rs:828:1
+        |
+    828 | pub unsafe extern "C" fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+        | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        |
+        = note: expected `unsafe extern "C" fn(*mut c_void, *const c_void, usize) -> *mut c_void` (for the current target)
+                found    `unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8`
+        = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memcpy")]`, or `#[link_name = "memcpy"]`
+        = help: allow this lint if the signature is compatible
+        = note: `#[warn(suspicious_runtime_symbol_definitions)]` on by default
+    
+    warning: suspicious definition of the runtime `memmove` symbol used by the standard library
+       --> /home/ubuntu/ferrum-worktrees/pam-full/user/dbus/../userlib.rs:846:1
+        |
+    846 | pub unsafe extern "C" fn memmove(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+        | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        |
+        = note: expected `unsafe extern "C" fn(*mut c_void, *const c_void, usize) -> *mut c_void` (for the current target)
+                found    `unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8`
+        = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memmove")]`, or `#[link_name = "memmove"]`
+        = help: allow this lint if the signature is compatible
+    
+    warning: suspicious definition of the runtime `memset` symbol used by the standard library
+       --> /home/ubuntu/ferrum-worktrees/pam-full/user/dbus/../userlib.rs:881:1
+        |
+    881 | pub unsafe extern "C" fn memset(dst: *mut u8, c: i32, n: usize) -> *mut u8 {
+        | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        |
+        = note: expected `unsafe extern "C" fn(*mut c_void, i32, usize) -> *mut c_void` (for the current target)
+                found    `unsafe extern "C" fn(*mut u8, i32, usize) -> *mut u8`
+        = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memset")]`, or `#[link_name = "memset"]`
+        = help: allow this lint if the signature is compatible
+    
+    warning: suspicious definition of the runtime `memcmp` symbol used by the standard library
+       --> /home/ubuntu/ferrum-worktrees/pam-full/user/dbus/../userlib.rs:903:1
+        |
+    903 | pub unsafe extern "C" fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
+        | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        |
+        = note: expected `unsafe extern "C" fn(*const c_void, *const c_void, usize) -> i32` (for the current target)
+                found    `unsafe extern "C" fn(*const u8, *const u8, usize) -> i32`
+        = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memcmp")]`, or `#[link_name = "memcmp"]`
+        = help: allow this lint if the signature is compatible
+    
+    warning: suspicious definition of the runtime `bcmp` symbol used by the standard library
+       --> /home/ubuntu/ferrum-worktrees/pam-full/user/dbus/../userlib.rs:928:1
+        |
+    928 | pub unsafe extern "C" fn bcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
+        | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        |
+        = note: expected `unsafe extern "C" fn(*const c_void, *const c_void, usize) -> i32` (for the current target)
+                found    `unsafe extern "C" fn(*const u8, *const u8, usize) -> i32`
+        = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "bcmp")]`, or `#[link_name = "bcmp"]`
+        = help: allow this lint if the signature is compatible
+    
+    warning: suspicious definition of the runtime `strlen` symbol used by the standard library
+       --> /home/ubuntu/ferrum-worktrees/pam-full/user/dbus/../userlib.rs:935:1
+        |
+    935 | pub unsafe extern "C" fn strlen(s: *const u8) -> usize {
+        | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        |
+        = note: expected `unsafe extern "C" fn(*const i8) -> usize` (for the current target)
+                found    `unsafe extern "C" fn(*const u8) -> usize`
+        = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "strlen")]`, or `#[link_name = "strlen"]`
+        = help: allow this lint if the signature is compatible
+    
+    warning: direct cast of function item into an integer
+        --> /home/ubuntu/ferrum-worktrees/pam-full/user/dbus/../userlib.rs:3550:39
+         |
+    3550 |     act.restorer = __ferrum_sigreturn as usize as u64;
+         |                                       ^^^^^^^^
+         |
+         = note: `#[warn(function_casts_as_integer)]` on by default
+    help: first cast to a pointer `as *const ()`
+         |
+    3550 |     act.restorer = __ferrum_sigreturn as *const () as usize as u64;
+         |                                       ++++++++++++
+    
+    warning: direct cast of function item into an integer
+        --> /home/ubuntu/ferrum-worktrees/pam-full/user/dbus/../userlib.rs:3862:31
+         |
+    3862 |             thread_trampoline as usize,
+         |                               ^^^^^^^^
+         |
+    help: first cast to a pointer `as *const ()`
+         |
+    3862 |             thread_trampoline as *const () as usize,
+         |                               ++++++++++++
+    
+    warning: 9 warnings emitted
+    
+    ok static dbus-selftest (2 LOAD, entry 0x10000400000)
+  dm: greeter
+    (warnings: /home/ubuntu/ferrum-worktrees/pam-full/build/diskbin/greeter.build.log)
+    ok static greeter (2 LOAD, entry 0x10000400000)
+  dm: ferrum-session
+    (warnings: /home/ubuntu/ferrum-worktrees/pam-full/build/diskbin/ferrum-session.build.log)
+    ok static ferrum-session (2 LOAD, entry 0x10000400000)
+  dm: dm-auth (dynamic libpam session worker)
+    (warnings: /home/ubuntu/ferrum-worktrees/pam-full/build/diskbin/dm-auth.build.log)
+    ok interp dm-auth (2 LOAD, entry 0x170)
+  dm: dm (static manager)
+    (warnings: /home/ubuntu/ferrum-worktrees/pam-full/build/diskbin/dm.build.log)
+    ok static dm (2 LOAD, entry 0x10000400000)
+dm: greeter + ferrum-session + dm-auth + dm OK -> /home/ubuntu/ferrum-worktrees/pam-full/build/diskbin
+[5b/7] FerrumFS2 image (384 MiB) + /disk/bin/js + system fonts + auth seed
+mkfs.ffs2: image build/ffs2.img
+mkfs.ffs2: size 384 MiB, 98304 blocks of 4096 bytes
+mkfs.ffs2: uuid adf22784-504a-4ff1-a240-ad170b154c37
+mkfs.ffs2: label "FERRUM"
+mkfs.ffs2: format 2 generation 4, sequences 0..3 (primary + backup)
+mkfs.ffs2: roots root=8 inode=9 extent=10 dir=11 free=12 refcount=13 checksum=14 data=15
+mkfs.ffs2: fixtures hello.txt (inline 18 B), data.bin (1 block), sub/ (empty)
+mkfs.ffs2: done
+[7/7] BIOS disk image
+wrote build/ferrum-bios.img: 512 MiB, kernel 11586888 bytes / 22631 sectors, ESP 133120 sectors, efi=yes, fs=yes (LBA 135168, 786432 sectors)
+layout: kernel relocated to LBA 921600 (+22631 sectors), ESP LBA 2048
+== libpam.so.0 + 16 modules + real C client (BIOS, stack/session/lockout)
+  booted
+spawn /disk/bin/dbusd --address /test/system_bus_socket --max-clients 16
+spawn: pid 2
+ferrum:/# DBUSD-POLICY type=system rules=14 default_allow=0 service_dirs=3
+DBUSD-SERVICE name=org.freedesktop.UPower exec=/bin/upowerd source=/usr/share/dbus-1/services/upower.service
+DBUSD-SERVICE name=org.freedesktop.portal.Desktop exec=/bin/portald source=/usr/share/dbus-1/services/portal-desktop.service
+DBUSD-SERVICE name=org.freedesktop.PolicyKit1 exec=/bin/polkitd source=/usr/share/dbus-1/services/policykit1.service
+DBUSD-SERVICE name=org.freedesktop.login1 exec=/bin/logind source=/usr/share/dbus-1/services/org.freedesktop.login1.service
+DBUSD-SERVICE name=org.ferrum.Settings1 exec=/bin/settingsd source=/usr/share/dbus-1/services/org.ferrum.Settings1.service
+DBUSD-SERVICE name=org.ferrum.Network1 exec=/bin/netstatus source=/usr/share/dbus-1/services/org.ferrum.Network1.service
+DBUSD-SERVICE name=org.freedesktop.Notifications exec=/bin/notifyd source=/usr/share/dbus-1/services/notify.service
+DBUSD-SERVICE name=org.freedesktop.NetworkManager exec=/bin/netmanagerd source=/usr/share/dbus-1/services/network-manager.service
+DBUSD-SERVICE name=org.freedesktop.ColorManager exec=/bin/colord source=/usr/share/dbus-1/services/colord.service
+DBUSD-SERVICE name=org.freedesktop.Accounts exec=/bin/accountsd source=/usr/share/dbus-1/services/accounts.service
+DBUSD-READY address=/test/system_bus_socket max_clients=16 machine_id=0123456789abcdef0123456789abcdef pid=2 bus=system
+
+spawn /bin/logind --address /test/system_bus_socket
+spawn: pid 3
+ferrum:/# DBUSD-ACCEPT client=1 slot=0
+DBUSD-AUTH client=0 uid=0 unix_fd=1
+DBUSD-HELLO unique=:1.0
+DBUSD-NAME request=org.freedesktop.login1 owner=:1.0 reply=1
+LOGIND-READY name=org.freedesktop.login1 unique=:1.0 pid=3 sessions_max=8 inhibitors_max=8 allow_power=0
+
+run /bin/loginctl --address /test/system_bus_socket list-sessions
+run: pid 4 started
+DBUSD-ACCEPT client=2 slot=1
+DBUSD-AUTH client=1 uid=0 unix_fd=1
+DBUSD-HELLO unique=:1.1
+LOGINCTL-SESSIONS count=0
+run: pid 4 exited (0)
+ferrum:/# DBUSD-DISCONNECT unique=:1.1 reason=peer closed
+
+run /disk/bin/pamtest auth pamtest ferrum ferrum
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=729 maps=44 map_bytes=847872 binding=eager loader_cycles=4731005872 tsc_hz=11670231280
+PAMTEST-START mode=auth service=pamtest user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamtest
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-GET-USER rc=0 user=ferrum
+PAMTEST-AUTH rc=0 str=Success
+PAMTEST-ACCT rc=0
+PAMTEST-SETCRED rc=0
+PAMTEST-SETCRED-DELETE rc=0
+PAMTEST-AUTH-OK user=ferrum service=pamtest
+PAMTEST-END rc=0
+PAMTEST-RESULT PASS
+run: pid 4 exited (0)
+ferrum:/# 
+run /disk/bin/pamtest abi pamtest ferrum
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=729 maps=44 map_bytes=847872 binding=eager loader_cycles=373287414 tsc_hz=11670231280
+PAMTEST-START mode=abi service=pamtest user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamtest
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-ABI-BEGIN
+PAMTEST-ABI get-authtok rc=29
+PAMTEST-ABI set-oldauthtok rc=29
+PAMTEST-ABI set-conv-null rc=6
+PAMTEST-ABI get-invalid rc=29
+PAMTEST-ABI set-tty rc=0
+PAMTEST-ABI get-tty rc=0 value=tty-abi
+PAMTEST-ABI putenv rc=0 value=one
+PAMTEST-ABI putenv-unset rc=0 value=(null)
+PAMTEST-ABI getenvlist-alloc=null
+PAMTEST-ABI native-env-count=1
+PAMTEST-ABI strerror=Authentication failure
+PAMTEST-ABI set-service rc=0 value=pamtest
+PAMTEST-ABI-END
+PAMTEST-END rc=0
+PAMTEST-RESULT PASS
+run: pid 4 exited (0)
+ferrum:/# 
+run /disk/bin/pamtest bad pamtest ferrum wrong
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=729 maps=44 map_bytes=847872 binding=eager loader_cycles=355636292 tsc_hz=11670231280
+PAMTEST-START mode=bad service=pamtest user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamtest
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-GET-USER rc=0 user=ferrum
+PAM-MSG-ERROR Authentication failure
+PAMTEST-AUTH rc=7 str=Authentication failure
+PAMTEST-AUTH-DENIED code=7
+PAMTEST-END rc=0
+PAMTEST-RESULT PASS
+run: pid 4 exited (0)
+ferrum:/# 
+run /disk/bin/pamtest auth pamdeny ferrum ferrum
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=729 maps=44 map_bytes=847872 binding=eager loader_cycles=203401960 tsc_hz=11670231280
+PAMTEST-START mode=auth service=pamdeny user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamdeny
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-GET-USER rc=0 user=ferrum
+PAMTEST-AUTH rc=7 str=Authentication failure
+PAMTEST-END rc=0
+PAMTEST-RESULT FAIL
+run: pid 4 exited (1)
+ferrum:/# 
+run /disk/bin/pamtest auth pampermit ferrum ferrum
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=729 maps=44 map_bytes=847872 binding=eager loader_cycles=36569316 tsc_hz=11670231280
+PAMTEST-START mode=auth service=pampermit user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pampermit
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-GET-USER rc=0 user=ferrum
+PAMTEST-AUTH rc=0 str=Success
+PAMTEST-ACCT rc=0
+PAMTEST-SETCRED rc=0
+PAMTEST-SETCRED-DELETE rc=0
+PAMTEST-AUTH-OK user=ferrum service=pampermit
+PAMTEST-END rc=0
+PAMTEST-RESULT PASS
+run: pid 4 exited (0)
+ferrum:/# 
+run /disk/bin/pamtest auth pambad ferrum ferrum
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=729 maps=44 map_bytes=847872 binding=eager loader_cycles=387595488 tsc_hz=11670231280
+PAMTEST-START mode=auth service=pambad user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pambad
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-GET-USER rc=0 user=ferrum
+PAMTEST-AUTH rc=28 str=Unknown module
+PAMTEST-END rc=0
+PAMTEST-RESULT FAIL
+run: pid 4 exited (1)
+ferrum:/# 
+mode=session service=pamtest user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamtest
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-GET-USER rc=0 user=ferrum
+PAMTEST-AUTH rc=0 str=Success
+PAMTEST-ACCT rc=0
+PAMTEST-SETCRED rc=0
+DBUSD-ACCEPT client=3 slot=1
+DBUSD-AUTH client=1 uid=0 unix_fd=0
+DBUSD-HELLO unique=:1.2
+LOGIND-SESSION-NEW id=1 uid=1000 pid=4 seat=seat0 type=wayland
+PAM-MSG-INFO Welcome to FerrumOS.
+
+This message is presented by pam_motd from /etc/motd.
+
+PAM-MSG-INFO You have mail.
+DBUSD-DISCONNECT unique=:1.2 reason=peer closed
+PAMTEST-SESSION-OPEN rc=0
+PAMTEST-ENV XDG_SESSION_ID=1
+PAMTEST-ENV XDG_SESSION_TYPE=wayland
+PAMTEST-ENV XDG_SEAT=seat0
+PAMTEST-ENV XDG_RUNTIME_DIR=/tmp/run-user-1000
+PAMTEST-ENV PAM_LOGINUID=1
+PAMTEST-ENV PAM_LASTLOG_TIME=19900
+PAMTEST-ENV PAM_LASTLOG_LINE=console
+PAMTEST-ENV PAM_UMASK=0022
+PAMTEST-ENV MAIL=/disk/var/mail/ferrum
+PAMTEST-ENV LANG=C.UTF-8
+PAMTEST-ENV PATH=/bin:/disk/bin
+PAMTEST-ENV FERRUM_PAM_ENV=1
+PAMTEST-ENV PAM_KEYINIT=unavailable
+PAMTEST-ENV PAM_GNOME_KEYRING=unavailable
+PAMTEST-ENV XDG_SESSION_PATH=/org/freedesktop/login1/session/1
+PAMTEST-ENV PAM_SYSTEMD_LOGIND=1
+PAMTEST-ENV PAM_SYSTEMD_KERNEL=1
+PAMTEST-ENV PAM_LIMITS_NOFILE=2048
+PAMTEST-ENV PAM_LIMITS_NOFILE_HARD=8192
+PAMTEST-ENV PAM_LIMITS_ENFORCE=0
+PAMTEST-UMASK mode=644
+DBUSD-ACCEPT client=4 slot=1
+DBUSD-AUTH client=1 uid=0 unix_fd=0
+DBUSD-HELLO unique=:1.3
+PAMTEST-SESSION-CLOSE rc=0
+PAMTEST-SETCRED-DELETE rc=0
+PAMTEST-AUTH-OK user=ferrum service=pamtest
+PAMTEST-END rc=0
+PAMTEST-RESULT PASS
+run: pid 4 exited (0)
+ferrum:/# DBUSD-DISCONNECT unique=:1.3 reason=peer closed
+
+run /bin/loginctl --address /test/system_bus_socket list-sessions
+run: pid 4 started
+DBUSD-ACCEPT client=5 slot=1
+DBUSD-AUTH client=1 uid=0 unix_fd=1
+DBUSD-HELLO unique=:1.4
+LOGINCTL-SESSIONS count=0
+run: pid 4 exited (0)
+ferrum:/# DBUSD-DISCONNECT unique=:1.4 reason=peer closed
+
+run /disk/bin/pamtest acct-rhost pamaccess ferrum 192.168.5.9 console
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=729 maps=44 map_bytes=847872 binding=eager loader_cycles=1339211302 tsc_hz=11670231280
+PAMTEST-START mode=acct-rhost service=pamaccess user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamaccess
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-ITEM tty rc=0 value=console
+PAMTEST-ACCT rc=0 str=Success
+PAMTEST-END rc=0
+PAMTEST-RESULT PASS
+run: pid 4 exited (0)
+ferrum:/# 
+run /disk/bin/pamtest acct-rhost pamaccess expired 10.9.9.7 console
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=729 maps=44 map_bytes=847872 binding=eager loader_cycles=42051442 tsc_hz=11670231280
+PAMTEST-START mode=acct-rhost service=pamaccess user=expired
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamaccess
+PAMTEST-ITEM user rc=0 value=expired
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-ITEM tty rc=0 value=console
+PAM-MSG-ERROR Access denied 10.9.9.7
+PAMTEST-ACCT rc=6 str=Permission denied
+PAMTEST-END rc=0
+PAMTEST-RESULT FAIL
+run: pid 4 exited (1)
+ferrum:/# 
+run /disk/bin/pamtest acct-rhost pamaccess blocked 192.168.5.9 console
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=729 maps=44 map_bytes=847872 binding=eager loader_cycles=349804324 tsc_hz=11670231280
+PAMTEST-START mode=acct-rhost service=pamaccess user=blocked
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamaccess
+PAMTEST-ITEM user rc=0 value=blocked
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-ITEM tty rc=0 value=console
+PAM-MSG-ERROR Access denied 192.168.5.9
+PAMTEST-ACCT rc=6 str=Permission denied
+PAMTEST-END rc=0
+PAMTEST-RESULT FAIL
+run: pid 4 exited (1)
+ferrum:/# 
+run /disk/bin/pamtest acct-rhost pamtime ferrum 127.0.0.1 console
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=729 maps=44 map_bytes=847872 binding=eager loader_cycles=391134592 tsc_hz=11670231280
+PAMTEST-START mode=acct-rhost service=pamtime user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamtime
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-ITEM tty rc=0 value=console
+PAMTEST-ACCT rc=0 str=Success
+PAMTEST-END rc=0
+PAMTEST-RESULT PASS
+run: pid 4 exited (0)
+ferrum:/# 
+run /disk/bin/pamtest acct-rhost pamtime blocked 127.0.0.1 console
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=729 maps=44 map_bytes=847872 binding=eager loader_cycles=373436066 tsc_hz=11670231280
+PAMTEST-START mode=acct-rhost service=pamtime user=blocked
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamtime
+PAMTEST-ITEM user rc=0 value=blocked
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-ITEM tty rc=0 value=console
+PAM-MSG-ERROR Access denied by time policy
+PAMTEST-ACCT rc=6 str=Permission denied
+PAMTEST-END rc=0
+PAMTEST-RESULT FAIL
+run: pid 4 exited (1)
+ferrum:/# 
+rm -rf /home/newuser 2>/dev/null
+rm: NotFound
+ferrum:/# 
+run /disk/bin/pamtest session-modules pamhomedir newuser
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=729 maps=44 map_bytes=847872 binding=eager loader_cycles=586504100 tsc_hz=11670231280
+PAMTEST-START mode=session-modules service=pamhomedir user=newuser
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamhomedir
+PAMTEST-ITEM user rc=0 value=newuser
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-SESSION-OPEN rc=0
+PAMTEST-ENV PAM_MKHOMEDIR=1
+PAMTEST-ENV PAM_UMASK=0027
+PAMTEST-UMASK mode=640
+PAMTEST-GROUPS uid=0 count=0 list=
+PAMTEST-SESSION-CLOSE rc=0
+PAMTEST-END rc=0
+PAMTEST-RESULT PASS
+run: pid 4 exited (0)
+ferrum:/# 
+run /bin/stat /home/newuser
+run: pid 4 started
+stat: /home/newuser type=directory mode=0o40770 uid=1004 gid=1004 nlink=1 size=0 blocks=0 mtime=1796468698 ino=231
+run: pid 4 exited (0)
+ferrum:/# 
+cat /home/newuser/.profile
+# FerrumOS skeleton profile
+export FERRUM_SKEL=1
+ferrum:/# 
+run /disk/bin/pamtest session-modules pamgroup ferrum
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=729 maps=44 map_bytes=847872 binding=eager loader_cycles=408422596 tsc_hz=11670231280
+PAMTEST-START mode=session-modules service=pamgroup user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamgroup
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-SESSION-OPEN rc=0
+PAMTEST-ENV PAM_GROUP_ADDED=25,29
+PAMTEST-ENV PAM_UMASK=0027
+PAMTEST-UMASK mode=640
+PAMTEST-GROUPS uid=0 count=5 list=1000,10,29,1005,25
+PAMTEST-SESSION-CLOSE rc=0
+PAMTEST-END rc=0
+PAMTEST-RESULT PASS
+run: pid 4 exited (0)
+ferrum:/# 
+  PASS pam_access/pam_time/pam_group/pam_mkhomedir
+run /disk/bin/pamtest auth pamjump ferrum ferrum
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=729 maps=44 map_bytes=847872 binding=eager loader_cycles=374835884 tsc_hz=11670231280
+PAMTEST-START mode=auth service=pamjump user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamjump
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-GET-USER rc=0 user=ferrum
+PAMTEST-AUTH rc=0 str=Success
+PAMTEST-ACCT rc=0
+PAMTEST-SETCRED rc=0
+PAMTEST-SETCRED-DELETE rc=0
+PAMTEST-AUTH-OK user=ferrum service=pamjump
+PAMTEST-END rc=0
+PAMTEST-RESULT PASS
+run: pid 4 exited (0)
+ferrum:/# 
+run /disk/bin/pamtest bad pamjump ferrum wrong
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=729 maps=44 map_bytes=847872 binding=eager loader_cycles=544020694 tsc_hz=11670231280
+PAMTEST-START mode=bad service=pamjump user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamjump
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-GET-USER rc=0 user=ferrum
+PAM-MSG-ERROR Authentication failure
+PAMTEST-AUTH rc=7 str=Authentication failure
+PAMTEST-AUTH-DENIED code=7
+PAMTEST-END rc=0
+PAMTEST-RESULT PASS
+run: pid 4 exited (0)
+ferrum:/# 
+run /disk/bin/pamtest acct pamjump ferrum
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=729 maps=44 map_bytes=847872 binding=eager loader_cycles=230001084 tsc_hz=11670231280
+PAMTEST-START mode=acct service=pamjump user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamjump
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-ACCT rc=0 str=Success
+PAMTEST-END rc=0
+PAMTEST-RESULT PASS
+run: pid 4 exited (0)
+ferrum:/# 
+run /disk/bin/pamtest auth pamjumpbad ferrum ferrum
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=729 maps=44 map_bytes=847872 binding=eager loader_cycles=409749654 tsc_hz=11670231280
+PAMTEST-START mode=auth service=pamjumpbad user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamjumpbad
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-GET-USER rc=0 user=ferrum
+PAMTEST-AUTH rc=6 str=Permission denied
+PAMTEST-END rc=0
+PAMTEST-RESULT FAIL
+run: pid 4 exited (1)
+ferrum:/# 
+run /disk/bin/pamtest auth pamsubstack ferrum ferrum
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=729 maps=44 map_bytes=847872 binding=eager loader_cycles=195692550 tsc_hz=11670231280
+PAMTEST-START mode=auth service=pamsubstack user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamsubstack
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-GET-USER rc=0 user=ferrum
+PAMTEST-AUTH rc=0 str=Success
+PAMTEST-ACCT rc=0
+PAMTEST-SETCRED rc=0
+PAMTEST-SETCRED-DELETE rc=0
+PAMTEST-AUTH-OK user=ferrum service=pamsubstack
+PAMTEST-END rc=0
+PAMTEST-RESULT PASS
+run: pid 4 exited (0)
+ferrum:/# 
+  PASS jump/done/reset/substack
+run /disk/bin/pamtest chauthtok pamhist ferrum ferrum Hist-Pass-77
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=729 maps=44 map_bytes=847872 binding=eager loader_cycles=948154200 tsc_hz=11670231280
+PAMTEST-START mode=chauthtok service=pamhist user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamhist
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-CHAUTHTOK rc=0 str=Success
+PAMTEST-CHAUTHTOK-OK user=ferrum
+PAMTEST-END rc=0
+PAMTEST-RESULT PASS
+run: pid 4 exited (0)
+ferrum:/# 
+run /disk/bin/pamtest chauthtok pamhist ferrum Hist-Pass-77 ferrum
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=729 maps=44 map_bytes=847872 binding=eager loader_cycles=381423600 tsc_hz=11670231280
+PAMTEST-START mode=chauthtok service=pamhist user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamhist
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAM-MSG-ERROR Password quality check failed: too short
+PAMTEST-CHAUTHTOK rc=20 str=Authentication token error
+PAMTEST-END rc=0
+PAMTEST-RESULT FAIL
+run: pid 4 exited (1)
+ferrum:/# 
+run /disk/bin/pamtest chauthtok pamhist ferrum Hist-Pass-77 Other-Pass-99
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=729 maps=44 map_bytes=847872 binding=eager loader_cycles=197736508 tsc_hz=11670231280
+PAMTEST-START mode=chauthtok service=pamhist user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamhist
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-CHAUTHTOK rc=0 str=Success
+PAMTEST-CHAUTHTOK-OK user=ferrum
+PAMTEST-END rc=0
+PAMTEST-RESULT PASS
+run: pid 4 exited (0)
+ferrum:/# 
+run /disk/bin/pamtest auth pamhist ferrum Other-Pass-99
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=729 maps=44 map_bytes=847872 binding=eager loader_cycles=152013174 tsc_hz=11670231280
+PAMTEST-START mode=auth service=pamhist user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamhist
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-GET-USER rc=0 user=ferrum
+PAMTEST-AUTH rc=0 str=Success
+PAMTEST-ACCT rc=0
+PAMTEST-SETCRED rc=0
+PAMTEST-SETCRED-DELETE rc=0
+PAMTEST-AUTH-OK user=ferrum service=pamhist
+PAMTEST-END rc=0
+PAMTEST-RESULT PASS
+run: pid 4 exited (0)
+ferrum:/# 
+run /disk/bin/pamtest chauthtok pamhist ferrum Other-Pass-99 Restore-Pass-01
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=729 maps=44 map_bytes=847872 binding=eager loader_cycles=188379948 tsc_hz=11670231280
+PAMTEST-START mode=chauthtok service=pamhist user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamhist
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-CHAUTHTOK rc=0 str=Success
+PAMTEST-CHAUTHTOK-OK user=ferrum
+PAMTEST-END rc=0
+PAMTEST-RESULT PASS
+run: pid 4 exited (0)
+ferrum:/# 
+run /disk/bin/pamtest chauthtok pamtest ferrum Restore-Pass-01 ferrum
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=729 maps=44 map_bytes=847872 binding=eager loader_cycles=376710230 tsc_hz=11670231280
+PAMTEST-START mode=chauthtok service=pamtest user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamtest
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-CHAUTHTOK rc=0 str=Success
+PAMTEST-CHAUTHTOK-OK user=ferrum
+PAMTEST-END rc=0
+PAMTEST-RESULT PASS
+run: pid 4 exited (0)
+ferrum:/# 
+  PASS pam_unix remember history
+rm /tmp/pam-release
+rm: NotFound
+ferrum:/# 
+spawn /disk/bin/pamtest session-hold pamtest ferrum ferrum
+spawn: pid 4
+ferrum:/# NATIVEDYN-LD ok objs=23 libs=22 relocs=729 maps=44 map_bytes=847872 binding=eager loader_cycles=774667192 tsc_hz=11670231280
+PAMTEST-START mode=session-hold service=pamtest user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamtest
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-GET-USER rc=0 user=ferrum
+PAMTEST-AUTH rc=0 str=Success
+PAMTEST-ACCT rc=0
+PAMTEST-SETCRED rc=0
+DBUSD-ACCEPT client=6 slot=1
+DBUSD-AUTH client=1 uid=0 unix_fd=0
+DBUSD-HELLO unique=:1.5
+LOGIND-SESSION-NEW id=2 uid=1000 pid=4 seat=seat0 type=wayland
+PAM-MSG-INFO Welcome to FerrumOS.
+
+This message is presented by pam_motd from /etc/motd.
+
+PAM-MSG-INFO You have mail.
+PAMTEST-SESSION-OPEN rc=0
+PAMTEST-ENV XDG_SESSION_ID=2
+PAMTEST-ENV XDG_SESSION_TYPE=wayland
+PAMTEST-ENV XDG_SEAT=seat0
+DBUSD-DISCONNECT unique=:1.5 reason=peer closed
+PAMTEST-ENV XDG_RUNTIME_DIR=/tmp/run-user-1000
+PAMTEST-ENV PAM_LOGINUID=1
+PAMTEST-ENV PAM_LASTLOG_TIME=1796468693
+PAMTEST-ENV PAM_LASTLOG_LINE=console
+PAMTEST-ENV PAM_UMASK=0022
+PAMTEST-ENV MAIL=/disk/var/mail/ferrum
+PAMTEST-ENV LANG=C.UTF-8
+PAMTEST-ENV PATH=/bin:/disk/bin
+PAMTEST-ENV FERRUM_PAM_ENV=1
+PAMTEST-ENV PAM_KEYINIT=unavailable
+PAMTEST-ENV PAM_GNOME_KEYRING=unavailable
+PAMTEST-ENV XDG_SESSION_PATH=/org/freedesktop/login1/session/2
+PAMTEST-ENV PAM_SYSTEMD_LOGIND=1
+PAMTEST-ENV PAM_SYSTEMD_KERNEL=1
+PAMTEST-ENV PAM_LIMITS_NOFILE=2048
+PAMTEST-ENV PAM_LIMITS_NOFILE_HARD=8192
+PAMTEST-ENV PAM_LIMITS_ENFORCE=0
+PAMTEST-UMASK mode=644
+PAMTEST-HOLD-READY
+
+run /bin/loginctl --address /test/system_bus_socket list-sessions
+run: pid 5 started
+DBUSD-ACCEPT client=7 slot=1
+DBUSD-AUTH client=1 uid=0 unix_fd=1
+DBUSD-HELLO unique=:1.6
+SESSION id=2 uid=1000 user=ferrum seat=seat0 path=/org/freedesktop/login1/session/2
+LOGINCTL-SESSIONS count=1
+run: pid 5 exited (0)
+ferrum:/# DBUSD-DISCONNECT unique=:1.6 reason=peer closed
+
+run /bin/loginctl --address /test/system_bus_socket session-status 2
+run: pid 5 started
+DBUSD-ACCEPT client=8 slot=1
+DBUSD-AUTH client=1 uid=0 unix_fd=1
+DBUSD-HELLO unique=:1.7
+SESSION id=2 uid=1000 name=ferrum seat=seat0 active=true state=active locked=false leader=4 type=wayland class=user
+LOGINCTL-SESSION id=2 path=/org/freedesktop/login1/session/2 service=pamtest tty=set display=- remote=false
+run: pid 5 exited (0)
+ferrum:/# DBUSD-DISCONNECT unique=:1.7 reason=peer closed
+
+touch /tmp/pam-release
+touch: created /tmp/pam-release
+ferrum:/# 
+run /bin/loginctl --address /test/system_bus_socket list-sessions
+run: pid 5 started
+DBUSD-ACCEPT client=10 slot=1
+DBUSD-AUTH client=1 uid=0 unix_fd=1
+DBUSD-HELLO unique=:1.9
+LOGINCTL-SESSIONS count=0
+run: pid 5 exited (0)
+ferrum:/# DBUSD-DISCONNECT unique=:1.9 reason=peer closed
+
+run /disk/bin/pamtest bad pamlock ferrum wrong
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=729 maps=44 map_bytes=847872 binding=eager loader_cycles=223093336 tsc_hz=11670231280
+PAMTEST-START mode=bad service=pamlock user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamlock
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-GET-USER rc=0 user=ferrum
+PAM-MSG-ERROR Authentication failure
+PAMTEST-AUTH rc=7 str=Authentication failure
+PAMTEST-AUTH-DENIED code=7
+PAMTEST-END rc=0
+PAMTEST-RESULT PASS
+run: pid 4 exited (0)
+ferrum:/# 
+run /disk/bin/pamtest bad pamlock ferrum wrong2
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=729 maps=44 map_bytes=847872 binding=eager loader_cycles=187170002 tsc_hz=11670231280
+PAMTEST-START mode=bad service=pamlock user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamlock
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-GET-USER rc=0 user=ferrum
+PAM-MSG-ERROR Authentication failure
+PAM-MSG-ERROR Account temporarily locked due to failed logins
+PAMTEST-AUTH rc=11 str=Maximum number of tries exceeded
+PAMTEST-AUTH-DENIED code=11
+PAMTEST-END rc=0
+PAMTEST-RESULT PASS
+run: pid 4 exited (0)
+ferrum:/# 
+run /disk/bin/pamtest bad pamlock ferrum ferrum
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=729 maps=44 map_bytes=847872 binding=eager loader_cycles=600916596 tsc_hz=11670231280
+PAMTEST-START mode=bad service=pamlock user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamlock
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-GET-USER rc=0 user=ferrum
+PAM-MSG-ERROR Account temporarily locked due to failed logins
+PAMTEST-AUTH rc=11 str=Maximum number of tries exceeded
+PAMTEST-AUTH-DENIED code=11
+PAMTEST-END rc=0
+PAMTEST-RESULT PASS
+run: pid 4 exited (0)
+ferrum:/# 
+sleep 21
+sleeping 21 ms
+ferrum:/# 
+run /disk/bin/pamtest auth pamlock ferrum ferrum
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=729 maps=44 map_bytes=847872 binding=eager loader_cycles=200815560 tsc_hz=11670231280
+PAMTEST-START mode=auth service=pamlock user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamlock
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-GET-USER rc=0 user=ferrum
+PAMTEST-AUTH rc=0 str=Success
+PAMTEST-ACCT rc=0
+PAMTEST-SETCRED rc=0
+PAMTEST-SETCRED-DELETE rc=0
+PAMTEST-AUTH-OK user=ferrum service=pamlock
+PAMTEST-END rc=0
+PAMTEST-RESULT PASS
+run: pid 4 exited (0)
+ferrum:/# 
+run /disk/bin/pamtest acct pamtest expired
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=729 maps=44 map_bytes=847872 binding=eager loader_cycles=57205400 tsc_hz=11670231280
+PAMTEST-START mode=acct service=pamtest user=expired
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamtest
+PAMTEST-ITEM user rc=0 value=expired
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-ACCT rc=13 str=Account expired
+PAMTEST-END rc=0
+PAMTEST-RESULT FAIL
+run: pid 4 exited (1)
+ferrum:/# 
+run /disk/bin/pamtest acct pamtest pwexpired
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=729 maps=44 map_bytes=847872 binding=eager loader_cycles=166711578 tsc_hz=11670231280
+PAMTEST-START mode=acct service=pamtest user=pwexpired
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamtest
+PAMTEST-ITEM user rc=0 value=pwexpired
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-ACCT rc=12 str=New authentication token required
+PAMTEST-END rc=0
+PAMTEST-RESULT FAIL
+run: pid 4 exited (1)
+ferrum:/# 
+run /disk/bin/pamtest auth pamtty root ferrum tty99
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=729 maps=44 map_bytes=847872 binding=eager loader_cycles=25566432 tsc_hz=11670231280
+PAMTEST-START mode=auth service=pamtty user=root
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamtty
+PAMTEST-ITEM user rc=0 value=root
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=tty99
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-GET-USER rc=0 user=root
+PAM-MSG-ERROR root login is not permitted on this tty
+PAMTEST-AUTH rc=7 str=Authentication failure
+PAMTEST-END rc=0
+PAMTEST-RESULT FAIL
+run: pid 4 exited (1)
+ferrum:/# 
+run /disk/bin/pamtest auth pamtty root ferrum console
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=729 maps=44 map_bytes=847872 binding=eager loader_cycles=227593782 tsc_hz=11670231280
+PAMTEST-START mode=auth service=pamtty user=root
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamtty
+PAMTEST-ITEM user rc=0 value=root
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-GET-USER rc=0 user=root
+PAMTEST-AUTH rc=0 str=Success
+PAMTEST-ACCT rc=0
+PAMTEST-SETCRED rc=0
+PAMTEST-SETCRED-DELETE rc=0
+PAMTEST-AUTH-OK user=root service=pamtty
+PAMTEST-END rc=0
+PAMTEST-RESULT PASS
+run: pid 4 exited (0)
+ferrum:/# 
+run /disk/bin/pamtest chauthtok pamtest ferrum ferrum abc
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=729 maps=44 map_bytes=847872 binding=eager loader_cycles=227046978 tsc_hz=11670231280
+PAMTEST-START mode=chauthtok service=pamtest user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamtest
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAM-MSG-ERROR Password quality check failed: too short
+PAMTEST-CHAUTHTOK rc=20 str=Authentication token error
+PAMTEST-END rc=0
+PAMTEST-RESULT FAIL
+run: pid 4 exited (1)
+ferrum:/# 
+run /disk/bin/pamtest auth pamtest ferrum ferrum
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=729 maps=44 map_bytes=847872 binding=eager loader_cycles=206948976 tsc_hz=11670231280
+PAMTEST-START mode=auth service=pamtest user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamtest
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-GET-USER rc=0 user=ferrum
+PAMTEST-AUTH rc=0 str=Success
+PAMTEST-ACCT rc=0
+PAMTEST-SETCRED rc=0
+PAMTEST-SETCRED-DELETE rc=0
+PAMTEST-AUTH-OK user=ferrum service=pamtest
+PAMTEST-END rc=0
+PAMTEST-RESULT PASS
+run: pid 4 exited (0)
+ferrum:/# 
+run /disk/bin/pamtest chauthtok pamtest ferrum ferrum Ferrum-Str0ng-9
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=729 maps=44 map_bytes=847872 binding=eager loader_cycles=614682544 tsc_hz=11670231280
+PAMTEST-START mode=chauthtok service=pamtest user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamtest
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-CHAUTHTOK rc=0 str=Success
+PAMTEST-CHAUTHTOK-OK user=ferrum
+PAMTEST-END rc=0
+PAMTEST-RESULT PASS
+run: pid 4 exited (0)
+ferrum:/# 
+run /disk/bin/pamtest auth pamtest ferrum Ferrum-Str0ng-9
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=729 maps=44 map_bytes=847872 binding=eager loader_cycles=54764076 tsc_hz=11670231280
+PAMTEST-START mode=auth service=pamtest user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamtest
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-GET-USER rc=0 user=ferrum
+PAMTEST-AUTH rc=0 str=Success
+PAMTEST-ACCT rc=0
+PAMTEST-SETCRED rc=0
+PAMTEST-SETCRED-DELETE rc=0
+PAMTEST-AUTH-OK user=ferrum service=pamtest
+PAMTEST-END rc=0
+PAMTEST-RESULT PASS
+run: pid 4 exited (0)
+ferrum:/# 
+run /disk/bin/pamtest bad pamtest ferrum ferrum
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=729 maps=44 map_bytes=847872 binding=eager loader_cycles=413301562 tsc_hz=11670231280
+PAMTEST-START mode=bad service=pamtest user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamtest
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-GET-USER rc=0 user=ferrum
+PAM-MSG-ERROR Authentication failure
+PAMTEST-AUTH rc=7 str=Authentication failure
+PAMTEST-AUTH-DENIED code=7
+PAMTEST-END rc=0
+PAMTEST-RESULT PASS
+run: pid 4 exited (0)
+ferrum:/# 
+run /disk/bin/pamtest chauthtok pamtest ferrum Ferrum-Str0ng-9 ferrum
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=729 maps=44 map_bytes=847872 binding=eager loader_cycles=347144764 tsc_hz=11670231280
+PAMTEST-START mode=chauthtok service=pamtest user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamtest
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-CHAUTHTOK rc=0 str=Success
+PAMTEST-CHAUTHTOK-OK user=ferrum
+PAMTEST-END rc=0
+PAMTEST-RESULT PASS
+run: pid 4 exited (0)
+ferrum:/# 
+run /disk/bin/pamtest auth pamtest ferrum ferrum
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=729 maps=44 map_bytes=847872 binding=eager loader_cycles=181694642 tsc_hz=11670231280
+PAMTEST-START mode=auth service=pamtest user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamtest
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-GET-USER rc=0 user=ferrum
+PAMTEST-AUTH rc=0 str=Success
+PAMTEST-ACCT rc=0
+PAMTEST-SETCRED rc=0
+PAMTEST-SETCRED-DELETE rc=0
+PAMTEST-AUTH-OK user=ferrum service=pamtest
+PAMTEST-END rc=0
+PAMTEST-RESULT PASS
+run: pid 4 exited (0)
+ferrum:/# 
+write /disk/etc/nologin maintenance window
+write: 19 bytes to /disk/etc/nologin
+ferrum:/# 
+run /disk/bin/pamtest acct pamnologin ferrum
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=729 maps=44 map_bytes=847872 binding=eager loader_cycles=211120232 tsc_hz=11670231280
+PAMTEST-START mode=acct service=pamnologin user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamnologin
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAM-MSG-ERROR maintenance window
+
+PAMTEST-ACCT rc=7 str=Authentication failure
+PAMTEST-END rc=0
+PAMTEST-RESULT FAIL
+run: pid 4 exited (1)
+ferrum:/# 
+run /disk/bin/pamtest acct pamnologin root
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=729 maps=44 map_bytes=847872 binding=eager loader_cycles=47877082 tsc_hz=11670231280
+PAMTEST-START mode=acct service=pamnologin user=root
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamnologin
+PAMTEST-ITEM user rc=0 value=root
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-ACCT rc=0 str=Success
+PAMTEST-END rc=0
+PAMTEST-RESULT PASS
+run: pid 4 exited (0)
+ferrum:/# 
+rm /disk/etc/nologin
+rm: removed /disk/etc/nologin
+ferrum:/# 
+PAM: PASS (libpam.so.0 + 16 modules + real C client; /home/ubuntu/ferrum-worktrees/pam-full/build/pam-test.log)
