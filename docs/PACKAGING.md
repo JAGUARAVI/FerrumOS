@@ -14,7 +14,7 @@ means some paths work, and **Design only** means no shipped implementation.
 | Area | Status | Evidence / boundary |
 |---|---|---|
 | `.fpkg` v1 wire format and guest parser | **Implemented** | `user/programs/pkg.rs`, `tests/pkg/fpkg.py`, `make test-pkg` |
-| `.fpkg` v2 (`FERRPKG2`) wire format and guest parser | **Implemented** | `tools/mkpkg.py --format 2`, `user/programs/pkg.rs`; host `test_v2_builder`, guest `make test-pkg` fixture, and the 2665-entry `ferrum-gnome` install in `make test-gnome-pkg` |
+| `.fpkg` v2 (`FERRPKG2`) wire format and guest parser | **Implemented** | `tools/mkpkg.py --format 2`, `user/programs/pkg.rs`; host `test_v2_builder`, guest `make test-pkg` fixture, the 2665-entry `ferrum-gnome` install in `make test-gnome-pkg`, and the single-package toolchain install in `make test-toolchain-package` |
 | installable GNOME package/session | **Bounded M1** | `tests/desktop/gnome_pkg.py`, `system/sessions/wayland-sessions/gnome.desktop`, `make test-gnome-pkg`; not a GNOME OS/GDM claim |
 | v1 host builder `tools/mkpkg.py` | **Implemented** | `tests/pkg/pkg_host_test.py`, `make test-pkg-host`; the guest install matrix also installs one `mkpkg`-built fixture |
 | v2 metadata sidecar (`.meta.json`) | **Implemented**; the guest consumes relation objects from the index, not the sidecar file | `tools/mkpkg.py`, `tools/mkpkgindex.py`, host tests |
@@ -107,27 +107,42 @@ A package is one payload plus its sidecar:
 The repository index is the v3 metadata the guest reads for search,
 resolution and SHA-256/size verification; the per-package sidecar remains a
 host artifact.  `FERRPKG2` exists because v1's 512-entry limit cannot carry a
-real desktop runtime (the GNOME package has 2,665 files), and the 63-byte
-component rule rejects real MIME names.  v1 remains the compiler/toolchain
-format; v2 adds 4,096 entries, 256 MiB/entry (the same per-entry bound as v1,
-because real shared libraries must fit — Ubuntu's `libLLVM.so.20.1` is 137 MiB
-and Mesa's radeonsi/nouveau/llvmpipe drivers link it), 512 MiB total payload
-and 255-byte components.
+real desktop runtime (the GNOME package has 2,665 files) or the whole in-guest
+compiler toolchain (5,624 files, 1,175,632,108 payload bytes), and the 63-byte
+component rule rejects real MIME names.  v1 stays the split
+compiler/toolchain/desktop-part format; v2 adds 8,192 entries, 256 MiB/entry
+(the same per-entry bound as v1, because real shared libraries must fit —
+Ubuntu's `libLLVM.so.20.1` is 137 MiB and Mesa's radeonsi/nouveau/llvmpipe
+drivers link it, and the Rust LLVM DSO is 199 MiB), 2 GiB total payload and
+255-byte components.  Those v2 caps are the union of the desktop need
+(~250 MiB GNOME closure) and the toolchain need (the 1.1 GiB single-package
+fallback), so one package shape serves both.
 
 | Element | v1 (`FERRPKG1`) | v2 (`FERRPKG2`) |
 |---|---|---|
 | Header | magic, `u32 version=1`, `u32 flags=0` | magic, `u32 version=2`, `u32 flags=0` |
 | Entry record | `path`, mode, `u64 size`, CRC-32C, payload | identical |
-| Entries / dirs | 512 / 384 | 4096 / 1024 |
-| Entry / payload / package | 256 MiB / 2 GiB / 2 GiB + 64 MiB | 256 MiB / 512 MiB / 512 MiB |
+| Entries / dirs | 512 / 384 | 8192 / 1024 |
+| Entry / payload / package | 256 MiB / 2 GiB / 2 GiB + 64 MiB | 256 MiB / 2 GiB / 2304 MiB |
 | Path | 200 bytes, 63-byte components | 200 bytes, 255-byte components |
 | Manifest | `FPMANIFEST 1` | `FPMANIFEST 1` plus `format 2` |
 
 The guest parser (`user/programs/pkg.rs`) selects the bound set from the
 magic; v1 manifests without a `format` line are still checked against the v1
-bounds.  The `Pkg` record (4096 entries / 1024 dirs) and the manifest text
-buffer live in a bounded demand-zero arena, not on the 2 MiB user stack.
-Payload staging uses 4 MiB writes so one FFS2 commit covers many blocks.
+bounds.  The `Pkg` record (8192 entries / 1024 dirs, ~2.1 MiB) and the
+manifest text buffer live in a bounded 32 MiB demand-zero arena, not on the
+2 MiB user stack; an install holds two records (candidate and installed) at
+once.  Payload staging and transaction backups use 256 KiB writes (and the
+package parser 4 MiB write transactions) so one FFS2 COW commit covers many
+blocks instead of one per 4 KiB.
+
+`tools/mkpkg.py --format 2` streams the package to disk (it never holds a
+1.1 GiB payload in memory), hashing each file once through the
+on-demand-compiled `tools/hosthash.c` helper; `--format auto` selects v2 only
+when the tree exceeds a v1 ceiling, and `mkpkg --verify` streams the same
+grammar without loading the file.  `make test-toolchain-package` installs the
+single `ferrum-toolchain-1.0.0-x86_64.fpkg` into a fresh 2 GiB FFS2 image and
+compiles/runs from the installed tree on BIOS and UEFI.
 
 There is still no compression, detached signature, delta package or HTTPS
 fetch in v2.  The wire format is not a trust mechanism.

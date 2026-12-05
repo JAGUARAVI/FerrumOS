@@ -57,6 +57,7 @@ import json
 import os
 import stat
 import struct
+import subprocess
 import sys
 import tempfile
 
@@ -108,15 +109,21 @@ FORMATS = {
     2: {
         "magic": MAGIC2,
         "version": FORMAT_VERSION2,
-        "entries": 4096,
+        # 8192 entries / 1024 dirs / 2 GiB payload is the union of the
+        # desktop and toolchain needs: the GNOME shell closure is ~2,665
+        # entries and ~250 MiB, while the staged in-guest
+        # GCC/Clang/Rust/Python/Node toolchain is 5,624 entries,
+        # 1,175,632,108 payload bytes and a 199 MiB Rust LLVM DSO.  The guest
+        # parser (user/programs/pkg.rs) applies these same v2 limits.
+        "entries": 8192,
         "dirs": 1024,
         "component": MAX_COMPONENT2,
         # Same 256 MiB per-entry bound as v1: a real shared library such as
-        # libLLVM.so.20.1 (137 MiB) must fit, and the 512 MiB package total
-        # is the bound that actually matters for install free space.
+        # libLLVM.so.20.1 (137 MiB) must fit; the package-level total is the
+        # bound that actually protects the installer's free-space precheck.
         "entry_size": 256 * 1024 * 1024,
-        "total_size": 512 * 1024 * 1024,
-        "package_file": 512 * 1024 * 1024,
+        "total_size": 2 * 1024 * 1024 * 1024,
+        "package_file": 2304 * 1024 * 1024,
         "label": "v2",
     },
 }
@@ -182,6 +189,83 @@ def sha256_file(path: str) -> str:
         for chunk in iter(lambda: f.read(1024 * 1024), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+_HOSTHASH_TOOL: str | None = None
+
+
+def hosthash_tool() -> str | None:
+    """Compile tools/hosthash.c on demand for fast multi-GiB hashing.
+
+    The wire format is CRC-32C and the sidecar is SHA-256.  Hashing a 1.1 GiB
+    toolchain in a Python byte loop takes minutes; this helper streams the
+    same files at C speed.  It is a host build tool and never shipped.
+    """
+    global _HOSTHASH_TOOL
+    if _HOSTHASH_TOOL is not None:
+        return _HOSTHASH_TOOL or None
+    here = os.path.dirname(os.path.abspath(__file__))
+    root = os.path.dirname(here)
+    src = os.path.join(here, "hosthash.c")
+    outdir = os.path.join(root, "build", "host-tools")
+    out = os.path.join(outdir, "hosthash")
+    if not os.path.exists(src):
+        _HOSTHASH_TOOL = ""
+        return None
+    if (os.path.exists(out)
+            and os.path.getmtime(out) >= os.path.getmtime(src)):
+        _HOSTHASH_TOOL = out
+        return out
+    try:
+        os.makedirs(outdir, exist_ok=True)
+        subprocess.run(["gcc", "-O2", "-o", out, src], check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.CalledProcessError):
+        _HOSTHASH_TOOL = ""
+        return None
+    _HOSTHASH_TOOL = out
+    return out
+
+
+def hash_files_fast(paths: list[str]) -> dict[str, tuple[int, str, int]] | None:
+    """(size, sha256, crc32c) for every path via the host C helper."""
+    tool = hosthash_tool()
+    if not tool:
+        return None
+    result: dict[str, tuple[int, str, int]] = {}
+    for i in range(0, len(paths), 256):
+        batch = paths[i : i + 256]
+        proc = subprocess.run([tool, *batch], stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True)
+        if proc.returncode != 0:
+            raise BuildError(
+                f"hosthash failed: {proc.stderr.strip() or proc.returncode}")
+        for line in proc.stdout.splitlines():
+            size, sha, crc, path = line.split(" ", 3)
+            result[path] = (int(size), sha, int(crc, 16))
+    return result
+
+
+def hash_ranges_fast(path: str,
+                     ranges: list[tuple[int, int]]) -> list[tuple[str, int]] | None:
+    """(sha256, crc32c) for each (offset, length) range in one pass."""
+    tool = hosthash_tool()
+    if not tool:
+        return None
+    text = "".join(f"{off} {length}\n" for off, length in ranges)
+    proc = subprocess.run([tool, "--ranges", path], input=text,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True)
+    if proc.returncode != 0:
+        raise BuildError(
+            f"hosthash --ranges failed: {proc.stderr.strip() or proc.returncode}")
+    out = []
+    for line in proc.stdout.splitlines():
+        sha, crc = line.split(" ", 1)
+        out.append((sha, int(crc, 16)))
+    if len(out) != len(ranges):
+        raise BuildError("hosthash --ranges returned the wrong count")
+    return out
 
 
 def valid_name(text: str) -> bool:
@@ -521,7 +605,8 @@ def digest_file(path: str, expect_size: int) -> tuple[str, int]:
 
     A real desktop package is ~250 MiB and contains a 43 MiB DSO; holding
     every payload in a Python list doubled the builder's peak memory.  This
-    keeps only one 1 MiB chunk live.
+    keeps only one 1 MiB chunk live.  Callers that can hash a whole batch at
+    once use `hash_files_fast` instead.
     """
     h = hashlib.sha256()
     crc = 0xFFFFFFFF
@@ -536,6 +621,93 @@ def digest_file(path: str, expect_size: int) -> tuple[str, int]:
     return h.hexdigest(), crc ^ 0xFFFFFFFF
 
 
+def hash_entries(files: list[dict]) -> None:
+    """Fill `sha256`/`crc32c` for every entry, fast path first."""
+    fast = hash_files_fast([f["host"] for f in files])
+    if fast is not None:
+        for f in files:
+            size, digest, crc = fast[f["host"]]
+            if size != f["size"]:
+                raise BuildError(f"{f['path']} changed while it was being read")
+            f["sha256"] = digest
+            f["crc32c"] = crc
+        return
+    for f in files:
+        f["sha256"], f["crc32c"] = digest_file(f["host"], f["size"])
+
+
+def write_header(out, meta: dict, count: int, fmt: int) -> None:
+    lim = FORMATS[fmt]
+    out.write(lim["magic"])
+    out.write(u32(lim["version"]))
+    out.write(u32(FLAGS))
+    for value in (meta["name"], meta["version"], meta["description"]):
+        raw = value.encode("ascii")
+        out.write(u32(len(raw)))
+        out.write(raw)
+    out.write(u32(len(meta["depends"])))
+    for dep in meta["depends"]:
+        raw = dep["name"].encode("ascii")
+        out.write(u32(len(raw)))
+        out.write(raw)
+    out.write(u32(count))
+
+
+def build_package_v2_file(
+    root: str,
+    meta: dict,
+    out_path: str,
+) -> tuple[int, str, list[dict], list[str]]:
+    """Stream a FERRPKG2 package to `out_path` without holding it in RAM.
+
+    The wire grammar is the v1 entry grammar with higher ceilings.  Each file
+    is read once to compute its CRC-32C/SHA-256, then copied in 1 MiB chunks,
+    so a 1.1 GiB toolchain package never becomes a single 1.1 GiB `bytes`.
+    """
+    lim = FORMATS[2]
+    files = collect_tree(root, meta["files"], 2)
+    dirs = implied_directories(files, 2)
+    hash_entries(files)
+    directory = os.path.dirname(os.path.abspath(out_path)) or "."
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".mkpkg2-", dir=directory)
+    total = 0
+    try:
+        with os.fdopen(fd, "wb") as out:
+            write_header(out, meta, len(files), 2)
+            for f in files:
+                path = f["path"].encode("ascii")
+                out.write(u32(len(path)))
+                out.write(path)
+                out.write(u32(f["mode"]))
+                out.write(u64(f["size"]))
+                out.write(u32(f["crc32c"]))
+                with open(f["host"], "rb") as src:
+                    left = f["size"]
+                    while left:
+                        chunk = src.read(min(1024 * 1024, left))
+                        if not chunk:
+                            raise BuildError(
+                                f"{f['path']} changed while it was being copied")
+                        out.write(chunk)
+                        left -= len(chunk)
+            out.write(TRAILER)
+        total = os.path.getsize(tmp)
+        if total > lim["package_file"]:
+            raise BuildError(
+                f"package would be {total} bytes "
+                f"({lim['label']} file limit {lim['package_file']})")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, out_path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return total, sha256_file(out_path), files, dirs
+
+
 def build_package_bytes(
     root: str,
     meta: dict,
@@ -544,8 +716,7 @@ def build_package_bytes(
     lim = FORMATS[fmt]
     files = collect_tree(root, meta["files"], fmt)
     dirs = implied_directories(files, fmt)
-    for f in files:
-        f["sha256"], f["crc32c"] = digest_file(f["host"], f["size"])
+    hash_entries(files)
 
     out = bytearray()
     out += lim["magic"]
@@ -582,7 +753,8 @@ def build_package_bytes(
 
 def make_sidecar(
     meta: dict,
-    raw: bytes,
+    raw_size: int,
+    raw_sha256: str,
     files: list[dict],
     dirs: list[str],
     filename: str,
@@ -615,8 +787,8 @@ def make_sidecar(
         "description": meta["description"],
         "maintainer": meta["maintainer"],
         "filename": filename,
-        "size": len(raw),
-        "sha256": sha256_bytes(raw),
+        "size": raw_size,
+        "sha256": raw_sha256,
         "installed_size": sum(f["size"] for f in files),
         "ownership_enforced": False,
         "files": entries,
@@ -762,6 +934,154 @@ def sidecar_for(path: str) -> str:
     return stem + ".meta.json"
 
 
+def verify_package_file(path: str) -> dict:
+    """Strict streaming verifier for v1 and v2 packages.
+
+    `parse_package_bytes` holds the payload in memory, which is impossible for
+    a 1.1 GiB toolchain package.  This walks the same grammar and copies each
+    entry through a 1 MiB buffer while checking its CRC-32C, then computes the
+    per-file SHA-256 (via the host helper when available) and the package
+    digest.  The builder's own post-write check and `mkpkg --verify` both use
+    this so neither needs the whole file resident.
+    """
+    size_on_disk = os.path.getsize(path)
+    if size_on_disk < 32 or size_on_disk > FORMATS[1]["package_file"]:
+        raise BuildError("package size is outside the format bounds")
+    with open(path, "rb") as f:
+        def take(n: int, what: str = "package") -> bytes:
+            data = f.read(n)
+            if len(data) != n:
+                raise BuildError(f"truncated {what}")
+            return data
+
+        def u32read() -> int:
+            return struct.unpack("<I", take(4))[0]
+
+        def u64read() -> int:
+            return struct.unpack("<Q", take(8))[0]
+
+        def string(max_len: int, field: str) -> str:
+            n = u32read()
+            if n > max_len:
+                raise BuildError(f"{field} length exceeds format limit")
+            data = take(n, field)
+            try:
+                return data.decode("ascii")
+            except UnicodeDecodeError as exc:
+                raise BuildError(f"{field} is not ASCII") from exc
+
+        magic = take(8, "magic")
+        if magic == MAGIC:
+            fmt = 1
+        elif magic == MAGIC2:
+            fmt = 2
+        else:
+            raise BuildError("bad package magic")
+        lim = FORMATS[fmt]
+        if size_on_disk > lim["package_file"]:
+            raise BuildError(
+                f"package size {size_on_disk} exceeds the {lim['label']} "
+                f"file limit {lim['package_file']}")
+        if u32read() != lim["version"]:
+            raise BuildError("unsupported package format version")
+        if u32read() != FLAGS:
+            raise BuildError("unsupported package flags")
+        name = string(MAX_NAME, "name")
+        if not valid_name(name):
+            raise BuildError("invalid package name")
+        version = string(MAX_VERSION, "version")
+        if not valid_version(version):
+            raise BuildError("invalid package version")
+        description = string(MAX_DESC, "description")
+        if not valid_description(description):
+            raise BuildError("invalid package description")
+        dep_count = u32read()
+        if dep_count > MAX_DEPS:
+            raise BuildError("too many dependencies")
+        deps = []
+        for _ in range(dep_count):
+            dep = string(MAX_NAME, "dependency")
+            if not valid_name(dep):
+                raise BuildError("invalid dependency name")
+            deps.append(dep)
+        entry_count = u32read()
+        if entry_count > lim["entries"]:
+            raise BuildError(f"too many entries ({lim['label']} limit {lim['entries']})")
+        files = []
+        ranges: list[tuple[int, int]] = []
+        total = 0
+        seen = set()
+        for _ in range(entry_count):
+            epath = string(MAX_PATH, "entry path")
+            if not valid_rel_path(epath, lim["component"]):
+                raise BuildError("unsafe or invalid entry path")
+            if reserved_rel_path(epath):
+                raise BuildError("entry path is inside the package database")
+            if epath in seen:
+                raise BuildError("duplicate entry path")
+            seen.add(epath)
+            mode = u32read()
+            if mode > 0o777:
+                raise BuildError("mode has non-permission bits")
+            esize = u64read()
+            if esize > lim["entry_size"]:
+                raise BuildError(f"entry size exceeds the {lim['label']} limit")
+            total += esize
+            if total > lim["total_size"]:
+                raise BuildError(
+                    f"total package payload exceeds the {lim['label']} limit")
+            crc = u32read()
+            off = f.tell()
+            if off + esize > size_on_disk:
+                raise BuildError("truncated package payload")
+            f.seek(esize, os.SEEK_CUR)
+            ranges.append((off, esize))
+            files.append({
+                "path": epath,
+                "mode": mode,
+                "size": esize,
+                "crc32c": crc,
+                "sha256": None,
+            })
+        if take(4, "trailer") != TRAILER:
+            raise BuildError("missing package trailer")
+        if f.read(1):
+            raise BuildError("trailing bytes after package trailer")
+        hashes = hash_ranges_fast(path, ranges)
+        if hashes is None:
+            hashes = []
+            for off, length in ranges:
+                f.seek(off, os.SEEK_SET)
+                h = hashlib.sha256()
+                c = 0xFFFFFFFF
+                left = length
+                while left:
+                    chunk = f.read(min(1024 * 1024, left))
+                    if not chunk:
+                        raise BuildError("truncated package payload")
+                    h.update(chunk)
+                    c = crc32c_update(c, chunk)
+                    left -= len(chunk)
+                hashes.append((h.hexdigest(), c ^ 0xFFFFFFFF))
+        for ent, (digest, got) in zip(files, hashes):
+            if got != ent["crc32c"]:
+                raise BuildError(
+                    f"payload CRC32C mismatch for {ent['path']}: "
+                    f"{got:08x} != {ent['crc32c']:08x}")
+            ent["sha256"] = digest
+    return {
+        "name": name,
+        "version": version,
+        "description": description,
+        "depends": deps,
+        "format": fmt,
+        "files": files,
+        "size": size_on_disk,
+        "sha256": sha256_file(path),
+        "installed_size": total,
+    }
+
+
 def write_atomic(path: str, data: bytes) -> None:
     directory = os.path.dirname(os.path.abspath(path)) or "."
     os.makedirs(directory, exist_ok=True)
@@ -796,16 +1116,61 @@ def build(args) -> int:
     if epoch < 0:
         raise BuildError("source date epoch must be non-negative")
 
-    if args.format not in FORMATS:
-        raise BuildError(f"unsupported --format {args.format} (use 1 or 2)")
-    fmt = args.format
-    raw, files, dirs = build_package_bytes(args.root, meta, fmt)
+    fmt_arg = getattr(args, "format", "1")
+    if fmt_arg == "auto":
+        # auto: use v2 only when the staged tree exceeds a v1 ceiling.
+        try:
+            probe = collect_tree(args.root, meta["files"], 1)
+            implied_directories(probe, 1)
+            fmt = 1
+        except BuildError:
+            fmt = 2
+    else:
+        fmt = int(fmt_arg)
+    if fmt not in FORMATS:
+        raise BuildError(f"unsupported --format {fmt_arg} (use 1, 2 or auto)")
+    filename = os.path.basename(args.out)
+    side_path = args.sidecar or sidecar_for(args.out)
+    want_deps = [r["name"] for r in meta["depends"]]
+
+    if fmt == 2:
+        # Stream to disk: a toolchain package is ~1.1 GiB and must never be a
+        # single Python `bytes`.
+        total, digest, files, dirs = build_package_v2_file(
+            args.root, meta, args.out)
+        parsed = verify_package_file(args.out)
+        if parsed["format"] != 2:
+            raise BuildError("internal error: parsed format differs")
+        if (parsed["name"], parsed["version"], parsed["depends"]) != (
+            meta["name"], meta["version"], want_deps
+        ):
+            raise BuildError("internal error: parsed package metadata differs")
+        side = make_sidecar(meta, total, digest, files, dirs, filename,
+                            epoch, 2)
+        write_atomic(side_path, canonical_json(side))
+        with open(args.out, "rb") as f:
+            if sha256_file(args.out) != parsed["sha256"]:
+                raise BuildError(f"{args.out}: write verification failed")
+        with open(side_path, "rb") as f:
+            if f.read() != canonical_json(side):
+                raise BuildError(f"{side_path}: write verification failed")
+        print(
+            f"mkpkg: {args.out} ({parsed['size']} bytes, {len(files)} files, "
+            f"{parsed['installed_size']} payload bytes, v2, "
+            f"sha256 {parsed['sha256']})"
+        )
+        print(
+            f"mkpkg: {side_path} (metadata v2, {len(dirs)} directories, "
+            f"unsigned)"
+        )
+        return 0
+
+    raw, files, dirs = build_package_bytes(args.root, meta, 1)
     # Re-parse the bytes we are about to write: the builder must never emit a
     # package its own strict validator rejects.
     parsed = parse_package_bytes(raw)
-    if parsed["format"] != fmt:
+    if parsed["format"] != 1:
         raise BuildError("internal error: parsed format differs")
-    want_deps = [r["name"] for r in meta["depends"]]
     if (parsed["name"], parsed["version"], parsed["depends"]) != (
         meta["name"],
         meta["version"],
@@ -813,9 +1178,8 @@ def build(args) -> int:
     ):
         raise BuildError("internal error: parsed package metadata differs")
 
-    filename = os.path.basename(args.out)
-    side = make_sidecar(meta, raw, files, dirs, filename, epoch, fmt)
-    side_path = args.sidecar or sidecar_for(args.out)
+    side = make_sidecar(meta, len(raw), parsed["sha256"], files, dirs, filename,
+                        epoch, 1)
     write_atomic(args.out, raw)
     write_atomic(side_path, canonical_json(side))
     with open(args.out, "rb") as f:
@@ -838,12 +1202,10 @@ def build(args) -> int:
 
 def verify(args) -> int:
     try:
-        with open(args.verify, "rb") as f:
-            raw = f.read(FORMATS[1]["package_file"] + 1)
+        parsed = verify_package_file(args.verify)
     except OSError as exc:
         print(f"mkpkg: cannot read {args.verify}: {exc}", file=sys.stderr)
         return 2
-    parsed = parse_package_bytes(raw)
     side_path = args.sidecar or sidecar_for(args.verify)
     if os.path.exists(side_path):
         try:
@@ -949,9 +1311,11 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--sidecar", help="metadata sidecar (default <stem>.meta.json)")
     ap.add_argument(
         "--format",
-        type=int,
-        default=1,
-        help="package wire format: 1 (FERRPKG1, default) or 2 (FERRPKG2)",
+        choices=("1", "2", "auto"),
+        default="1",
+        help="package wire format: 1 (FERRPKG1, 512 entries/2 GiB), "
+             "2 (FERRPKG2, 8192 entries/2 GiB), or auto (v2 only when the "
+             "tree exceeds a v1 cap)",
     )
     ap.add_argument(
         "--source-date-epoch",

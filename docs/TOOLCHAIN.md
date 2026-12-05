@@ -596,6 +596,20 @@ installed runtimes are exercised on both firmware paths.  The main
 `make test-toolchain` gate continues to use the host-staged volume and covers
 BIOS + UEFI with a shorter command list.
 
+`make test-toolchain-package` is the single-package path: `tools/toolchain/make_pkg.py --volumes`
+turns the whole staged tree into one `FERRPKG2`
+`ferrum-toolchain-1.0.0-x86_64.fpkg` (5,624 files, 1,175,632,108 payload bytes,
+a 199 MiB Rust LLVM DSO) plus a read-only repository FFS2 and a fresh 2 GiB
+target FFS2.  The gate boots, installs that one package through the guest
+`pkg` manager, runs `pkg info`/`pkg verify` over every installed file and
+then compiles/runs from the installed tree on BIOS and UEFI.  The package is
+built with `mkpkg --format 2`, which streams to disk and hashes each file once
+through the on-demand-compiled `tools/hosthash.c`; the same v2 total
+(2 GiB) and entry (256 MiB) caps are enforced by the guest parser.
+`make toolchain-gcc-pkg` builds the smaller standalone
+`ferrum-toolchain-gcc-1.0.0-x86_64.fpkg` (tc/gcc plus the gcc/g++ wrappers)
+for a split runtime/base install.
+
 ### Final package gate and the ELF shape contract (2026-12-03)
 
 `tests/toolchain/guest_pkg_final.py` is the bounded final-evidence entry

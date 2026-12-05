@@ -5523,6 +5523,17 @@ unsafe fn read_at_cached_inner(
         return Ok(0);
     }
     let want = out.len().min((file_size - offset) as usize);
+    // A buffered read usually spans several pages.  Fill the pages it will
+    // consume in one contiguous backing read so a 256 KiB package read does
+    // not become 64 separate 4 KiB FFS2 reads/page-cache misses.  The helper
+    // skips pages already cached and falls back to single pages when a
+    // contiguous run cannot be allocated.
+    if want > PC_PAGE_SIZE as usize {
+        let first = offset / PC_PAGE_SIZE;
+        let last = (offset + want as u64 - 1) / PC_PAGE_SIZE;
+        let pages = (last - first + 1).min(PC_RA_BATCH_PAGES);
+        pagecache_readahead(idx, first, pages, file_size);
+    }
     let mut done = 0usize;
     while done < want {
         let cur = offset + done as u64;

@@ -400,7 +400,14 @@ by end-of-file. Limits: name 1..48, version 1..32, description 0..256 bytes;
 bytes with components 1..63 and `[A-Za-z0-9._+/-]`, no `.`/`..`; anything at
 or below `var/lib/pkg` is reserved; mode 0..0777 (0 = do not chmod); 256 MiB
 per entry, 2 GiB total payload, 2 GiB + 64 MiB package file (the v1 wire
-grammar is unchanged).  The index (v3) and
+grammar is unchanged).  `FERRPKG2` is the same entry grammar with a new magic
+and format version 2: 8192 entries, 1024 directories, 255-byte components,
+the same 256 MiB entry bound, 2 GiB total payload and a 2304 MiB package
+file.  The parser selects the bound set from the magic; a v1 manifest
+without a `format 2` line is still held to the v1 caps, and v2 records the
+format explicitly.  The `Pkg` record and manifest buffer live in a bounded
+32 MiB demand-zero mapping because two 8192-entry records do not fit on the
+2 MiB user stack.  The index (v3) and
 sidecar carry relation objects `{name, op, version}` with `op` in
 `>= > = < <=`; the v1 payload carries only the unique names.  Index v2
 (string-only relations) remains readable.  Unknown index versions are a

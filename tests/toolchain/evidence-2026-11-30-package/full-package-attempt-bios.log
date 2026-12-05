@@ -1,0 +1,10 @@
+== toolchain package gate: BIOS ==
+toolchain: partitioned data volume /tmp/opencode/tc-pkg/ferrum-toolchain-run-n_1wft89/export-bios.img (194.0 MiB, partition 1 at LBA 135168)
+>>> package install: ferrum-toolchain-1.0.0-x86_64.fpkg (1176021550 bytes, sha256 c409b8f1b7f380d294e817974dd9ffd488a7b38acdbd20505c589cd5a6351017)
+>>> target: FFS2 mounted at /disk (fresh image)
+toolchain: transcript /tmp/ferrum-gcc-ddcb/build/toolchain-pkg-bios.log
+TOOLCHAIN: FAIL: pkg install did not report success
+run /bin/pkg install /mnt/repo/ferrum-toolchain-1.0.0-x86_64.fpkg
+run: pid 2 started
+
+TOOLCHAIN: FAIL

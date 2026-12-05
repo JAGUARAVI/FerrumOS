@@ -1,0 +1,111 @@
+{
+  "attempts": {
+    "cmd-c-compile": 1,
+    "cmd-c-run": 1,
+    "cmd-check-script": 1,
+    "cmd-cxx-compile": 1,
+    "cmd-cxx-run": 1,
+    "cmd-llvm-emit": 1,
+    "cmd-llvm-emit-asm": 1,
+    "cmd-llvm-link": 1,
+    "cmd-llvm-llc": 1,
+    "cmd-llvm-lli": 1,
+    "cmd-llvm-opt": 1,
+    "cmd-llvm-run": 1,
+    "cmd-native-c-compile": 1,
+    "cmd-native-c-run": 1,
+    "cmd-node": 1,
+    "cmd-python": 1,
+    "cmd-rust-compile": 1,
+    "cmd-rust-run": 1,
+    "pkg-check": 3
+  },
+  "data_blocks_before": 4104,
+  "data_size": 2753560576,
+  "done": {
+    "cmd-c-compile": {
+      "attempts": 1,
+      "seconds": 669.5099437236786
+    },
+    "cmd-c-run": {
+      "attempts": 1,
+      "seconds": 15.119538307189941
+    },
+    "cmd-check-script": {
+      "attempts": 1,
+      "seconds": 496.02609395980835
+    },
+    "cmd-cxx-compile": {
+      "attempts": 1,
+      "seconds": 1169.8461198806763
+    },
+    "cmd-cxx-run": {
+      "attempts": 1,
+      "seconds": 32.31087303161621
+    },
+    "cmd-llvm-emit": {
+      "attempts": 1,
+      "seconds": 532.1548380851746
+    },
+    "cmd-llvm-emit-asm": {
+      "attempts": 1,
+      "seconds": 505.49696803092957
+    },
+    "cmd-llvm-link": {
+      "attempts": 1,
+      "seconds": 363.3098337650299
+    },
+    "cmd-llvm-llc": {
+      "attempts": 1,
+      "seconds": 128.94247317314148
+    },
+    "cmd-llvm-lli": {
+      "attempts": 1,
+      "seconds": 136.89959359169006
+    },
+    "cmd-llvm-opt": {
+      "attempts": 1,
+      "seconds": 125.42202496528625
+    },
+    "cmd-llvm-run": {
+      "attempts": 1,
+      "seconds": 2.9776864051818848
+    },
+    "cmd-native-c-compile": {
+      "attempts": 1,
+      "seconds": 599.7651989459991
+    },
+    "cmd-native-c-run": {
+      "attempts": 1,
+      "seconds": 0.7823910713195801
+    },
+    "cmd-node": {
+      "attempts": 1,
+      "seconds": 166.8649778366089
+    },
+    "cmd-python": {
+      "attempts": 1,
+      "seconds": 87.71865892410278
+    },
+    "cmd-rust-compile": {
+      "attempts": 1,
+      "seconds": 1143.130378961563
+    },
+    "cmd-rust-run": {
+      "attempts": 1,
+      "seconds": 4.513416767120361
+    },
+    "fresh": {
+      "attempts": 1,
+      "seconds": 1.050431251525879
+    },
+    "install-leaves": {
+      "attempts": 1,
+      "seconds": "21 installed"
+    },
+    "umbrella": {
+      "attempts": 1,
+      "seconds": 159.35031366348267
+    }
+  }
+}

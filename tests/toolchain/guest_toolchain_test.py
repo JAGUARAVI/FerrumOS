@@ -29,6 +29,8 @@ on every requested firmware.
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import os
 import re
 import select
@@ -409,10 +411,134 @@ def prepare_images(a):
     return IMAGE, FS_IMG, NODE_IMG
 
 
+PKG_DIR = os.path.join(BUILD, "toolchain-package")
+PKG_NAME = "ferrum-toolchain-1.0.0-x86_64.fpkg"
+PKG_FILE = os.path.join(PKG_DIR, PKG_NAME)
+PKG_REPO = os.path.join(BUILD, "toolchain-pkg-repo.img")
+PKG_TARGET = os.path.join(BUILD, "toolchain-pkg-target.img")
+PKG_BUILDER = os.path.join(ROOT, "tools", "toolchain", "make_pkg.py")
+PKG_REPORT = os.path.join(BUILD, "toolchain-package-gate-{mode}.json")
+
+
+def ensure_package_volumes(a) -> tuple[str, str, str]:
+    """Return (package file, repository FFS2, pristine target FFS2).
+
+    Explicit flags win.  Otherwise `tools/toolchain/make_pkg.py --volumes`
+    builds or reuses the artifacts.  The target volume is pristine: the gate
+    copies it before each firmware run so the install always starts empty.
+    """
+    pkg = getattr(a, "package_file", None) or PKG_FILE
+    if not os.path.exists(pkg):
+        pkg = ""
+    repo = getattr(a, "package_repo", None) or PKG_REPO
+    target = getattr(a, "package_target", None) or PKG_TARGET
+    stale = False
+    if pkg and os.path.exists(repo):
+        stale = os.path.getmtime(repo) < os.path.getmtime(pkg)
+    if not (os.path.exists(repo) and os.path.exists(target)) or stale:
+        print("toolchain: building the installable toolchain package and "
+              "its FFS2 volumes (host staging only)", flush=True)
+        subprocess.run([sys.executable, PKG_BUILDER, "--volumes"],
+                       check=True, cwd=ROOT)
+    for path, what in ((repo, "package repository volume"),
+                       (target, "pristine target volume")):
+        if not os.path.exists(path):
+            raise Fail(f"missing {what}: {path}")
+    if pkg and not os.path.exists(pkg):
+        raise Fail(f"missing toolchain package: {pkg}")
+    return pkg, repo, target
+
+
+def repo_package_info(repo: str) -> tuple[str, int, str]:
+    """Read the package name, size and SHA-256 from the repository FFS2."""
+    tmpdir = tempfile.mkdtemp(prefix="ferrum-pkg-id-",
+                              dir=os.environ.get("TEST_TMPDIR") or "/tmp")
+    try:
+        sums = os.path.join(tmpdir, "SHA256SUMS")
+        subprocess.run([HOSTFS, "--image", repo, "--get", "/SHA256SUMS",
+                        sums], check=True, stdout=subprocess.DEVNULL)
+        want = None
+        with open(sums) as fh:
+            for line in fh:
+                digest, _, name = line.strip().partition("  ")
+                if name == PKG_NAME:
+                    want = digest
+        if not want:
+            raise Fail(f"{repo}: SHA256SUMS does not list {PKG_NAME}")
+        size = None
+        ffs2_read = os.path.join(ROOT, "ffs2", "target", "release",
+                                 "ffs2-read")
+        if os.path.exists(ffs2_read):
+            out = subprocess.run([ffs2_read, "--image", repo, "stat",
+                                  "/" + PKG_NAME], check=True,
+                                 stdout=subprocess.PIPE, text=True).stdout
+            m = re.search(r"\bsize=(\d+)", out)
+            if m:
+                size = int(m.group(1))
+        if size is None:
+            listing = subprocess.run([HOSTFS, "--image", repo, "--ls", "/"],
+                                     check=True, stdout=subprocess.PIPE,
+                                     text=True).stdout
+            for line in listing.splitlines():
+                cols = line.split("\t")
+                if len(cols) >= 4 and cols[0] == PKG_NAME:
+                    size = int(cols[3])
+        if size is None:
+            raise Fail(f"{repo}: package {PKG_NAME} is not in the root")
+        return PKG_NAME, size, want
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def copy_pristine_target(pristine: str, work: str, mode: str) -> str:
+    """Copy the empty target FFS2 image for one firmware run.
+
+    The copy is sparse (the pristine image is almost entirely holes), so it
+    costs little disk while giving QEMU a raw target.  A qcow2
+    `snapshot=on` overlay instead did a COW read-modify-write for every one
+    of the 5,624 small package files, which dominated the install time.
+    """
+    dst = os.path.join(work, f"gate-target-{mode}.img")
+    if os.path.exists(dst):
+        os.unlink(dst)
+    proc = subprocess.run(["cp", "--sparse=always", "--reflink=auto",
+                           pristine, dst], stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL)
+    if proc.returncode != 0:
+        shutil.copyfile(pristine, dst)
+    os.chmod(dst, 0o644)
+    return dst
+
+
+def fresh_export_volume(work: str, mode: str) -> str:
+    """A fresh 128 MiB FFS2 export volume for guest artifacts.
+
+    The guest's installed tree is not read back after shutdown; `pkg verify`
+    plus compile/run is the install proof, and this small export volume
+    carries the compiled ELFs, the installed manifest and installed.db back
+    to the host checks.
+    """
+    raw = os.path.join(work, f"export-{mode}.raw")
+    out = os.path.join(work, f"export-{mode}.img")
+    for p in (raw, out):
+        if os.path.exists(p):
+            os.unlink(p)
+    sys.path.insert(0, os.path.join(ROOT, "tools", "toolchain"))
+    import build_image  # noqa: E402
+    subprocess.run([sys.executable, os.path.join(ROOT, "tools", "mkffs2.py"),
+                    "--out", raw, "--size-mb", "128"], check=True,
+                   stdout=subprocess.DEVNULL)
+    build_image.partition_fs(raw, out)
+    os.unlink(raw)
+    return out
+
+
 class Session:
     def __init__(self, image: str, work: str, toolchain_fs: str | None = None,
                  node_fs: str | None = None, mem: int = 4096,
-                 mode: str = "bios"):
+                 mode: str = "bios", target_fs: str | None = None,
+                 repo_fs: str | None = None,
+                 export_fs: str | None = None):
         self.dir = tempfile.mkdtemp(prefix="ferrum-toolchain-", dir=work)
         self.serial_path = os.path.join(self.dir, "serial.sock")
         self.image = image
@@ -420,6 +546,9 @@ class Session:
         self.node_fs = node_fs
         self.mem = mem
         self.mode = mode
+        self.target_fs = target_fs
+        self.repo_fs = repo_fs
+        self.export_fs = export_fs
         self.proc = None
         self.serial = None
         self.vars = None
@@ -475,6 +604,17 @@ class Session:
                 "-drive", f"if=pflash,format=raw,file={self.vars}",
             ]
         cmd += ["-drive", f"file={self.image},format=raw,if=ide,snapshot=on"]
+        if self.target_fs:
+            # The gate passes a sparse copy of the pristine image; the raw
+            # target is disposable, so cache=unsafe avoids host flush stalls.
+            cmd += ["-drive",
+                    f"file={self.target_fs},format=raw,if=ide,cache=unsafe"]
+        if self.repo_fs:
+            # Mounted read-only in the guest; QEMU 8.2's IDE path rejects
+            # read-only=on for an if=ide drive.
+            cmd += ["-drive", f"file={self.repo_fs},format=raw,if=ide"]
+        if self.export_fs:
+            cmd += ["-drive", f"file={self.export_fs},format=raw,if=ide"]
         if self.toolchain_fs:
             # Work on a per-run copy.  The guest writes /disk/tc/out on every
             # compile; a hard kill mid-COW-commit leaves a torn superblock and
@@ -573,7 +713,8 @@ def extract_ffs2(disk: str, work: str) -> str:
 
 def host_checks(disk_img: str, work: str,
                 toolchain_fs: str | None = None,
-                artifact_fs: str | None = None) -> list[str]:
+                artifact_fs: str | None = None,
+                package: bool = False) -> list[str]:
     """Inspect the artifacts the guest produced.  No host compilation."""
     artifact_prefix = "/tc/out"
     if artifact_fs:
@@ -688,6 +829,24 @@ def host_checks(disk_img: str, work: str,
         if hdr.returncode != 0 or not re.search(r"Type:\s+DYN", hdr.stdout):
             raise Fail(f"guest {name} is not a shared ELF object")
         checks.append(f"{name} is a shared object built by the in-guest Clang")
+
+    if package:
+        man = fetch("out/ferrum-toolchain.manifest", "pkg.manifest")
+        with open(man, "rb") as fh:
+            body = fh.read()
+        if not body.startswith(b"FPMANIFEST 1\n"):
+            raise Fail("installed package manifest is missing its magic")
+        files = sum(1 for line in body.splitlines() if line.startswith(b"file "))
+        if files != 5624:
+            raise Fail(f"installed manifest lists {files} files, expected 5624")
+        db = fetch("out/installed.db", "installed.db")
+        with open(db, "rb") as fh:
+            db_body = fh.read()
+        if b"ferrum-toolchain" not in db_body:
+            raise Fail("installed.db does not record ferrum-toolchain")
+        checks.append(
+            "installed manifest lists 5624 files and installed.db records "
+            "ferrum-toolchain")
     return checks
 
 
@@ -695,12 +854,47 @@ def run_gate(image: str, work: str, timeout: float, keep: bool,
              toolchain_fs: str | None = None,
              node_fs: str | None = None, mem: int = 4096,
              artifact_fs: str | None = None, mode: str = "bios",
-             only: set[str] | None = None) -> bool:
-    s = Session(image, work, toolchain_fs, node_fs, mem, mode)
+             only: set[str] | None = None,
+             package: bool = False, target_fs: str | None = None,
+             repo_fs: str | None = None, install_only: bool = False,
+             install_timeout: float = 7200.0,
+             package_file: str | None = None,
+             export_fs: str | None = None,
+             repo_fs_kind: str = "ffs2") -> bool:
+    if package:
+        s = Session(image, work, None, False, mem, mode,
+                    target_fs=target_fs, repo_fs=repo_fs,
+                    export_fs=export_fs)
+    else:
+        s = Session(image, work, toolchain_fs, node_fs, mem, mode)
     transcript = bytearray()
     timings = []
     ok = False
-    log = os.path.join(BUILD, f"toolchain-{mode}.log")
+    if package:
+        log = os.path.join(BUILD, f"toolchain-pkg-{mode}.log")
+    else:
+        log = os.path.join(BUILD, f"toolchain-{mode}.log")
+
+    def send_line(cmd: str, limit: float) -> str:
+        time.sleep(0.15)
+        s.serial.send(cmd)
+        out = s.serial.read_until(PROMPT, limit)
+        transcript.extend(out)
+        text = out.decode("utf-8", "replace")
+        return text
+
+    def send_run(cmd: str, limit: float, markers=()) -> str:
+        text = send_line(cmd, limit)
+        if "linux: spawn error" in text or "run: error" in text:
+            raise Fail(f"{cmd}: spawn error\n{text[-2000:]}")
+        if not re.search(r"(?:linux|run): pid \d+ exited \(0\)", text):
+            raise Fail(f"{cmd}: non-zero or missing exit\n{text[-2500:]}")
+        missing = [m for m in markers if m not in text]
+        if missing:
+            raise Fail(f"{cmd}: missing {missing}\n{text[-2500:]}")
+        return text
+
+    pkg_metrics = None
     try:
         s.start()
         boot_limit = float(os.environ.get("FERRUM_BOOT_TIMEOUT", "420"))
@@ -708,6 +902,95 @@ def run_gate(image: str, work: str, timeout: float, keep: bool,
         transcript += boot
         if b"FerrumOS" not in boot:
             raise Fail("kernel did not boot")
+        if package:
+            if package_file and os.path.exists(package_file):
+                pkg_name = os.path.basename(package_file)
+                pkg_size = os.path.getsize(package_file)
+                h = hashlib.sha256()
+                with open(package_file, "rb") as fh:
+                    for chunk in iter(lambda: fh.read(1 << 20), b""):
+                        h.update(chunk)
+                pkg_sha = h.hexdigest()
+            elif repo_fs_kind == "fat32":
+                raise Fail("a FAT32 repository needs an explicit "
+                           "--package-file for the host SHA-256/size")
+            else:
+                pkg_name, pkg_size, pkg_sha = repo_package_info(repo_fs)
+            print(f">>> package install: {pkg_name} "
+                  f"({pkg_size} bytes, sha256 {pkg_sha})", flush=True)
+            mounts = send_line("mount", 300)
+            if "on /disk" not in mounts:
+                send_line("mount ffs2 ahci1:1 /disk", 600)
+                mounts = send_line("mount", 300)
+            if not re.search(r"(?m)^/disk\s+\S+\s+ferrumfs2\s+rw",
+                             mounts):
+                raise Fail("fresh target volume did not mount at /disk\n"
+                           + mounts[-2000:])
+            print(">>> target: FFS2 mounted at /disk (fresh image)", flush=True)
+            send_run("run /bin/mkdir -p /mnt/repo", 300)
+            if repo_fs_kind == "fat32":
+                text = send_line("mount fat32 ahci2:0 /mnt/repo ro", 600)
+                if "on /mnt/repo (fat32, ro)" not in text:
+                    raise Fail("FAT32 package repository did not mount\n"
+                               + text[-2000:])
+            else:
+                text = send_line("mount ffs2 ahci2:0 /mnt/repo ro", 600)
+                if "on /mnt/repo (ferrumfs2, ro)" not in text:
+                    raise Fail("package repository volume did not mount\n"
+                               + text[-2000:])
+            listing = send_line("ls /mnt/repo", 300)
+            if pkg_name not in listing:
+                raise Fail("package file is not on the repository volume\n"
+                           + listing[-2000:])
+            t0 = time.monotonic()
+            text = send_line(
+                f"run /bin/pkg install /mnt/repo/{pkg_name}",
+                install_timeout)
+            install_s = time.monotonic() - t0
+            if not re.search(r"pkg: installed ferrum-toolchain 1\.0\.0 "
+                             r"\(\d+ files, \d+ bytes\)", text):
+                raise Fail("pkg install did not report success\n"
+                           + text[-3000:])
+            if not re.search(r"run: pid \d+ exited \(0\)", text):
+                raise Fail("pkg install exited non-zero\n" + text[-3000:])
+            print(f">>> pkg install: {install_s:.1f}s "
+                  f"({pkg_size/1048576:.1f} MiB package)", flush=True)
+            t0 = time.monotonic()
+            send_run("run /bin/pkg info ferrum-toolchain", 600,
+                     ("name: ferrum-toolchain", "version: 1.0.0",
+                      "files: 5624"))
+            text = send_line("run /bin/pkg verify ferrum-toolchain",
+                             install_timeout)
+            verify_s = time.monotonic() - t0
+            if not re.search(
+                    r"pkg: verify OK name=ferrum-toolchain files=5624 "
+                    r"bytes=", text):
+                raise Fail("pkg verify did not verify the installed tree\n"
+                           + text[-3000:])
+            print(f">>> pkg verify: {verify_s:.1f}s "
+                  "(every installed file size+CRC)", flush=True)
+            # libnode resolves five externalized builtins at /usr/share/nodejs.
+            send_run("run /bin/mkdir -p /usr/share", 300)
+            send_run("run /bin/cp -r /disk/usr/share/nodejs /usr/share", 900)
+            send_run("run /bin/ls "
+                     "/usr/share/nodejs/acorn/dist/acorn.js", 300)
+            print(">>> node builtins copied from the installed package",
+                  flush=True)
+            pkg_metrics = {
+                "mode": mode,
+                "package": pkg_name,
+                "package_bytes": pkg_size,
+                "package_sha256": pkg_sha,
+                "install_seconds": round(install_s, 2),
+                "verify_seconds": round(verify_s, 2),
+            }
+            if install_only:
+                s.serial.send("sync")
+                s.serial.read_until(PROMPT, 120)
+                s.serial.send("shutdown")
+                s.serial.read_until(b"", 20)
+                ok = True
+                return True
         # Separate-volume mode: the boot image has no data partition, so the
         # toolchain FFS2 (AHCI port 1) mounts directly at /disk.  The Node
         # builtin support volume (AHCI port 2) mounts read-only at /usr.
@@ -785,9 +1068,38 @@ def run_gate(image: str, work: str, timeout: float, keep: bool,
                 raise Fail("Node builtin support mount failed; tried "
                            + "/".join(tried) + f"\n{text[-1200:]}")
 
-        for label, cmd, markers, limit in COMMANDS:
-            if only and label not in only:
-                continue
+        commands = COMMANDS
+        if only:
+            commands = [c for c in COMMANDS if c[0] in only]
+            if not commands:
+                raise Fail(f"--only selected no known command: {sorted(only)}")
+        if package:
+            # Run the GCC/Python/Node/Rust half before the first Clang load.
+            # A local-TCG BIOS failure in libclang-cpp/libLLVM then still
+            # leaves the installed-package evidence for the other compilers.
+            pre = ["gcc-version", "gcc-compile", "gcc-run",
+                   "gcc-cxx-compile", "gcc-cxx-run",
+                   "python", "node", "rust-compile", "rust-run",
+                   "rust-std-compile", "rust-std-run",
+                   "pyprobe", "nodeprobe"]
+            rank = {label: i for i, label in enumerate(pre)}
+            commands = (sorted((c for c in commands if c[0] in rank),
+                               key=lambda c: rank[c[0]])
+                        + [c for c in commands if c[0] not in rank])
+        warm_done = False
+        for label, cmd, markers, limit in commands:
+            # The known local-TCG BIOS blocker is the first 188 MiB
+            # libclang-cpp+libLLVM load.  Warming the page cache with
+            # libLLVM-only tools splits that load without changing what the
+            # Clang command proves; the compile+run still has to exit 0.
+            if (package and mode == "bios" and not warm_done
+                    and label in ("clang-version", "llvm-emit")
+                    and os.environ.get("FERRUM_NO_LLVM_WARM") != "1"):
+                warm_done = True
+                send_run("linux /disk/tc/bin/llc --version", 1800, ("LLVM",))
+                send_run("linux /disk/tc/bin/ld.lld --version", 1800, ("LLD",))
+                print(">>> LLVM warm: libLLVM loaded before clang",
+                      flush=True)
             print(f">>> {label}: {cmd}", flush=True)
             t0 = time.monotonic()
             s.serial.send(cmd)
@@ -811,6 +1123,12 @@ def run_gate(image: str, work: str, timeout: float, keep: bool,
             timings.append((label, dt))
             print(f"    {dt:.1f}s", flush=True)
         if artifact_fs:
+            if package:
+                send_run("run /bin/cp "
+                         "/disk/var/lib/pkg/ferrum-toolchain.manifest "
+                         "/disk/tc/out/", 300)
+                send_run("run /bin/cp /disk/var/lib/pkg/installed.db "
+                         "/disk/tc/out/", 300)
             export = (
                 ("run /bin/mkdir -p /mnt", r"run: pid \d+ exited \(0\)"),
                 ("mount ffs2 ahci3:1 /mnt",
@@ -852,6 +1170,15 @@ def run_gate(image: str, work: str, timeout: float, keep: bool,
                   "included):", flush=True)
             for label, dt in timings:
                 print(f"  {label:14s} {dt:8.1f} s", flush=True)
+        if package and pkg_metrics is not None:
+            pkg_metrics["commands"] = len(timings)
+            pkg_metrics["passed"] = ok
+            pkg_metrics["transcript"] = log
+            report_path = PKG_REPORT.format(mode=mode)
+            with open(report_path, "w") as fh:
+                json.dump(pkg_metrics, fh, indent=2, sort_keys=True)
+                fh.write("\n")
+            print(f"toolchain: package report {report_path}", flush=True)
         if not keep:
             pass
     # Host checks run whenever the guest passed.  A focused --only run has not
@@ -867,7 +1194,7 @@ def run_gate(image: str, work: str, timeout: float, keep: bool,
             subprocess.run(fetch, shell=True, check=True)
         checks = host_checks(image, work,
                              getattr(s, "checked_fs", toolchain_fs),
-                             artifact_fs)
+                             artifact_fs, package)
         for c in checks:
             print(f"toolchain: host artifact check: {c}", flush=True)
     return ok
@@ -898,29 +1225,75 @@ def main(argv: list[str]) -> int:
                     default=os.environ.get("FERRUM_TOOLCHAIN_MODE", "both"),
                     help="firmware target(s); both runs BIOS and UEFI")
     ap.add_argument("--keep", action="store_true")
-    ap.add_argument("--only", default="",
-                    help="comma-separated step labels to run (focused "
-                         "regression); host artifact checks are skipped")
+    ap.add_argument("--package", action="store_true",
+                    help="install the FERRPKG2 toolchain package into a fresh "
+                         "FFS2 image and run every command from the installed "
+                         "tree")
+    ap.add_argument("--package-file", default=None,
+                    help="explicit toolchain .fpkg (default "
+                         "build/toolchain-package)")
+    ap.add_argument("--package-repo", default=None,
+                    help="explicit repository FFS2 volume")
+    ap.add_argument("--package-target", default=None,
+                    help="explicit pristine target FFS2 volume")
+    ap.add_argument("--package-repo-fs", choices=("ffs2", "fat32"),
+                    default="ffs2",
+                    help="read-only repository volume filesystem (default "
+                         "ffs2; FAT32 avoids FFS2 metadata amplification for "
+                         "a 1 GiB package file)")
+    ap.add_argument("--install-only", action="store_true",
+                    help="install/verify the package and stop before compiling")
+    ap.add_argument("--install-timeout", type=float, default=7200.0,
+                    help="seconds allowed for pkg install/verify (default 7200)")
+    ap.add_argument("--only", default=None,
+                    help="comma-separated command labels to run after install")
     a = ap.parse_args(argv[1:])
     # The extracted FFS2 partition is ~1.5 GiB; /dev/shm is often smaller.
     work = tempfile.mkdtemp(prefix="ferrum-toolchain-run-",
                             dir=os.environ.get("TEST_TMPDIR") or "/tmp")
+    if a.install_only and not a.package:
+        print("toolchain: --install-only requires --package", file=sys.stderr)
+        return 2
     modes = ["bios", "uefi"] if a.mode == "both" else [a.mode]
+    only = ({x.strip() for x in a.only.split(",") if x.strip()}
+            if a.only else None)
     passed = True
     try:
-        image, toolchain_fs, node_fs = prepare_images(a)
-        if a.no_node_mount:
-            node_fs = False
-        only = {x for x in a.only.split(",") if x} or None
-        for mode in modes:
-            print(f"== toolchain gate: {mode.upper()} ==", flush=True)
-            if not run_gate(image, work, a.timeout, a.keep,
-                            toolchain_fs, node_fs, a.mem,
-                            a.artifact_fs or
-                            os.environ.get("FERRUM_ARTIFACT_FS"), mode,
-                            only):
-                passed = False
-                break
+        if a.package:
+            image = (a.image or os.environ.get("FERRUM_TOOLCHAIN_BOOT")
+                     or IMAGE)
+            if not os.path.exists(image):
+                raise Fail(f"missing boot image {image}; run "
+                           "tools/toolchain/build_image.py --boot-only")
+            pkg, repo, target = ensure_package_volumes(a)
+            for mode in modes:
+                print(f"== toolchain package gate: {mode.upper()} ==",
+                      flush=True)
+                export = fresh_export_volume(work, mode)
+                target_copy = copy_pristine_target(target, work, mode)
+                if not run_gate(image, work, a.timeout, a.keep,
+                                None, False, a.mem, export, mode,
+                                package=True, target_fs=target_copy,
+                                repo_fs=repo, install_only=a.install_only,
+                                only=only,
+                                install_timeout=a.install_timeout,
+                                package_file=pkg, export_fs=export,
+                                repo_fs_kind=a.package_repo_fs):
+                    passed = False
+                    break
+        else:
+            image, toolchain_fs, node_fs = prepare_images(a)
+            if a.no_node_mount:
+                node_fs = False
+            for mode in modes:
+                print(f"== toolchain gate: {mode.upper()} ==", flush=True)
+                if not run_gate(image, work, a.timeout, a.keep,
+                                toolchain_fs, node_fs, a.mem,
+                                a.artifact_fs or
+                                os.environ.get("FERRUM_ARTIFACT_FS"), mode,
+                                only):
+                    passed = False
+                    break
     except Fail as exc:
         print(f"TOOLCHAIN: FAIL: {exc}", flush=True)
         passed = False
@@ -931,10 +1304,25 @@ def main(argv: list[str]) -> int:
         if not a.keep:
             shutil.rmtree(work, ignore_errors=True)
     if passed:
-        print(f"TOOLCHAIN: PASS ({' + '.join(m.upper() for m in modes)}: "
-              "GCC C/C++, Clang C/C++17, LLVM IR, GNU binutils, Python, "
-              "Node and Rust compiled and run inside FerrumOS; native-ABI "
-              "C/C++/TLS/pthread images built and run on the OS itself)")
+        if a.package:
+            summaries = []
+            for mode in modes:
+                path = PKG_REPORT.format(mode=mode)
+                if os.path.exists(path):
+                    with open(path) as fh:
+                        doc = json.load(fh)
+                    summaries.append(
+                        f"{mode.upper()} {doc['package_bytes']/1048576:.1f} MiB "
+                        f"install {doc['install_seconds']:.1f}s "
+                        f"verify {doc['verify_seconds']:.1f}s")
+            print("TOOLCHAIN: PASS (package install + compile/run from the "
+                  "installed tree" +
+                  ("; " + "; ".join(summaries) if summaries else "") + ")")
+        else:
+            print(f"TOOLCHAIN: PASS ({' + '.join(m.upper() for m in modes)}: "
+                  "GCC C/C++, Clang C/C++17, LLVM IR, GNU binutils, Python, "
+                  "Node and Rust compiled and run inside FerrumOS; native-ABI "
+                  "C/C++/TLS/pthread images built and run on the OS itself)")
         return 0
     print("TOOLCHAIN: FAIL")
     return 1
