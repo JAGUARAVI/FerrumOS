@@ -453,18 +453,19 @@ fn parse_rule(raw: &str) -> Result<Rule, &'static str> {
 
 /// String-like body arguments for the `argN`/`arg0namespace` match rules.
 /// The wire layer validated the signature and body already, so a decode
-/// failure simply means no positional rule can match.
-fn signal_args(msg: &Message) -> Vec<String> {
+/// failure simply means no positional rule can match.  `None` marks a
+/// non-string argument; an empty string is a real value and matches `argN=''`.
+fn signal_args(msg: &Message) -> Vec<Option<String>> {
     let mut out = Vec::new();
     let Ok(vals) = msg.values() else {
         return out;
     };
     for v in vals.iter().take(MAX_ARG_RULES) {
-        // Positional matching is defined for string-like values.  Numeric and
-        // container arguments never satisfy an argN rule.
         match v {
-            Value::String(s) | Value::ObjectPath(s) | Value::Signature(s) => out.push(s.clone()),
-            _ => out.push(String::new()),
+            Value::String(s) | Value::ObjectPath(s) | Value::Signature(s) => {
+                out.push(Some(s.clone()))
+            }
+            _ => out.push(None),
         }
     }
     out
@@ -589,8 +590,18 @@ impl Server {
             }
         };
         let listener = os::bind_listen(&opts.address, ACCEPT_BACKLOG)?;
+        // The config limit caps connection slots; the CLI `--max-clients`
+        // cannot raise it above the configured/derived bound.
+        let configured = policy
+            .limit("max_completed_connections")
+            .or_else(|| policy.limit("max_connections_per_user"))
+            .map(|v| v.clamp(1, 256) as usize);
+        let slots = match configured {
+            Some(limit) => opts.max_clients.max(1).min(limit),
+            None => opts.max_clients.max(1),
+        };
         let mut clients = Vec::new();
-        for _ in 0..opts.max_clients.max(1) {
+        for _ in 0..slots {
             clients.push(None);
         }
         let service_dirs = if opts.service_dirs.is_empty() {
@@ -614,11 +625,14 @@ impl Server {
             1,
             1024,
         ) as usize;
+        // Default 256 KiB of queued bytes per connection, clamped into
+        // [4 KiB, 4 MiB]; real services flush quickly and a stalled peer is
+        // disconnected by the output timeout.
         let max_out_queue = policy.bounded_limit(
             "max_outgoing_bytes",
-            MAX_OUT_QUEUE as u64,
-            4,
+            (MAX_MESSAGE * 2) as u64,
             4096,
+            4 * 1024 * 1024,
         ) as usize;
         let mut server = Server {
             listener,
@@ -836,7 +850,13 @@ impl Server {
             return false;
         };
         let Some(c) = slot.as_mut() else { return false };
-        if c.out.len() >= self.max_out_queue {
+        // Bound both the queue depth and the total queued bytes: a single
+        // 256 KiB message plus many small ones must not grow this connection's
+        // memory without limit.  `max_out_queue` is the config's
+        // `max_outgoing_bytes` clamped into a workable range; the depth cap
+        // is a conservative messages-per-connection bound.
+        let queued_bytes: usize = c.out.iter().map(|o| o.data.len()).sum();
+        if c.out.len() >= MAX_OUT_QUEUE || queued_bytes + data.len() > self.max_out_queue {
             c.close_after_out = true;
             c.close_reason = "output queue full";
             return false;
@@ -1043,7 +1063,7 @@ impl Server {
                 BUS_IFACE,
                 "NameOwnerChanged",
                 "signal",
-                &[name.to_string()],
+                &[Some(name.to_string())],
                 None,
             ) {
                 continue;
@@ -1081,7 +1101,7 @@ impl Server {
         iface: &str,
         member: &str,
         kind: &str,
-        args: &[String],
+        args: &[Option<String>],
         destination: Option<&str>,
     ) -> bool {
         let Some(c) = self.clients.get(id).and_then(|c| c.as_ref()) else {
@@ -1117,7 +1137,7 @@ impl Server {
                 let mut ok = true;
                 for (idx, want) in &r.args {
                     match args.get(*idx as usize) {
-                        Some(got) if got == want && !got.is_empty() => {}
+                        Some(Some(got)) if got == want => {}
                         _ => {
                             ok = false;
                             break;
@@ -1134,7 +1154,7 @@ impl Server {
                 // rules, so this covers both `arg0namespace='org.foo'` and a
                 // rule written against a unique prefix.
                 match args.first() {
-                    Some(a) if name_in_namespace(a, ns) => {}
+                    Some(Some(a)) if name_in_namespace(a, ns) => {}
                     _ => continue,
                 }
             }
@@ -1202,6 +1222,19 @@ impl Server {
         for id in monitors {
             if exclude == Some(id) {
                 continue;
+            }
+            if msg.fd_count > 0 {
+                // A monitor that did not negotiate UNIX_FD cannot receive a
+                // descriptor; skip it rather than forward a broken body.
+                let negotiated = self
+                    .clients
+                    .get(id)
+                    .and_then(|c| c.as_ref())
+                    .map(|c| c.unix_fd)
+                    .unwrap_or(false);
+                if !negotiated {
+                    continue;
+                }
             }
             if !self.rule_matches(
                 id,
@@ -2036,6 +2069,30 @@ impl Server {
                         return;
                     }
                 };
+                if rule.eavesdrop {
+                    // Post-D-Bus-1.5 behaviour: eavesdropping match rules are
+                    // only accepted when bus policy allows eavesdropping.
+                    // Monitor mode is the supported alternative and applies
+                    // the same policy check in BecomeMonitor.
+                    let (uid, _gid, groups) = match self.client_ident(id) {
+                        Some(v) => v,
+                        None => return,
+                    };
+                    if !self.policy.allow_eavesdrop(uid, &groups) {
+                        self.policy_log_deny(
+                            "eavesdrop",
+                            id,
+                            core::format_args!("rule={}", rule_text),
+                        );
+                        self.error_for(
+                            id,
+                            &msg,
+                            ERR_ACCESS_DENIED,
+                            "connection is not allowed to eavesdrop",
+                        );
+                        return;
+                    }
+                }
                 let count = self
                     .clients
                     .get(id)
@@ -3151,6 +3208,35 @@ impl Server {
         }
     }
 
+    /// Fail activation-pending calls whose target never took the name.  The
+    /// per-call `since` is otherwise only informational; a pending call must
+    /// not be able to occupy a queue slot forever.
+    fn check_pending(&mut self, now: u64) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let pending = core::mem::take(&mut self.pending);
+        let mut keep: Vec<PendingCall> = Vec::new();
+        for p in pending {
+            if now.saturating_sub(p.since) > ACTIVATION_TIMEOUT_MS {
+                self.activation_failed_total = self.activation_failed_total.saturating_add(1);
+                self.log(core::format_args!(
+                    "DBUSD-PENDING-TIMEOUT dest={} since={}",
+                    p.dest, p.since
+                ));
+                self.error_for(
+                    p.src,
+                    &p.msg,
+                    ERR_TIMED_OUT,
+                    "the activation did not complete in time",
+                );
+            } else {
+                keep.push(p);
+            }
+        }
+        self.pending = keep;
+    }
+
     fn check_timeouts(&mut self, now: u64) {
         for id in 0..self.clients.len() {
             let Some(c) = self.clients.get(id).and_then(|c| c.as_ref()) else {
@@ -3177,6 +3263,7 @@ impl Server {
             let now = os::now_ms();
             self.check_timeouts(now);
             self.check_activations(now);
+            self.check_pending(now);
 
             let mut pfds: Vec<crate::PollFd> =
                 Vec::with_capacity(self.clients.len() + 1);
@@ -3340,7 +3427,7 @@ fn bus_node_xml(path: &str) -> Option<String> {
     let mut s = String::new();
     s.push_str("<!DOCTYPE node PUBLIC \"-//freedesktop//DTD D-BUS Object Introspection 1.0//EN\"\n");
     s.push_str("\"http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd\">\n");
-    s.push_str(&format!("<node name=\"{}\"\n", path));
+    s.push_str(&format!("<node name=\"{}\">\n", path));
     s.push_str("<interface name=\"org.freedesktop.DBus.Introspectable\">\n");
     s.push_str("<method name=\"Introspect\"><arg name=\"xml_data\" type=\"s\" direction=\"out\"/></method>\n");
     s.push_str("</interface>\n");

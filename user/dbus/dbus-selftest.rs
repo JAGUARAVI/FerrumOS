@@ -1142,7 +1142,7 @@ fn main_selftest(addr: &[u8]) -> ! {
     let promoted_owner = c.get_name_owner(qname).ok();
     t.check(
         "queueflags-promoted",
-        promoted_owner.as_deref() == Some(b.unique_name()),
+        promoted_owner.as_deref() == Some(c.unique_name()),
     );
 
     // StartServiceByName semantics: 2 when already running (the logind smoke

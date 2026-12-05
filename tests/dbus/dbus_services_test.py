@@ -74,6 +74,7 @@ TEST_POLICY = """<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Confi
     <allow/>
   </policy>
   <policy user="root">
+    <allow eavesdrop="true"/>
     <deny own="org.ferrum.PolicyDenied"/>
   </policy>
   <policy group="root">
@@ -517,6 +518,9 @@ def run(disk: str, timeout: int, keep: bool) -> None:
             (b"GDBUS-ACTIVATION echo=activated", "test service auto-start"),
             (b"GDBUS-ACTIVATABLE after=1", "test service owns name"),
             (b"GDBUS-FD-ECHO data=FERRUM-DBUS-FD", "bidirectional fd passing"),
+            (b"GDBUS-FD-REPLY-CONTENT data=reply-fd-payload", "fd in a method reply"),
+            (b"GDBUS-MATCH-ARGS body=alpha,beta", "arg0+arg1 match rule delivery"),
+            (b"GDBUS-MONITOR-READONLY", "BecomeMonitor accepted + monitor read-only"),
             (b"GDBUS-ACTIVATION-RESTART pid1=", "activation restart"),
             (b"GDBUS-SIGNAL-EMITTED sender=org.ferrum.PolicySender", "denied signal emitted"),
             (b"GDBUS-SIGNAL-CALLED sender=org.ferrum.TestActivatable", "allowed signal called"),

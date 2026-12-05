@@ -261,6 +261,11 @@ def make_disk(work: str, libs: list[tuple[str, str]]) -> str:
         put(hostfs, fs, src, guest)
     service = os.path.join(WORKBIN, "glib-service")
     put(hostfs, fs, service, "/bin/glib-service")
+    for name, text in SCRIPTS.items():
+        path = os.path.join(work, name)
+        with open(path, "w", encoding="ascii") as f:
+            f.write(text)
+        put(hostfs, fs, path, f"/scripts/{name}")
     with open(os.path.join(work, "glib-service.service"), "w",
               encoding="ascii") as f:
         f.write(SERVICE_FILE)
@@ -301,62 +306,80 @@ def check_no_panic(text: bytes):
 GDBUS_ENV = (
     f"export DBUS_SYSTEM_BUS_ADDRESS=unix:path={ADDR}\n"
     "export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/0/bus\n"
-    "export LD_LIBRARY_PATH=/lib:/lib64\n"
+    "export LD_LIBRARY_PATH=/disk/lib:/disk/lib64\n"
 )
 
 SCRIPTS = {
     "gdbus-call.sh": (
         GDBUS_ENV
-        + "/bin/gdbus call --system --dest org.freedesktop.DBus "
+        + "/disk/bin/gdbus call --system --dest org.freedesktop.DBus "
         "--object-path /org/freedesktop/DBus --method org.freedesktop.DBus.GetId\n"
     ),
     "gdbus-introspect-bus.sh": (
         GDBUS_ENV
-        + "/bin/gdbus introspect --system --dest org.freedesktop.DBus "
+        + "/disk/bin/gdbus introspect --system --dest org.freedesktop.DBus "
         "--object-path /org/freedesktop/DBus\n"
     ),
     "gdbus-introspect-root.sh": (
         GDBUS_ENV
-        + "/bin/gdbus introspect --system --dest org.freedesktop.DBus "
-        "--object-path /\n"
+        + "/disk/bin/gdbus introspect --system --dest org.freedesktop.DBus "
+        "--object-path / --recurse\n"
     ),
     "gdbus-activate.sh": (
         GDBUS_ENV
-        + f"/bin/gdbus call --system --dest {SERVICE_NAME} "
+        + f"/disk/bin/gdbus call --system --dest {SERVICE_NAME} "
         f"--object-path {SERVICE_PATH} --method {SERVICE_IFACE}.Echo "
         "activated\n"
     ),
     "gdbus-props.sh": (
         GDBUS_ENV
-        + f"/bin/gdbus call --system --dest {SERVICE_NAME} "
+        + f"/disk/bin/gdbus call --system --dest {SERVICE_NAME} "
         f"--object-path {SERVICE_PATH} --method "
         "org.freedesktop.DBus.Properties.GetAll "
         f"{SERVICE_IFACE}\n"
     ),
     "gdbus-introspect-service.sh": (
         GDBUS_ENV
-        + f"/bin/gdbus introspect --system --dest {SERVICE_NAME} "
+        + f"/disk/bin/gdbus introspect --system --dest {SERVICE_NAME} "
         f"--object-path {SERVICE_PATH}\n"
     ),
     "gdbus-arg-filter.sh": (
         GDBUS_ENV
-        + f"/bin/gdbus call --system --dest {SERVICE_NAME} "
-        f"--object-path {SERVICE_PATH} --method {SERVICE_IFACE}.Emit "\
+        + f"/disk/bin/gdbus call --system --dest {SERVICE_NAME} "
+        f"--object-path {SERVICE_PATH} --method {SERVICE_IFACE}.Emit "
         "'alpha'\n"
+    ),
+    "gdbus-bump.sh": (
+        GDBUS_ENV
+        + f"/disk/bin/gdbus call --system --dest {SERVICE_NAME} "
+        f"--object-path {SERVICE_PATH} --method {SERVICE_IFACE}.Bump "
+        "'2.0'\n"
+    ),
+    "gdbus-props-after.sh": (
+        GDBUS_ENV
+        + f"/disk/bin/gdbus call --system --dest {SERVICE_NAME} "
+        f"--object-path {SERVICE_PATH} --method "
+        "org.freedesktop.DBus.Properties.Get "
+        f"{SERVICE_IFACE} Version\n"
     ),
     "gdbus-monitor.sh": (
         GDBUS_ENV
-        + f"/bin/gdbus monitor --system --dest {SERVICE_NAME} "
+        + f"/disk/bin/gdbus monitor --system --dest {SERVICE_NAME} "
         f"--object-path {SERVICE_PATH}\n"
     ),
     "gdbus-quit-service.sh": (
         GDBUS_ENV
-        + f"/bin/gdbus call --system --dest {SERVICE_NAME} "
+        + f"/disk/bin/gdbus call --system --dest {SERVICE_NAME} "
         f"--object-path {SERVICE_PATH} --method {SERVICE_IFACE}.Quit\n"
+    ),
+    "become-monitor.sh": (
+        "/disk/bin/dbus --address /run/dbus/system_bus_socket "
+        "monitor --become-monitor --count 1 --timeout 180 "
+        "--interface org.ferrum.GlibService --member Emitted\n"
     ),
     "gdbus-shutdown.sh": (
         GDBUS_ENV
-        + "/bin/dbus --address /run/dbus/system_bus_socket shutdown\n"
+        + "/disk/bin/dbus --address /run/dbus/system_bus_socket shutdown\n"
     ),
 }
 
@@ -421,12 +444,50 @@ def run(disk: str, timeout: int, keep: bool) -> None:
         need(mon, b"Monitoring signals", "gdbus monitor ready")
         out = run_cmd(s, "run /bin/sh /disk/scripts/gdbus-arg-filter.sh",
                       b"ferrum:/# ", timeout)
-        sig = s.serial.read_until(b"org.ferrum.GlibService.Emitted", 180)
+        sig = out
+        if b"org.ferrum.GlibService.Emitted" not in sig:
+            sig += s.serial.read_until(b"org.ferrum.GlibService.Emitted", 180)
         if b"org.ferrum.GlibService.Emitted" not in sig:
             sig += s.serial.read_until(b"org.ferrum.GlibService.Emitted", 120)
         need(sig, b"org.ferrum.GlibService.Emitted", "gdbus monitor signal")
         need(sig, b"('alpha',)", "signal arg0 body")
         print("  PASS gdbus monitor receives a signal (arg0 body)")
+
+        # A real PropertiesChanged with arg0 = the interface name, observed by
+        # the same gdbus monitor connection.
+        out = run_cmd(s, "run /bin/sh /disk/scripts/gdbus-bump.sh",
+                      b"ferrum:/# ", timeout)
+        need(out, b"GLIB-SERVICE-PROPCHANGED version=2.0",
+             "service emitted PropertiesChanged")
+        pc = out
+        if b"PropertiesChanged" not in pc:
+            pc += s.serial.read_until(b"PropertiesChanged", 180)
+        if b"PropertiesChanged" not in pc:
+            pc += s.serial.read_until(b"PropertiesChanged", 120)
+        need(pc, b"PropertiesChanged", "gdbus monitor PropertiesChanged")
+        need(pc, b"org.ferrum.GlibService", "PropertiesChanged interface arg0")
+        need(pc, b"'Version': <'2.0'>", "PropertiesChanged new value")
+        out = run_cmd(s, "run /bin/sh /disk/scripts/gdbus-props-after.sh",
+                      b"ferrum:/# ", timeout)
+        need(out, b"<'2.0'>", "Properties.Get after change")
+        print("  PASS PropertiesChanged delivered with arg0 filter")
+
+        # BecomeMonitor through the native CLI (a read-only eavesdrop view) while
+        # gdbus emits a signal from another connection.
+        s.serial.send("spawn /bin/sh /disk/scripts/become-monitor.sh")
+        bm = s.serial.read_until(b"DBUS-MONITOR-READY", 120)
+        if b"DBUS-MONITOR-READY" not in bm:
+            bm += s.serial.read_until(b"DBUS-MONITOR-READY", 120)
+        need(bm, b"DBUS-MONITOR-READY mode=monitor", "BecomeMonitor CLI ready")
+        out = run_cmd(s, "run /bin/sh /disk/scripts/gdbus-arg-filter.sh",
+                      b"ferrum:/# ", timeout)
+        bmsig = out
+        if b"DBUS-MONITOR-DONE" not in bmsig:
+            bmsig += s.serial.read_until(b"DBUS-MONITOR-DONE", 200)
+        if b"DBUS-MONITOR-DONE" not in bmsig:
+            bmsig += s.serial.read_until(b"DBUS-MONITOR-DONE", 120)
+        need(bmsig, b"member=Emitted", "BecomeMonitor saw a routed signal")
+        print("  PASS BecomeMonitor CLI relays a routed signal")
 
         # Clean quit through the service, then a clean broker shutdown.
         out = run_cmd(s, "run /bin/sh /disk/scripts/gdbus-quit-service.sh",
