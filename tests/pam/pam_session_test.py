@@ -177,11 +177,22 @@ def type_text(s, text: str) -> None:
 
 def greeter_rect(s, name: bytes, timeout: float = 60,
                  start: int = 0) -> tuple[int, int, int, int]:
+    """Field geometry published by the greeter.
+
+    Prefer a line printed after `start`, but the greeter keeps the same layout
+    across a failed-login repaint and does not always re-publish it, so fall
+    back to the most recent earlier line.  The coordinates are fixed by the
+    greeter's layout code, not by the attempt number.
+    """
     pattern = (rb"GREETER-" + name +
                rb" x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)")
     end = time.time() + timeout
     while time.time() < end:
-        m = re.search(pattern, all_text(s)[start:])
+        text = all_text(s)
+        m = re.search(pattern, text[start:])
+        if m:
+            return tuple(int(v) for v in m.groups())
+        m = re.search(pattern, text)
         if m:
             return tuple(int(v) for v in m.groups())
         time.sleep(0.1)
@@ -248,7 +259,9 @@ def c_client_phase(s, tag: str, transcript: bytearray) -> None:
               b"PAMTEST-RESULT", 300)
     transcript += out
     expect(out, b"PAMTEST-ACCT rc=0", 0, 10)
-    out = cmd(s, "run /disk/bin/pamtest acct-rhost pamaccess ferrum 10.9.9.7 console",
+    # `ferrum` is in the wheel group, so the earlier `+:@wheel:tty` line wins;
+    # use an account with no earlier match for the CIDR deny.
+    out = cmd(s, "run /disk/bin/pamtest acct-rhost pamaccess expired 10.9.9.7 console",
               b"PAMTEST-RESULT", 300)
     transcript += out
     expect(out, b"PAMTEST-ACCT rc=6", 0, 10)
@@ -280,7 +293,10 @@ def c_client_phase(s, tag: str, transcript: bytearray) -> None:
     transcript += out
     expect(out, b"PAMTEST-SESSION-OPEN rc=0", 0, 10)
     expect(out, b"PAMTEST-ENV PAM_MKHOMEDIR=1", 0, 10)
-    expect(out, b"PAMTEST-UMASK mode=770", 0, 10)
+    expect(out, b"PAMTEST-UMASK mode=640", 0, 10)
+    out = cmd(s, "run /bin/stat /home/newuser", b"ferrum:/# ", 120)
+    transcript += out
+    expect(out, b"mode=0o40770", 0, 10)
     out = cmd(s, "run /disk/bin/pamtest session-modules pamgroup ferrum",
               b"PAMTEST-RESULT", 600)
     transcript += out
@@ -395,9 +411,14 @@ def dm_phase(s, tag: str, transcript: bytearray) -> None:
     # typing again, then use the published field rectangles instead of
     # assuming which field kept focus.
     restart = len(s.serial.all)
-    u = greeter_rect(s, b"USERNAME", 300, restart)
-    p = greeter_rect(s, b"PASSWORD", 60, restart)
-    time.sleep(1.0)
+    # The greeter is respawned after a failed attempt.  Wait for the fresh
+    # process to announce GREETER-READY and take keyboard focus before typing;
+    # the field rectangles are stable across the restart.
+    expect(s, b"GREETER-READY", restart, 600)
+    expect(s, b"WAYLAND-INPUT keyboard-focus", restart, 300)
+    u = greeter_rect(s, b"USERNAME", 300)
+    p = greeter_rect(s, b"PASSWORD", 60)
+    time.sleep(1.5)
 
     start = len(s.serial.all)
     click(s, u[0] + u[2] // 2, u[1] + u[3] // 2)

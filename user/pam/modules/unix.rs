@@ -30,9 +30,11 @@ use crate::types::*;
 
 const MAX_PASSWORD: usize = 128;
 
-/// Root-only password history file, Debian `/etc/security/opasswd`-shaped:
-/// `user:hash1,hash2,...` one line per account.  It stores PHC hashes, never
-/// plaintext.
+/// Root-only password history file, `/etc/security/opasswd`-shaped but with
+/// **one PHC hash per line**: `user:hash`.  Debian packs several crypt(3)
+/// hashes into a comma-separated field, but an Argon2id PHC string itself
+/// contains commas (`$argon2id$v=19$m=31744,t=3,p=1$...`), so a comma list
+/// cannot hold one.  The file stores hashes only, never plaintext.
 const OPASSWD: &[u8] = b"/disk/etc/security/opasswd";
 const MAX_OPASSWD: usize = 16 * 1024;
 const MAX_HISTORY: usize = 32;
@@ -52,15 +54,12 @@ unsafe fn history_reused(user: &[u8], candidate: &[u8], work: &mut [u64]) -> boo
         if !eq(f.next().unwrap_or(b""), user) {
             continue;
         }
-        let list = f.next().unwrap_or(b"");
-        for hash in list.split(|&c| c == b',') {
-            if hash.is_empty() {
-                continue;
-            }
-            let state = verify_hash(candidate, hash, work);
-            if verify_ok(state) {
-                return true;
-            }
+        let hash = f.next().unwrap_or(b"");
+        if hash.is_empty() {
+            continue;
+        }
+        if verify_ok(verify_hash(candidate, hash, work)) {
+            return true;
         }
     }
     false
@@ -91,19 +90,39 @@ unsafe fn record_history(user: &[u8], hash: &[u8], remember: usize) {
         return;
     }
     let remember = remember.min(MAX_HISTORY);
+    if remember == 0 {
+        return;
+    }
     let mut buf = [0u8; MAX_OPASSWD];
     let n = read_file(OPASSWD, &mut buf).unwrap_or(0);
     let mut out = [0u8; MAX_OPASSWD];
     let mut o = 0usize;
-    let mut written = false;
+    let line_len = |h: &[u8]| user.len() + 1 + h.len() + 1;
+
+    // This account's new history comes first: the hash just replaced, then
+    // the retained older ones, capped at `remember`.
+    if o + line_len(hash) > out.len() {
+        return;
+    }
+    out[o..o + user.len()].copy_from_slice(user);
+    o += user.len();
+    out[o] = b':';
+    o += 1;
+    out[o..o + hash.len()].copy_from_slice(hash);
+    o += hash.len();
+    out[o] = b'\n';
+    o += 1;
+
+    let mut kept = 1usize;
     for line in buf[..n].split(|&c| c == b'\n') {
         if line.is_empty() {
             continue;
         }
         let mut f = line.split(|&c| c == b':');
         let name = f.next().unwrap_or(b"");
-        let list = f.next().unwrap_or(b"");
+        let old = f.next().unwrap_or(b"");
         if !eq(name, user) {
+            // Preserve other accounts verbatim.
             if o + line.len() + 1 > out.len() {
                 return;
             }
@@ -113,70 +132,20 @@ unsafe fn record_history(user: &[u8], hash: &[u8], remember: usize) {
             o += 1;
             continue;
         }
-        // Build this account's new list: the replaced hash, then the stored
-        // history, capped at `remember`.
-        let mut entry = [0u8; 48];
-        let el = user.len().min(entry.len() - 2);
-        entry[..el].copy_from_slice(&user[..el]);
-        let mut eo = el;
-        entry[eo] = b':';
-        eo += 1;
-        let mut kept = 0usize;
-        macro_rules! add {
-            ($piece:expr) => {{
-                let piece: &[u8] = $piece;
-                if eo + piece.len() + 1 > entry.len() {
-                    return;
-                }
-                if kept > 0 {
-                    entry[eo] = b',';
-                    eo += 1;
-                }
-                entry[eo..eo + piece.len()].copy_from_slice(piece);
-                eo += piece.len();
-                kept += 1;
-                true
-            }};
+        if kept >= remember || old.is_empty() || !safe_hash(old) {
+            continue;
         }
-        add!(hash);
-        for old in list.split(|&c| c == b',') {
-            if kept >= remember || old.is_empty() || !safe_hash(old) {
-                break;
-            }
-            add!(old);
-        }
-        if o + eo + 1 > out.len() {
+        if o + line.len() + 1 > out.len() {
             return;
         }
-        out[o..o + eo].copy_from_slice(&entry[..eo]);
-        o += eo;
+        out[o..o + line.len()].copy_from_slice(line);
+        o += line.len();
         out[o] = b'\n';
         o += 1;
-        written = true;
+        kept += 1;
     }
-    if !written && remember > 0 {
-        // No entry yet: append one.
-        let mut entry = [0u8; 64];
-        let el = user.len().min(entry.len() - 2);
-        entry[..el].copy_from_slice(&user[..el]);
-        let mut eo = el;
-        entry[eo] = b':';
-        eo += 1;
-        if eo + hash.len() + 1 > entry.len() {
-            return;
-        }
-        entry[eo..eo + hash.len()].copy_from_slice(hash);
-        eo += hash.len();
-        if o + eo + 1 > out.len() {
-            return;
-        }
-        out[o..o + eo].copy_from_slice(&entry[..eo]);
-        o += eo;
-        out[o] = b'\n';
-        o += 1;
-    }
-    if o == 0 {
-        return;
+    for b in buf.iter_mut() {
+        *b = 0;
     }
     let _ = mkdir(b"/disk/etc/security");
     let fd = open(OPASSWD, O_WRONLY | O_CREAT | O_TRUNC);
@@ -208,12 +177,13 @@ fn safe_user(user: &[u8]) -> bool {
             .all(|&c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-' || c == b'.')
 }
 
-/// A PHC string is printable and contains no separator/whitespace, so a
-/// malformed history file cannot inject another account's entry.
+/// A PHC string is printable and contains no line or field separator, so a
+/// malformed history file cannot inject another account's entry.  A comma is
+/// part of every Argon2id PHC string (`m=...,t=...,p=...`) and is allowed.
 fn safe_hash(hash: &[u8]) -> bool {
     !hash.is_empty()
         && hash.len() < phc::MAX_PHC_LEN
-        && hash.iter().all(|&c| (0x21..=0x7e).contains(&c) && c != b',' && c != b':')
+        && hash.iter().all(|&c| (0x21..=0x7e).contains(&c) && c != b':')
 }
 
 /// Verify a candidate plaintext against one PHC hash string.  History hashes
@@ -537,7 +507,6 @@ pub unsafe extern "C" fn pam_sm_unix_chauthtok(
     let Some(account) = lookup_account(user) else {
         return PAM_USER_UNKNOWN;
     };
-
     let Some((work, words, bytes)) = work_area() else {
         return PAM_BUF_ERR;
     };

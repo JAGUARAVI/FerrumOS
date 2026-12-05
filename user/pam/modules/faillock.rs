@@ -213,7 +213,17 @@ unsafe fn store(path: &[u8], user: &[u8], t: Tally) -> bool {
     rn == n && rbuf[..rn] == buf[..n]
 }
 
+/// Wall-clock seconds from the `clock_gettime` **syscall**.
+///
+/// The userland vDSO fast path republishes `real_ns_at_update` only on select
+/// syscalls; a long-lived process (or one spawned before a `sleep`) can read a
+/// stale extrapolation.  Lockout windows are a security decision, so this uses
+/// the authoritative trap.
 fn now_secs() -> u64 {
+    let mut ts = Timespec::zeroed();
+    if clock_gettime(CLOCK_REALTIME, &mut ts) == 0 && ts.tv_sec > 0 {
+        return ts.tv_sec as u64;
+    }
     clock_realtime_ns() / 1_000_000_000
 }
 

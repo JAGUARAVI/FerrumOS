@@ -162,7 +162,7 @@ def run_one(mode: str, work: str, keep: bool) -> tuple[bool, str, bytes]:
         # ---- pam_access -------------------------------------------------
         cases = [
             ("acct-rhost pamaccess ferrum 192.168.5.9 console", 0, "cidr allow"),
-            ("acct-rhost pamaccess ferrum 10.9.9.7 console", 6, "cidr deny"),
+            ("acct-rhost pamaccess expired 10.9.9.7 console", 6, "cidr deny"),
             ("acct-rhost pamaccess ferrum 127.0.0.1 console", 0, "loopback allow"),
             ("acct-rhost pamaccess blocked 192.168.5.9 console", 6, "account deny"),
             ("acct-rhost pamaccess blocked 8.8.8.8 tty1", 6, "ALL deny"),
@@ -208,7 +208,10 @@ def run_one(mode: str, work: str, keep: bool) -> tuple[bool, str, bytes]:
         transcript += out
         expect(out, b"PAMTEST-SESSION-OPEN rc=0", 0, 10)
         expect(out, b"PAMTEST-ENV PAM_MKHOMEDIR=1", 0, 10)
-        expect(out, b"PAMTEST-UMASK mode=770", 0, 10)
+        expect(out, b"PAMTEST-UMASK mode=640", 0, 10)
+        out = cmd(s, "run /bin/stat /home/newuser", b"ferrum:/# ", 120)
+        transcript += out
+        expect(out, b"mode=0o40770", 0, 10)
         out = cmd(s, "run /bin/stat /home/newuser 2>/dev/null || ls /home", b"ferrum:/# ", 120)
         transcript += out
         if b"newuser" not in out and b"/home" not in out:
@@ -220,6 +223,8 @@ def run_one(mode: str, work: str, keep: bool) -> tuple[bool, str, bytes]:
         print(f"  {tag}: PASS pam_mkhomedir home + skel", flush=True)
 
         # ---- pam_faillock unlock_time resets the tally ------------------
+        # The window is measured from the authoritative realtime clock, so a
+        # shell `sleep 21000` ms (unlock_time=20 s) must clear it.
         # pamlock has deny=2 unlock_time=20; two failures lock, a third
         # failure after expiry must count as the *first* of a new window, so
         # a second post-expiry failure locks again rather than a wrong-password
@@ -230,17 +235,17 @@ def run_one(mode: str, work: str, keep: bool) -> tuple[bool, str, bytes]:
         out = cmd(s, "run /disk/bin/pamtest bad pamlock ferrum wrong2", b"PAMTEST-RESULT", 900)
         transcript += out
         expect(out, b"PAMTEST-AUTH-DENIED code=11", 0, 10)
-        out = cmd(s, "sleep 21", b"ferrum:/# ", 60)
+        # The kernel monitor `sleep` takes milliseconds: 21 s = 21000.
+        out = cmd(s, "sleep 21000", b"ferrum:/# ", 300)
         out = cmd(s, "run /disk/bin/pamtest auth pamlock ferrum ferrum", b"PAMTEST-RESULT", 900)
         transcript += out
         expect(out, b"PAMTEST-AUTH-OK", 0, 10)
         print(f"  {tag}: PASS pam_faillock unlock_time reset", flush=True)
 
         # ---- pam_unix remember=N history -------------------------------
-        # A separate service with remember=2 so the test does not disturb the
-        # shared gdm-password loop.  Change to a fresh token, back to `ferrum`
-        # (allowed while the old one is only current), then to the fresh token
-        # again (must be rejected: it is in history).
+        # A separate service with remember=2.  Change to a fresh token, then
+        # straight back to `ferrum` (must be rejected: it is the retained
+        # history entry), then to a second fresh token that is accepted.
         out = cmd(s, "run /disk/bin/pamtest chauthtok pamhist ferrum ferrum Hist-Pass-77",
                   b"PAMTEST-RESULT", 1800)
         transcript += out
@@ -248,15 +253,24 @@ def run_one(mode: str, work: str, keep: bool) -> tuple[bool, str, bytes]:
         out = cmd(s, "run /disk/bin/pamtest chauthtok pamhist ferrum Hist-Pass-77 ferrum",
                   b"PAMTEST-RESULT", 1800)
         transcript += out
-        expect(out, b"PAMTEST-CHAUTHTOK-OK", 0, 10)
-        out = cmd(s, "run /disk/bin/pamtest chauthtok pamhist ferrum ferrum Hist-Pass-77",
-                  b"PAMTEST-RESULT", 1800)
-        transcript += out
         expect(out, b"PAMTEST-CHAUTHTOK rc=20", 0, 10)
         expect(out, b"used recently", 0, 10)
-        out = cmd(s, "run /disk/bin/pamtest auth pamhist ferrum ferrum", b"PAMTEST-RESULT", 900)
+        out = cmd(s, "run /disk/bin/pamtest chauthtok pamhist ferrum Hist-Pass-77 Other-Pass-99",
+                  b"PAMTEST-RESULT", 1800)
+        transcript += out
+        expect(out, b"PAMTEST-CHAUTHTOK-OK", 0, 10)
+        out = cmd(s, "run /disk/bin/pamtest auth pamhist ferrum Other-Pass-99", b"PAMTEST-RESULT", 900)
         transcript += out
         expect(out, b"PAMTEST-AUTH-OK", 0, 10)
+        # Restore the shared fixture password for the remaining cases.
+        out = cmd(s, "run /disk/bin/pamtest chauthtok pamhist ferrum Other-Pass-99 Restore-Pass-01",
+                  b"PAMTEST-RESULT", 1800)
+        transcript += out
+        expect(out, b"PAMTEST-CHAUTHTOK-OK", 0, 10)
+        out = cmd(s, "run /disk/bin/pamtest chauthtok pamtest ferrum Restore-Pass-01 ferrum",
+                  b"PAMTEST-RESULT", 1800)
+        transcript += out
+        expect(out, b"PAMTEST-CHAUTHTOK-OK", 0, 10)
         print(f"  {tag}: PASS pam_unix remember history", flush=True)
 
         # ---- pam_pwquality difok/maxrepeat -----------------------------

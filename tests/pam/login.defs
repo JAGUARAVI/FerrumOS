@@ -1,3 +1,5 @@
-# FerrumOS login defaults read by pam_umask (and the native tools).
+# FerrumOS login defaults read by pam_umask, pam_faildelay (and native tools).
 UMASK           022
 USERGROUPS_ENAB yes
+# Seconds of real delay after a failed pam_authenticate (pam_faildelay).
+FAIL_DELAY      1

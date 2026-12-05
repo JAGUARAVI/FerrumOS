@@ -322,9 +322,10 @@ def run(work: str, image: str, keep: bool) -> tuple[bool, str, bytes]:
         # supplementary groups and pam_mkhomedir creates the home.
         for command, rc, what in (
             ("acct-rhost pamaccess ferrum 192.168.5.9 console", 0, "cidr allow"),
-            # `ferrum` is in wheel, and access.conf deliberately allows
-            # `@wheel:tty` from any host, so the CIDR deny must be proven with
-            # an account that is not in wheel.  `expired` is such an account.
+            # Two non-wheel accounts: `expired` is allowed from an
+            # in-range host and denied by the 10.9.9.0/24 rule.  `ferrum`
+            # cannot prove the deny path because access.conf allows
+            # `@wheel:tty` first.
             ("acct-rhost pamaccess expired 192.168.5.9 console", 0,
              "cidr allow non-wheel"),
             ("acct-rhost pamaccess expired 10.9.9.7 console", 6, "cidr deny"),
@@ -339,11 +340,13 @@ def run(work: str, image: str, keep: bool) -> tuple[bool, str, bytes]:
                   b"PAMTEST-RESULT", 600)
         expect(out, b"PAMTEST-SESSION-OPEN rc=0", "pam_mkhomedir open")
         expect(out, b"PAMTEST-ENV PAM_MKHOMEDIR=1", "pam_mkhomedir marker")
-        # pam_mkhomedir's umask=0007 is applied to the process, and the
-        # client's umask probe creates a regular FILE (base 0666), so the
-        # expected mode is 0660.  The home DIRECTORY itself is 0770; 0770
-        # would be the answer for a 0777 base, not for this probe.
-        expect(out, b"PAMTEST-UMASK mode=660", "pam_mkhomedir umask")
+        # The probe file (base 0666) is created after the whole session
+        # stack, so pam_umask's 0027 wins: 0666 & ~0027 = 0640.  The home
+        # directory is created by pam_mkhomedir under its own umask=0007,
+        # so a 0777 base becomes 0770.
+        expect(out, b"PAMTEST-UMASK mode=640", "pam_umask 0027: 0666 & ~0027")
+        out = cmd("run /bin/stat /home/newuser", b"ferrum:/# ", 120)
+        expect(out, b"mode=0o40770", "pam_mkhomedir directory mode")
         out = cmd("cat /home/newuser/.profile", b"ferrum:/# ", 120)
         expect(out, b"FERRUM_SKEL=1", "pam_mkhomedir skel copy")
         out = cmd("run /disk/bin/pamtest session-modules pamgroup ferrum",
@@ -370,16 +373,29 @@ def run(work: str, image: str, keep: bool) -> tuple[bool, str, bytes]:
         expect(out, b"PAMTEST-AUTH-OK", "substack success")
         print("  PASS jump/done/reset/substack", flush=True)
 
-        # pam_unix remember=N: a token in history is rejected.
+        # pam_unix remember=2: the previous *and* current token are rejected.
+        # ferrum -> A succeeds (history gains ferrum); A -> ferrum is rejected
+        # (ferrum is retained); A -> C succeeds.
         out = cmd("run /disk/bin/pamtest chauthtok pamhist ferrum ferrum Hist-Pass-77",
                   b"PAMTEST-RESULT", 1800)
         expect(out, b"PAMTEST-CHAUTHTOK-OK", "history first change")
         out = cmd("run /disk/bin/pamtest chauthtok pamhist ferrum Hist-Pass-77 ferrum",
                   b"PAMTEST-RESULT", 1800)
-        expect(out, b"PAMTEST-CHAUTHTOK-OK", "history change back")
-        out = cmd("run /disk/bin/pamtest chauthtok pamhist ferrum ferrum Hist-Pass-77",
-                  b"PAMTEST-RESULT", 1800)
         expect(out, b"PAMTEST-CHAUTHTOK rc=20", "history reuse rejected")
+        out = cmd("run /disk/bin/pamtest chauthtok pamhist ferrum Hist-Pass-77 Other-Pass-99",
+                  b"PAMTEST-RESULT", 1800)
+        expect(out, b"PAMTEST-CHAUTHTOK-OK", "fresh token accepted")
+        out = cmd("run /disk/bin/pamtest auth pamhist ferrum Other-Pass-99",
+                  b"PAMTEST-RESULT", 900)
+        expect(out, b"PAMTEST-AUTH-OK", "new history token works")
+        # Restore the shared fixture password: the history service shares the
+        # `ferrum` account with every later case in this boot.
+        out = cmd("run /disk/bin/pamtest chauthtok pamhist ferrum Other-Pass-99 Restore-Pass-01",
+                  b"PAMTEST-RESULT", 1800)
+        expect(out, b"PAMTEST-CHAUTHTOK-OK", "restore step")
+        out = cmd("run /disk/bin/pamtest chauthtok pamtest ferrum Restore-Pass-01 ferrum",
+                  b"PAMTEST-RESULT", 1800)
+        expect(out, b"PAMTEST-CHAUTHTOK-OK", "restore to ferrum")
         print("  PASS pam_unix remember history", flush=True)
 
         # A live session is visible through logind while it is open.
@@ -421,7 +437,8 @@ def run(work: str, image: str, keep: bool) -> tuple[bool, str, bytes]:
         out = cmd("run /disk/bin/pamtest bad pamlock ferrum ferrum",
                   b"PAMTEST-RESULT", 900)
         expect(out, b"PAMTEST-AUTH-DENIED code=11", "locked account rejects correct")
-        out = cmd("sleep 21", b"ferrum:/# ", 60)
+        # The kernel monitor `sleep` takes milliseconds: 21 s = 21000.
+        out = cmd("sleep 21000", b"ferrum:/# ", 300)
         out = cmd("run /disk/bin/pamtest auth pamlock ferrum ferrum",
                   b"PAMTEST-RESULT", 900)
         expect(out, b"PAMTEST-AUTH-OK", "lockout expires")

@@ -29,6 +29,11 @@ KERNEL_DIR   := kernel
 KERNEL_ELF   := $(KERNEL_DIR)/target/x86_64-unknown-none/release/ferrum-kernel
 KERNEL_BIN   := $(BUILD)/kernel.bin
 INITRD       := $(BUILD)/initrd.img
+# The kernel embeds build/initrd.img.  Its recipe is content-addressed so a
+# byte-identical rebuild does not relink the kernel: mkinitrd rewrites the
+# image only when the bytes differ, and this stamp records the hash the
+# kernel was last built from.
+INITRD_STAMP := $(BUILD)/.initrd-stamp
 STAGE1       := $(BUILD)/stage1.bin
 STAGE2       := $(BUILD)/stage2.bin
 UEFI_LOADER  := boot/uefi/BOOTX64.EFI
@@ -136,7 +141,7 @@ AUTH_ETC_FILES := $(AUTH_ETC)/etc/passwd $(AUTH_ETC)/etc/group \
                   $(AUTH_ETC)/etc/environment $(AUTH_ETC)/etc/motd \
                   $(AUTH_ETC)/etc/security/access.conf \
                   $(AUTH_ETC)/etc/security/time.conf \
-                  $(AUTH_ETC)/etc/security/group.conf \
+                  $(AUTH_ETC)/etc/security/group.conf $(AUTH_ETC)/etc/skel/.profile \
                   $(AUTH_ETC)/etc/pam.d/pamaccess $(AUTH_ETC)/etc/pam.d/pamtime \
                   $(AUTH_ETC)/etc/pam.d/pamgroup $(AUTH_ETC)/etc/pam.d/pamhomedir \
                   $(AUTH_ETC)/etc/pam.d/pamdelay $(AUTH_ETC)/etc/pam.d/pamknown \
@@ -159,7 +164,7 @@ USER_SRCS   := $(wildcard user/programs/*.rs) $(wildcard user/programs/pkg_impl/
                $(wildcard system/dbus-1/services/*.service) \
                $(wildcard user/native_ld/*.rs) $(wildcard user/native_ld/*.ld) \
                user/native_ld/build.sh \
-               user/build.sh user/validate.sh user/user.ld tools/mkinitrd.py
+               user/build.sh user/validate.sh user/user.ld
 KERNEL_SRCS := $(wildcard $(KERNEL_DIR)/src/*) \
                $(wildcard $(KERNEL_DIR)/src/ffs2_rw/*) \
                $(wildcard $(KERNEL_DIR)/src/linux_abi/*) \
@@ -296,7 +301,14 @@ $(LINUX_FIXTURE): compat/linux_hello.S compat/linux_hello.ld compat/build-fixtur
 	@mkdir -p compat/artifacts
 	@sh compat/build-fixture.sh >/dev/null
 
-$(KERNEL_BIN): $(INITRD) $(KERNEL_SRCS) $(LINUX_FIXTURE)
+# The stamp changes only when the initrd *bytes* change.  It must not be
+# touched on an identical rebuild: the kernel target compares its mtime, and
+# a touch would force a relink for an unchanged image.
+$(INITRD_STAMP): $(INITRD)
+	@sha256sum $(INITRD) | cut -d' ' -f1 > $@.tmp
+	@if cmp -s $@.tmp $@; then rm -f $@.tmp; else mv $@.tmp $@; fi
+
+$(KERNEL_BIN): $(INITRD_STAMP) $(KERNEL_SRCS) $(LINUX_FIXTURE)
 	@mkdir -p $(BUILD)
 	@echo "[3/7] kernel"
 	@set -eu; cd $(KERNEL_DIR) && cargo build --release
@@ -2357,7 +2369,7 @@ screenshot: $(BIOS_IMG)
 
 clean:
 	@set -eu; \
-	rm -f "$(KERNEL_BIN)" "$(INITRD)" "$(STAGE1)" "$(STAGE2)" "$(ESP_IMG)" \
+	rm -f "$(KERNEL_BIN)" "$(INITRD)" "$(INITRD_STAMP)" "$(STAGE1)" "$(STAGE2)" "$(ESP_IMG)" \
 	      "$(BIOS_IMG)" "$(UEFI_IMG)" "$(FFS2_IMG)" "$(FFS2_TOOLS_STAMP)" "$(BOOT_STAMP)" "$(BUILD)/"*.tmp; \
 	rm -rf "$(BUILD)/user" boot/uefi/obj; \
 	rm -f "$(UEFI_LOADER)"; \

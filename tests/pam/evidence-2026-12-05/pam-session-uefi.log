@@ -1,0 +1,1095 @@
+[2J[01;01H[=3h[2J[01;01H[2J[01;01H[=3h[2J[01;01H[2J[01;01H[=3h[2J[01;01HBdsDxe: loading Boot0001 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
+BdsDxe: starting Boot0001 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
+
+FERRUM-UEFI: FerrumOS UEFI loader
+FERRUM-UEFI: kernel.bin size 11586888 bytes
+FERRUM-UEFI: 64 MiB window busy, claiming free runs
+FERRUM-UEFI: firmware owns part of 0x1000000..0x5000000, staging at 0x000000005d4d6000
+FERRUM-UEFI: loaded kernel at 0x0000000001000000
+FERRUM-UEFI: no 32bpp GOP mode, fb_present=0
+FERRUM-UEFI: trampoline 49 bytes at 0x0000000000030000
+FERRUM-UEFI: rsdp 0x000000005fb7e014
+FERRUM-UEFI: bootinfo at 0x0000000000007000 magic 0x534f4d5552524546
+FERRUM-UEFI: memory map 37 entries
+
+FerrumOS kernel 0.1 (monolithic Rust)
+handoff @ 0x7000  loader=UEFI  fb=0x0x0 @ 0x0  rsdp=0x5fb7e014
+  e820 base=0x0000000000 len=0x0000007000 type=1
+  e820 base=0x0000007000 len=0x0000002000 type=2
+  e820 base=0x0000009000 len=0x0000027000 type=1
+  e820 base=0x0000030000 len=0x0000001000 type=2
+  e820 base=0x0000031000 len=0x000000f000 type=1
+  e820 base=0x0000040000 len=0x0000008000 type=2
+  e820 base=0x0000048000 len=0x0000047000 type=1
+  e820 base=0x000008f000 len=0x0000002000 type=2
+  e820 base=0x0000091000 len=0x000000f000 type=1
+  e820 base=0x0000100000 len=0x0000700000 type=1
+  e820 base=0x0000800000 len=0x0000008000 type=4
+  e820 base=0x0000808000 len=0x0000003000 type=1
+  e820 base=0x000080b000 len=0x0000001000 type=4
+  e820 base=0x000080c000 len=0x0000004000 type=1
+  e820 base=0x0000810000 len=0x00000f0000 type=4
+  e820 base=0x0000900000 len=0x0004700000 type=2
+  e820 base=0x0005000000 len=0x0056f75000 type=1
+  e820 base=0x005bf75000 len=0x0000020000 type=2
+  e820 base=0x005bf95000 len=0x0001541000 type=1
+  e820 base=0x005d4d6000 len=0x0001470000 type=2
+  e820 base=0x005e946000 len=0x0000003000 type=1
+  e820 base=0x005e949000 len=0x000020a000 type=2
+  e820 base=0x005eb53000 len=0x0000004000 type=1
+  e820 base=0x005eb57000 len=0x0000015000 type=2
+  e820 base=0x005eb6c000 len=0x0000002000 type=1
+  e820 base=0x005eb6e000 len=0x0000006000 type=2
+  e820 base=0x005eb74000 len=0x0000002000 type=1
+  e820 base=0x005eb76000 len=0x0000ff7000 type=2
+  e820 base=0x005fb6d000 len=0x0000012000 type=3
+  e820 base=0x005fb7f000 len=0x0000080000 type=4
+  e820 base=0x005fbff000 len=0x0000201000 type=2
+  e820 base=0x005fe00000 len=0x0000077000 type=1
+  e820 base=0x005fe77000 len=0x0000101000 type=2
+  e820 base=0x005ff78000 len=0x0000088000 type=4
+  e820 base=0x00e0000000 len=0x0010000000 type=2
+  e820 base=0x00ffc00000 len=0x0000400000 type=2
+  e820 base=0xfd00000000 len=0x0300000000 type=2
+  physical memory: 1420 MiB usable in 37 entries
+  cpu: AuthenticAMD QEMU TCG CPU version 2.5+
+  features: nx=true smep=true smap=true apic=true invtsc=false pcid=false invpcid=false xsave=true avx=true pku=true
+  paging: low identity map 0..8 GiB, pml4=0x1e43000
+  modules: 16 MiB arena at 0x0006000000 (text RX, data RW+NX)
+secretmem: 8 MiB pool at 0x7000000, removed from the direct map
+frame: dense DB 392823 frames x 16 B = 6140 KiB @ 0x5800000 (no hash cap, no global lock)
+frame: selftest ok
+  paging: identity map up to 64 GiB (1 GiB pages above 8 GiB), bitmap 47 KiB @ 0x5000000
+  pmm: 1420 MiB usable, 1385 MiB free (0 MiB above 8 GiB), cap 65536 MiB
+FerrumOS 0.1  monolithic x86_64 Rust kernel
+  boot: UEFI   display: VGA text   cpu: QEMU TCG CPU version 2.5+
+  memory: 1420 MiB usable, 1385 MiB free (0 MiB >8 GiB), 5240 KiB reserved, cap 65536 MiB
+  paging: 64 GiB identity map (1 GiB pages above 8 GiB), NX=true SMEP=true
+  heap: bitmap pages + slab caches, stress=true (1607 allocs, 0 KiB live)
+  virtio-input: absolute tablet ready (0:1:0)
+  timer: 1000 Hz PIT, TSC 23.120 GHz
+  usb: no xHCI controller
+  virtio-gpu: KMS card0 1280x800 scanout=on (0:2:0) features=0x0000010130000002 virgl=off capset=0
+  virtio-gpu: renderD128 GEM/PRIME/syncobj (1280x800)
+  console: text on virtio-gpu scanout 1280x800 (no linear framebuffer)
+pagecache: capacity 45466 pages = 181864 KiB (RAM 1420 MiB / 8, slots 65536)
+  vfs: initrd mounted, 172 nodes, /tmp writable
+  initrd: 12912120 bytes from 4460330 embedded (LZ4, crc32c 0x9d5ff162)
+  acpi: 1 logical CPUs detected, S5 poweroff 0/0
+smp: 1 CPUs, BSP id 0, LAPIC 0xfee00000
+smp:   madt cpu0 apic id 0 enabled
+smp:   madt ioapic0 id 0 addr 0xfec00000 gsi base 0
+smp:   madt iso0 bus 0 irq 0 -> gsi 2 flags 0x0000 (active-high,edge)
+smp:   madt iso1 bus 0 irq 5 -> gsi 5 flags 0x000d (active-high,level)
+smp:   madt iso2 bus 0 irq 9 -> gsi 9 flags 0x000d (active-high,level)
+smp:   madt iso3 bus 0 irq 10 -> gsi 10 flags 0x000d (active-high,level)
+smp:   madt iso4 bus 0 irq 11 -> gsi 11 flags 0x000d (active-high,level)
+irq: IOAPIC0 id 0 at 0xfec00000 ver 0x170020, 24 entries masked
+irq: IOAPIC0 irq1 -> gsi1 vec 0x21 active-high edge (PIC masked)
+irq: IOAPIC0 irq4 -> gsi4 vec 0x24 active-high edge (PIC masked)
+irq: IOAPIC0 irq12 -> gsi12 vec 0x2c active-high edge (PIC masked)
+  irq: legacy IOAPIC routing on, PIT on PIC/ExtINT (3 IOAPIC route(s), MSI vectors 0x60-0x7f)
+  net: no usable PCI NIC (no supported PCI NIC) - networking disabled
+  nvme: no NVMe controller found - NVMe storage disabled
+  ahci: 8086:2922 at PCI 00:1f.2 ABAR=0x80000000 version 1.0 ports=6 PI=0x3f slots=32 64-bit DMA
+  ahci: port 0: QEMU HARDDISK serial=QM00001 1048576 sectors x 512 B (512 MiB), LBA48
+  disk: FerrumFS2 mounted at /disk (384 MiB, 92957 blocks free)
+  esp: FAT32 mount failed (Corrupt)
+  vfs: persistent FFS2 attached at /disk
+  scheduler: O(1) global bitmap queues, 1 CPU(s) online, preemptive, PCID=off, lazy FPU=on
+boot complete in 908 ms
+
+
+Welcome to the FerrumOS shell.
+Try help, run /bin/hello, bench, or selftest.
+
+ferrum:/# spawn /disk/bin/dbusd --address /run/dbus/system_bus_socket --max-clients 16
+spawn: pid 2
+ferrum:/# DBUSD-POLICY type=system rules=14 default_allow=0 service_dirs=3
+DBUSD-SERVICE name=org.freedesktop.UPower exec=/bin/upowerd source=/usr/share/dbus-1/services/upower.service
+DBUSD-SERVICE name=org.freedesktop.portal.Desktop exec=/bin/portald source=/usr/share/dbus-1/services/portal-desktop.service
+DBUSD-SERVICE name=org.freedesktop.PolicyKit1 exec=/bin/polkitd source=/usr/share/dbus-1/services/policykit1.service
+DBUSD-SERVICE name=org.freedesktop.login1 exec=/bin/logind source=/usr/share/dbus-1/services/org.freedesktop.login1.service
+DBUSD-SERVICE name=org.ferrum.Settings1 exec=/bin/settingsd source=/usr/share/dbus-1/services/org.ferrum.Settings1.service
+DBUSD-SERVICE name=org.ferrum.Network1 exec=/bin/netstatus source=/usr/share/dbus-1/services/org.ferrum.Network1.service
+DBUSD-SERVICE name=org.freedesktop.Notifications exec=/bin/notifyd source=/usr/share/dbus-1/services/notify.service
+DBUSD-SERVICE name=org.freedesktop.NetworkManager exec=/bin/netmanagerd source=/usr/share/dbus-1/services/network-manager.service
+DBUSD-SERVICE name=org.freedesktop.ColorManager exec=/bin/colord source=/usr/share/dbus-1/services/colord.service
+DBUSD-SERVICE name=org.freedesktop.Accounts exec=/bin/accountsd source=/usr/share/dbus-1/services/accounts.service
+DBUSD-READY address=/run/dbus/system_bus_socket max_clients=16 machine_id=0123456789abcdef0123456789abcdef pid=2 bus=system
+spawn /bin/logind --address /run/dbus/system_bus_socket
+spawn: pid 3
+ferrum:/# DBUSD-ACCEPT client=1 slot=0
+DBUSD-AUTH client=0 uid=0 unix_fd=1
+DBUSD-HELLO unique=:1.0
+DBUSD-NAME request=org.freedesktop.login1 owner=:1.0 reply=1
+LOGIND-READY name=org.freedesktop.login1 unique=:1.0 pid=3 sessions_max=8 inhibitors_max=8 allow_power=0
+run /bin/loginctl --address /run/dbus/system_bus_socket list-sessions
+run: pid 4 started
+DBUSD-ACCEPT client=2 slot=1
+DBUSD-AUTH client=1 uid=0 unix_fd=1
+DBUSD-HELLO unique=:1.1
+LOGINCTL-SESSIONS count=0
+run: pid 4 exited (0)
+ferrum:/# DBUSD-DISCONNECT unique=:1.1 reason=peer closed
+run /disk/bin/pamtest abi pamtest ferrum
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=729 maps=44 map_bytes=847872 binding=eager loader_cycles=3798819654 tsc_hz=23120166080
+PAMTEST-START mode=abi service=pamtest user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamtest
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-ABI-BEGIN
+PAMTEST-ABI get-authtok rc=29
+PAMTEST-ABI set-oldauthtok rc=29
+PAMTEST-ABI set-conv-null rc=6
+PAMTEST-ABI get-invalid rc=29
+PAMTEST-ABI set-tty rc=0
+PAMTEST-ABI get-tty rc=0 value=tty-abi
+PAMTEST-ABI putenv rc=0 value=one
+PAMTEST-ABI putenv-unset rc=0 value=(null)
+PAMTEST-ABI getenvlist-alloc=null
+PAMTEST-ABI native-env-count=1
+PAMTEST-ABI strerror=Authentication failure
+PAMTEST-ABI set-service rc=0 value=pamtest
+PAMTEST-ABI-END
+PAMTEST-END rc=0
+PAMTEST-RESULT PASS
+run: pid 4 exited (0)
+ferrum:/# run /disk/bin/pamtest bad gdm-password ferrum wrong
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=729 maps=44 map_bytes=847872 binding=eager loader_cycles=608345066 tsc_hz=23120166080
+PAMTEST-START mode=bad service=gdm-password user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=gdm-password
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-GET-USER rc=0 user=ferrum
+PAM-MSG-ERROR Authentication failure
+PAMTEST-AUTH rc=7 str=Authentication failure
+PAMTEST-AUTH-DENIED code=7
+PAMTEST-END rc=0
+PAMTEST-RESULT PASS
+run: pid 4 exited (0)
+ferrum:/# run /disk/bin/pamtest auth gdm-password ferrum ferrum
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=729 maps=44 map_bytes=847872 binding=eager loader_cycles=376843748 tsc_hz=23120166080
+PAMTEST-START mode=auth service=gdm-password user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=gdm-password
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-GET-USER rc=0 user=ferrum
+PAMTEST-AUTH rc=0 str=Success
+PAMTEST-ACCT rc=0
+PAMTEST-SETCRED rc=0
+PAMTEST-SETCRED-DELETE rc=0
+PAMTEST-AUTH-OK user=ferrum service=gdm-password
+PAMTEST-END rc=0
+PAMTEST-RESULT PASS
+run: pid 4 exited (0)
+ferrum:/# run /disk/bin/pamtest acct-rhost pamaccess ferrum 192.168.5.9 console
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=729 maps=44 map_bytes=847872 binding=eager loader_cycles=174004534 tsc_hz=23120166080
+PAMTEST-START mode=acct-rhost service=pamaccess user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamaccess
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-ITEM tty rc=0 value=console
+PAMTEST-ACCT rc=0 str=Success
+PAMTEST-END rc=0
+PAMTEST-RESULT PASS
+run: pid 4 exited (0)
+ferrum:/# run /disk/bin/pamtest acct-rhost pamaccess expired 10.9.9.7 console
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=729 maps=44 map_bytes=847872 binding=eager loader_cycles=256384808 tsc_hz=23120166080
+PAMTEST-START mode=acct-rhost service=pamaccess user=expired
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamaccess
+PAMTEST-ITEM user rc=0 value=expired
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-ITEM tty rc=0 value=console
+PAM-MSG-ERROR Access denied 10.9.9.7
+PAMTEST-ACCT rc=6 str=Permission denied
+PAMTEST-END rc=0
+PAMTEST-RESULT FAIL
+run: pid 4 exited (1)
+ferrum:/# run /disk/bin/pamtest acct-rhost pamaccess blocked 192.168.5.9 console
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=729 maps=44 map_bytes=847872 binding=eager loader_cycles=588657868 tsc_hz=23120166080
+PAMTEST-START mode=acct-rhost service=pamaccess user=blocked
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamaccess
+PAMTEST-ITEM user rc=0 value=blocked
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-ITEM tty rc=0 value=console
+PAM-MSG-ERROR Access denied 192.168.5.9
+PAMTEST-ACCT rc=6 str=Permission denied
+PAMTEST-END rc=0
+PAMTEST-RESULT FAIL
+run: pid 4 exited (1)
+ferrum:/# run /disk/bin/pamtest acct-rhost pamaccess blocked 8.8.8.8 tty1
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=729 maps=44 map_bytes=847872 binding=eager loader_cycles=979083566 tsc_hz=23120166080
+PAMTEST-START mode=acct-rhost service=pamaccess user=blocked
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamaccess
+PAMTEST-ITEM user rc=0 value=blocked
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=tty1
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-ITEM tty rc=0 value=tty1
+PAM-MSG-ERROR Access denied 8.8.8.8
+PAMTEST-ACCT rc=6 str=Permission denied
+PAMTEST-END rc=0
+PAMTEST-RESULT FAIL
+run: pid 4 exited (1)
+ferrum:/# run /disk/bin/pamtest acct-rhost pamtime ferrum 127.0.0.1 console
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=729 maps=44 map_bytes=847872 binding=eager loader_cycles=170981318 tsc_hz=23120166080
+PAMTEST-START mode=acct-rhost service=pamtime user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamtime
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-ITEM tty rc=0 value=console
+PAMTEST-ACCT rc=0 str=Success
+PAMTEST-END rc=0
+PAMTEST-RESULT PASS
+run: pid 4 exited (0)
+ferrum:/# run /disk/bin/pamtest acct-rhost pamtime blocked 127.0.0.1 console
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=729 maps=44 map_bytes=847872 binding=eager loader_cycles=40136354 tsc_hz=23120166080
+PAMTEST-START mode=acct-rhost service=pamtime user=blocked
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamtime
+PAMTEST-ITEM user rc=0 value=blocked
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-ITEM tty rc=0 value=console
+PAM-MSG-ERROR Access denied by time policy
+PAMTEST-ACCT rc=6 str=Permission denied
+PAMTEST-END rc=0
+PAMTEST-RESULT FAIL
+run: pid 4 exited (1)
+ferrum:/# rm -rf /home/newuser
+rm: NotFound
+ferrum:/# run /disk/bin/pamtest session-modules pamhomedir newuser
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=729 maps=44 map_bytes=847872 binding=eager loader_cycles=48548008 tsc_hz=23120166080
+PAMTEST-START mode=session-modules service=pamhomedir user=newuser
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamhomedir
+PAMTEST-ITEM user rc=0 value=newuser
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-SESSION-OPEN rc=0
+PAMTEST-ENV PAM_MKHOMEDIR=1
+PAMTEST-ENV PAM_UMASK=0027
+PAMTEST-UMASK mode=640
+PAMTEST-GROUPS uid=0 count=0 list=
+PAMTEST-SESSION-CLOSE rc=0
+PAMTEST-END rc=0
+PAMTEST-RESULT PASS
+run: pid 4 exited (0)
+ferrum:/# run /bin/stat /home/newuser
+run: pid 4 started
+stat: /home/newuser type=directory mode=0o40770 uid=1004 gid=1004 nlink=1 size=0 blocks=0 mtime=1796476566 ino=226
+run: pid 4 exited (0)
+ferrum:/# run /disk/bin/pamtest session-modules pamgroup ferrum
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=729 maps=44 map_bytes=847872 binding=eager loader_cycles=392777834 tsc_hz=23120166080
+PAMTEST-START mode=session-modules service=pamgroup user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamgroup
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-SESSION-OPEN rc=0
+PAMTEST-ENV PAM_GROUP_ADDED=25,29
+PAMTEST-ENV PAM_UMASK=0027
+PAMTEST-UMASK mode=640
+PAMTEST-GROUPS uid=0 count=5 list=1000,10,29,1005,25
+PAMTEST-SESSION-CLOSE rc=0
+PAMTEST-END rc=0
+PAMTEST-RESULT PASS
+run: pid 4 exited (0)
+ferrum:/# run /disk/bin/pamtest bad pamdelay ferrum wrong
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=729 maps=44 map_bytes=847872 binding=eager loader_cycles=395053354 tsc_hz=23120166080
+PAMTEST-START mode=bad service=pamdelay user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamdelay
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-GET-USER rc=0 user=ferrum
+PAM-MSG-ERROR Authentication failure
+PAMTEST-AUTH rc=7 str=Authentication failure
+PAMTEST-AUTH-DENIED code=7
+PAMTEST-END rc=0
+PAMTEST-RESULT PASS
+run: pid 4 exited (0)
+ferrum:/# rm /tmp/pam-release 2>/dev/null
+rm: NotFound
+ferrum:/# spawn /disk/bin/pamtest session-hold gdm-password ferrum ferrum
+spawn: pid 4
+ferrum:/# NATIVEDYN-LD ok objs=23 libs=22 relocs=729 maps=44 map_bytes=847872 binding=eager loader_cycles=204947602 tsc_hz=23120166080
+PAMTEST-START mode=session-hold service=gdm-password user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=gdm-password
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-GET-USER rc=0 user=ferrum
+PAMTEST-AUTH rc=0 str=Success
+PAMTEST-ACCT rc=0
+PAMTEST-SETCRED rc=0
+DBUSD-ACCEPT client=3 slot=1
+DBUSD-AUTH client=1 uid=0 unix_fd=0
+DBUSD-HELLO unique=:1.2
+LOGIND-SESSION-NEW id=1 uid=1000 pid=4 seat=seat0 type=unspecified
+DBUSD-DISCONNECT unique=:1.2 reason=peer closed
+PAM-MSG-INFO Welcome to FerrumOS.
+
+This message is presented by pam_motd from /etc/motd.
+
+PAM-MSG-INFO You have mail.
+PAM-MSG-INFO umask 0022
+PAMTEST-SESSION-OPEN rc=0
+PAMTEST-ENV XDG_SESSION_ID=1
+PAMTEST-ENV XDG_SESSION_TYPE=unspecified
+PAMTEST-ENV XDG_SEAT=seat0
+PAMTEST-ENV XDG_RUNTIME_DIR=/tmp/run-user-1000
+PAMTEST-ENV PAM_LOGINUID=1
+PAMTEST-ENV PAM_LASTLOG_TIME=19900
+PAMTEST-ENV PAM_LASTLOG_LINE=console
+PAMTEST-ENV PAM_UMASK=0022
+PAMTEST-ENV MAIL=/disk/var/mail/ferrum
+PAMTEST-ENV LANG=C.UTF-8
+PAMTEST-ENV PATH=/bin:/disk/bin
+PAMTEST-ENV FERRUM_PAM_ENV=1
+PAMTEST-ENV PAM_KEYINIT=unavailable
+PAMTEST-ENV PAM_GNOME_KEYRING=unavailable
+PAMTEST-ENV XDG_SESSION_PATH=/org/freedesktop/login1/session/1
+PAMTEST-ENV PAM_SYSTEMD_LOGIND=1
+PAMTEST-ENV PAM_SYSTEMD_KERNEL=1
+PAMTEST-ENV PAM_LIMITS_NOFILE=2048
+PAMTEST-ENV PAM_LIMITS_NOFILE_HARD=8192
+PAMTEST-ENV PAM_LIMITS_ENFORCE=0
+PAMTEST-UMASK mode=644
+PAMTEST-HOLD-READY
+run /bin/loginctl --address /run/dbus/system_bus_socket list-sessions
+run: pid 5 started
+DBUSD-ACCEPT client=4 slot=1
+DBUSD-AUTH client=1 uid=0 unix_fd=1
+DBUSD-HELLO unique=:1.3
+SESSION id=1 uid=1000 user=ferrum seat=seat0 path=/org/freedesktop/login1/session/1
+LOGINCTL-SESSIONS count=1
+run: pid 5 exited (0)
+ferrum:/# DBUSD-DISCONNECT unique=:1.3 reason=peer closed
+run /bin/loginctl --address /run/dbus/system_bus_socket session-status 1
+run: pid 5 started
+DBUSD-ACCEPT client=5 slot=1
+DBUSD-AUTH client=1 uid=0 unix_fd=1
+DBUSD-HELLO unique=:1.4
+SESSION id=1 uid=1000 name=ferrum seat=seat0 active=true state=active locked=false leader=4 type=unspecified class=user
+LOGINCTL-SESSION id=1 path=/org/freedesktop/login1/session/1 service=gdm-password tty=set display=- remote=false
+run: pid 5 exited (0)
+ferrum:/# DBUSD-DISCONNECT unique=:1.4 reason=peer closed
+run /bin/loginctl --address /run/dbus/system_bus_socket list-sessions
+run: pid 5 started
+DBUSD-ACCEPT client=7 slot=1
+DBUSD-AUTH client=1 uid=0 unix_fd=1
+DBUSD-HELLO unique=:1.6
+LOGINCTL-SESSIONS count=0
+run: pid 5 exited (0)
+ferrum:/# DBUSD-DISCONNECT unique=:1.6 reason=peer closed
+run /disk/bin/pamtest chauthtok gdm-password ferrum ferrum abc
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=729 maps=44 map_bytes=847872 binding=eager loader_cycles=1423751600 tsc_hz=23120166080
+PAMTEST-START mode=chauthtok service=gdm-password user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=gdm-password
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAM-MSG-ERROR Password quality check failed: too short
+PAMTEST-CHAUTHTOK rc=20 str=Authentication token error
+PAMTEST-END rc=0
+PAMTEST-RESULT FAIL
+run: pid 4 exited (1)
+ferrum:/# run /disk/bin/pamtest chauthtok gdm-password ferrum ferrum newpass9
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=729 maps=44 map_bytes=847872 binding=eager loader_cycles=215601598 tsc_hz=23120166080
+PAMTEST-START mode=chauthtok service=gdm-password user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=gdm-password
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-CHAUTHTOK rc=0 str=Success
+PAMTEST-CHAUTHTOK-OK user=ferrum
+PAMTEST-END rc=0
+PAMTEST-RESULT PASS
+run: pid 4 exited (0)
+ferrum:/# run /disk/bin/pamtest auth gdm-password ferrum newpass9
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=729 maps=44 map_bytes=847872 binding=eager loader_cycles=919996444 tsc_hz=23120166080
+PAMTEST-START mode=auth service=gdm-password user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=gdm-password
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-GET-USER rc=0 user=ferrum
+PAMTEST-AUTH rc=0 str=Success
+PAMTEST-ACCT rc=0
+PAMTEST-SETCRED rc=0
+PAMTEST-SETCRED-DELETE rc=0
+PAMTEST-AUTH-OK user=ferrum service=gdm-password
+PAMTEST-END rc=0
+PAMTEST-RESULT PASS
+run: pid 4 exited (0)
+ferrum:/# run /disk/bin/pamtest bad gdm-password ferrum ferrum
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=729 maps=44 map_bytes=847872 binding=eager loader_cycles=397066814 tsc_hz=23120166080
+PAMTEST-START mode=bad service=gdm-password user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=gdm-password
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-GET-USER rc=0 user=ferrum
+PAM-MSG-ERROR Authentication failure
+PAMTEST-AUTH rc=7 str=Authentication failure
+PAMTEST-AUTH-DENIED code=7
+PAMTEST-END rc=0
+PAMTEST-RESULT PASS
+run: pid 4 exited (0)
+ferrum:/# run /disk/bin/pamtest chauthtok gdm-password ferrum newpass9 oldpass9
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=729 maps=44 map_bytes=847872 binding=eager loader_cycles=622492168 tsc_hz=23120166080
+PAMTEST-START mode=chauthtok service=gdm-password user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=gdm-password
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-CHAUTHTOK rc=0 str=Success
+PAMTEST-CHAUTHTOK-OK user=ferrum
+PAMTEST-END rc=0
+PAMTEST-RESULT PASS
+run: pid 4 exited (0)
+ferrum:/# run /disk/bin/pamtest auth gdm-password ferrum oldpass9
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=729 maps=44 map_bytes=847872 binding=eager loader_cycles=206751624 tsc_hz=23120166080
+PAMTEST-START mode=auth service=gdm-password user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=gdm-password
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-GET-USER rc=0 user=ferrum
+PAMTEST-AUTH rc=0 str=Success
+PAMTEST-ACCT rc=0
+PAMTEST-SETCRED rc=0
+PAMTEST-SETCRED-DELETE rc=0
+PAMTEST-AUTH-OK user=ferrum service=gdm-password
+PAMTEST-END rc=0
+PAMTEST-RESULT PASS
+run: pid 4 exited (0)
+ferrum:/# spawn /disk/bin/dm
+spawn: pid 4
+ferrum:/# DM-SESSION-DESC id=ferrum name="Ferrum Desktop" type=wayland exec="/bin/ferrum-desktop" tryexec="" desktop="Ferrum" available=yes reason=ok
+DM-SESSION-DESC id=sway name="Sway" type=wayland exec="/disk/bin/sway-session" tryexec="" desktop="Sway" available=no reason=exec-missing
+DM-SESSION-DESC id=weston name="Weston (pixman, nested)" type=wayland exec="/disk/bin/de-session-client" tryexec="" desktop="Weston" available=no reason=exec-missing
+DM-SESSION-DESC id=ferrum-gtk name="Ferrum GTK Session" type=wayland exec="/disk/bin/de-session-client" tryexec="" desktop="Ferrum;GTK;" available=no reason=exec-missing
+DM-SESSION-DESC id=ferrum-x11 name="Ferrum X11 (Xwayland)" type=x11 exec="/disk/bin/x11-launch probe" tryexec="" desktop="Ferrum-X11;" available=no reason=exec-missing
+DM-SESSIONS count=5
+DM-READY pid=4 uid=0
+DM-LOGIND-START pid=5 allow-power=1
+DBUSD-ACCEPT client=8 slot=1
+DBUSD-ACCEPT client=9 slot=2
+DBUSD-ACCEPT client=10 slot=1
+DBUSD-AUTH client=2 uid=0 unix_fd=0
+DBUSD-HELLO unique=:1.7
+DBUSD-AUTH client=1 uid=0 unix_fd=1
+DBUSD-HELLO unique=:1.8
+DBUSD-NAME request=org.freedesktop.login1 owner=:1.8 reply=2
+LOGIND-FAIL RequestName reply=2
+DBUSD-DISCONNECT unique=:1.8 reason=peer closed
+DM-LOGIND-READY
+DBUSD-ACTIVATE name=org.freedesktop.NetworkManager pid=6 exec=/bin/netmanagerd source=/usr/share/dbus-1/services/network-manager.service
+DM-DBUS-SERVICE name=org.freedesktop.NetworkManager result=2
+DBUSD-ACCEPT client=11 slot=1
+DBUSD-ACTIVATE name=org.freedesktop.UPower pid=7 exec=/bin/upowerd source=/usr/share/dbus-1/services/upower.service
+DM-DBUS-SERVICE name=org.freedesktop.UPower result=2
+DBUSD-ACCEPT client=12 slot=3
+DBUSD-AUTH client=1 uid=0 unix_fd=0
+DBUSD-HELLO unique=:1.9
+DBUSD-ACTIVATE name=org.freedesktop.Accounts pid=8 exec=/bin/accountsd source=/usr/share/dbus-1/services/accounts.service
+DM-DBUS-SERVICE name=org.freedesktop.Accounts result=2
+DBUSD-ACTIVATE name=org.freedesktop.PolicyKit1 pid=9 exec=/bin/polkitd source=/usr/share/dbus-1/services/policykit1.service
+DBUSD-AUTH client=3 uid=0 unix_fd=0
+DBUSD-HELLO unique=:1.10
+DM-DBUS-SERVICE name=org.freedesktop.PolicyKit1 result=2
+DBUSD-ACCEPT client=13 slot=4
+DBUSD-NAME request=org.freedesktop.NetworkManager owner=:1.9 reply=1
+DBUSD-ACTIVATE name=org.freedesktop.ColorManager pid=10 exec=/bin/colord source=/usr/share/dbus-1/services/colord.service
+DBUSD-NAME request=org.freedesktop.UPower owner=:1.10 reply=1
+UPOWER-READY name=org.freedesktop.UPower unique=:1.10 pid=7
+DM-DBUS-SERVICE name=org.freedesktop.ColorManager result=2
+DM-DBUS-SERVICES-DONE count=5
+DBUSD-ACCEPT client=14 slot=5
+DBUSD-ACCEPT client=15 slot=6
+NETWORKMANAGER-READY name=org.freedesktop.NetworkManager unique=:1.9 pid=6
+DBUSD-AUTH client=4 uid=0 unix_fd=0
+DBUSD-HELLO unique=:1.11
+DBUSD-AUTH client=5 uid=0 unix_fd=0
+DBUSD-HELLO unique=:1.12
+DBUSD-AUTH client=6 uid=0 unix_fd=0
+WAYLAND-FB-FALLBACK scanout=drm reason=no-linear-framebuffer
+WAYLAND-DRM card0 mode=1280x800 pitch=5120
+WAYLAND-DRM ids connector=48 encoder=32 crtc=16
+DBUSD-NAME request=org.freedesktop.PolicyKit1 owner=:1.11 reply=1
+DBUSD-NAME request=org.freedesktop.Accounts owner=:1.12 reply=1
+DBUSD-HELLO unique=:1.13
+WAYLAND-INPUT-DEV kind=rel-pointer path=/dev/input/event1
+WAYLAND-INPUT-DEV kind=abs-pointer path=/dev/input/event2
+WAYLAND-INPUT-DEV kind=keyboard path=/dev/input/event0
+ACCOUNTS-READY name=org.freedesktop.Accounts unique=:1.12 pid=8
+DBUSD-MATCH add client=4 rule=type='signal',interface='org.freedesktop.DBus',member='NameOwnerChanged'
+DBUSD-NAME request=org.freedesktop.ColorManager owner=:1.13 reply=1
+WAYLAND-DMABUF-MODE direct=0 software_cursor=on
+WAYLAND-READY socket=/tmp/ferrum-dm-greeter/greeter.sock mode=1280x800 abi=native drm=1 scanout=drm keyboard=1 pointer=1 touch=0
+WAYLAND-LIMITS clients=8 objects=512 shm=16777216 message=65532
+DM-COMPOSITOR-START pid=11 socket=/tmp/ferrum-dm-greeter/greeter.sock uid=0 tiling=0
+POLKITD-READY name=org.freedesktop.PolicyKit1 unique=:1.11 pid=9
+COLORD-READY name=org.freedesktop.ColorManager unique=:1.13 pid=10
+WAYLAND-CLIENT id=0 fd=9
+WAYLAND-CLIENT-GONE id=0 reason=poll-hup
+DESKTOP-CONNECTED socket=/tmp/ferrum-dm-greeter/greeter.sock
+DM-GREETER-START pid=12 socket=/tmp/ferrum-dm-greeter/greeter.sock
+WAYLAND-CLIENT id=0 fd=9
+WAYLAND-BIND client=0 name=1 interface=wl_compositor version=4 id=4
+WAYLAND-BIND client=0 name=2 interface=wl_shm version=1 id=5
+WAYLAND-SEAT client=0 caps=3 pointer=true keyboard=true touch=false
+WAYLAND-BIND client=0 name=3 interface=wl_seat version=5 id=6
+WAYLAND-OUTPUT client=0 mode=1280x800
+WAYLAND-BIND client=0 name=4 interface=wl_output version=3 id=7
+WAYLAND-BIND client=0 name=5 interface=xdg_wm_base version=1 id=8
+WAYLAND-BIND client=0 name=6 interface=wl_data_device_manager version=3 id=9
+WAYLAND-DATA-DEVICE client=0 id=10 seat=6 version=3
+WAYLAND-KEYMAP client=0 format=0 size=0 fd=7
+DESKTOP-REGISTRY globals=12 pointer=11 keyboard=12
+DESKTOP-OUTPUT 1280x800
+DESKTOP-ARENA tag=startup used=256 free=7935 total=8191 granule=4096
+GREETER-BEFORE-SCAN
+GREETER-SCAN-START
+GREETER-SCAN-DIR n=4 idx=0
+GREETER-SCAN-FILE len=393
+GREETER-SESSION-ENTRY id=ferrum label=Ferrum Desktop desktop=Ferrum type=wayland
+GREETER-SCAN-FILE len=583
+GREETER-SCAN-FILE len=686
+GREETER-SCAN-FILE len=764
+GREETER-SCAN-DIR n=-3 idx=1
+GREETER-SCAN-DIR n=1 idx=2
+GREETER-SCAN-FILE len=386
+GREETER-SCAN-DIR n=-3 idx=3
+GREETER-SCAN-END n=1
+GREETER-SESSIONS count=1
+GREETER-BEFORE-DROP
+GREETER-AFTER-DROP
+GREETER-READY socket=/tmp/ferrum-dm-greeter/greeter.sock sessions=1 uid=999 drop_rc=0
+WAYLAND-TOPLEVEL client=0 id=16 surface=14 x=16 y=48
+WAYLAND-TITLE client=0 id=16 title="Ferrum Login"
+WAYLAND-APPID client=0 id=16 app_id="ferrum.greeter"
+WAYLAND-INPUT abs code=0 value=16396
+WAYLAND-INPUT abs code=1 value=13779
+WAYLAND-POINTER x=639 y=335 hit_client=0 hit_surface=14
+WAYLAND-INPUT pointer-enter client=0 surface=14 x=639 y=335
+WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
+WAYLAND-BUF client=0 id=18 1280x800 fmt=0 p0=0xff07090f mid=0xff161b28
+WAYLAND-FRAME n=25
+WAYLAND-INPUT button-raw code=272 value=1
+WAYLAND-RAISE client=0 surface=14 z=5
+WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
+WAYLAND-BUF client=0 id=18 1280x800 fmt=0 p0=0xff07090f mid=0xff161b28
+WAYLAND-FRAME n=26
+WAYLAND-INPUT button client=0 button=272 state=1
+WAYLAND-ATTACH client=0 surface=14 buffer=18 x=0 y=0
+WAYLAND-INPUT button-raw code=272 value=0
+WAYLAND-INPUT button client=0 button=272 state=0
+WAYLAND-COMMIT client=0 surface=14 buffer=18 1280x800 attach=0,0 pos=0,0 z=5 serial=61
+WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
+WAYLAND-BUF client=0 id=18 1280x800 fmt=0 p0=0xff07090f mid=0xff161b28
+WAYLAND-FRAME n=27
+WAYLAND-RELEASE client=0 buffer=18 serial=61
+WAYLAND-INPUT key client=0 code=33 state=1 mods=0
+WAYLAND-ATTACH client=0 surface=14 buffer=18 x=0 y=0
+WAYLAND-COMMIT client=0 surface=14 buffer=18 1280x800 attach=0,0 pos=0,0 z=5 serial=63
+WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
+WAYLAND-BUF client=0 id=18 1280x800 fmt=0 p0=0xff07090f mid=0xff161b28
+WAYLAND-FRAME n=28
+WAYLAND-RELEASE client=0 buffer=18 serial=63
+WAYLAND-INPUT key client=0 code=33 state=0 mods=0
+WAYLAND-INPUT key client=0 code=18 state=1 mods=0
+WAYLAND-ATTACH client=0 surface=14 buffer=18 x=0 y=0
+WAYLAND-COMMIT client=0 surface=14 buffer=18 1280x800 attach=0,0 pos=0,0 z=5 serial=66
+WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
+WAYLAND-BUF client=0 id=18 1280x800 fmt=0 p0=0xff07090f mid=0xff161b28
+WAYLAND-FRAME n=29
+WAYLAND-RELEASE client=0 buffer=18 serial=66
+WAYLAND-INPUT key client=0 code=18 state=0 mods=0
+WAYLAND-INPUT key client=0 code=19 state=1 mods=0
+WAYLAND-ATTACH client=0 surface=14 buffer=18 x=0 y=0
+WAYLAND-COMMIT client=0 surface=14 buffer=18 1280x800 attach=0,0 pos=0,0 z=5 serial=69
+WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
+WAYLAND-BUF client=0 id=18 1280x800 fmt=0 p0=0xff07090f mid=0xff161b28
+WAYLAND-FRAME n=30
+WAYLAND-RELEASE client=0 buffer=18 serial=69
+WAYLAND-INPUT key client=0 code=19 state=0 mods=0
+WAYLAND-INPUT key client=0 code=19 state=1 mods=0
+WAYLAND-ATTACH client=0 surface=14 buffer=18 x=0 y=0
+WAYLAND-COMMIT client=0 surface=14 buffer=18 1280x800 attach=0,0 pos=0,0 z=5 serial=72
+WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
+WAYLAND-BUF client=0 id=18 1280x800 fmt=0 p0=0xff07090f mid=0xff161b28
+WAYLAND-FRAME n=31
+WAYLAND-RELEASE client=0 buffer=18 serial=72
+WAYLAND-INPUT key client=0 code=19 state=0 mods=0
+WAYLAND-INPUT key client=0 code=22 state=1 mods=0
+WAYLAND-ATTACH client=0 surface=14 buffer=18 x=0 y=0
+WAYLAND-COMMIT client=0 surface=14 buffer=18 1280x800 attach=0,0 pos=0,0 z=5 serial=75
+WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
+WAYLAND-BUF client=0 id=18 1280x800 fmt=0 p0=0xff07090f mid=0xff161b28
+WAYLAND-FRAME n=32
+WAYLAND-RELEASE client=0 buffer=18 serial=75
+WAYLAND-INPUT key client=0 code=22 state=0 mods=0
+WAYLAND-INPUT key client=0 code=50 state=1 mods=0
+WAYLAND-ATTACH client=0 surface=14 buffer=18 x=0 y=0
+WAYLAND-COMMIT client=0 surface=14 buffer=18 1280x800 attach=0,0 pos=0,0 z=5 serial=78
+WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
+WAYLAND-BUF client=0 id=18 1280x800 fmt=0 p0=0xff07090f mid=0xff161b28
+WAYLAND-FRAME n=33
+WAYLAND-RELEASE client=0 buffer=18 serial=78
+WAYLAND-INPUT key client=0 code=50 state=0 mods=0
+WAYLAND-INPUT abs code=0 value=13219
+WAYLAND-INPUT abs code=1 value=17470
+WAYLAND-POINTER x=515 y=425 hit_client=0 hit_surface=14
+WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
+WAYLAND-BUF client=0 id=18 1280x800 fmt=0 p0=0xff07090f mid=0xff161b28
+WAYLAND-FRAME n=34
+WAYLAND-INPUT button-raw code=272 value=1
+WAYLAND-RAISE client=0 surface=14 z=6
+WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
+WAYLAND-BUF client=0 id=18 1280x800 fmt=0 p0=0xff07090f mid=0xff161b28
+WAYLAND-FRAME n=35
+WAYLAND-INPUT button client=0 button=272 state=1
+WAYLAND-ATTACH client=0 surface=14 buffer=18 x=0 y=0
+WAYLAND-COMMIT client=0 surface=14 buffer=18 1280x800 attach=0,0 pos=0,0 z=6 serial=81
+WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
+WAYLAND-BUF client=0 id=18 1280x800 fmt=0 p0=0xff07090f mid=0xff161b28
+WAYLAND-FRAME n=36
+WAYLAND-RELEASE client=0 buffer=18 serial=81
+WAYLAND-INPUT button-raw code=272 value=0
+WAYLAND-INPUT button client=0 button=272 state=0
+WAYLAND-INPUT key client=0 code=24 state=1 mods=0
+WAYLAND-ATTACH client=0 surface=14 buffer=18 x=0 y=0
+WAYLAND-COMMIT client=0 surface=14 buffer=18 1280x800 attach=0,0 pos=0,0 z=6 serial=84
+WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
+WAYLAND-BUF client=0 id=18 1280x800 fmt=0 p0=0xff07090f mid=0xff161b28
+WAYLAND-FRAME n=37
+WAYLAND-RELEASE client=0 buffer=18 serial=84
+WAYLAND-INPUT key client=0 code=24 state=0 mods=0
+WAYLAND-INPUT key client=0 code=38 state=1 mods=0
+WAYLAND-ATTACH client=0 surface=14 buffer=18 x=0 y=0
+WAYLAND-INPUT key client=0 code=38 state=0 mods=0
+WAYLAND-COMMIT client=0 surface=14 buffer=18 1280x800 attach=0,0 pos=0,0 z=6 serial=88
+WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
+WAYLAND-BUF client=0 id=18 1280x800 fmt=0 p0=0xff07090f mid=0xff161b28
+WAYLAND-FRAME n=38
+WAYLAND-RELEASE client=0 buffer=18 serial=88
+WAYLAND-INPUT key client=0 code=32 state=1 mods=0
+WAYLAND-ATTACH client=0 surface=14 buffer=18 x=0 y=0
+WAYLAND-COMMIT client=0 surface=14 buffer=18 1280x800 attach=0,0 pos=0,0 z=6 serial=90
+WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
+WAYLAND-BUF client=0 id=18 1280x800 fmt=0 p0=0xff07090f mid=0xff161b28
+WAYLAND-FRAME n=39
+WAYLAND-RELEASE client=0 buffer=18 serial=90
+WAYLAND-INPUT key client=0 code=32 state=0 mods=0
+WAYLAND-INPUT key client=0 code=25 state=1 mods=0
+WAYLAND-ATTACH client=0 surface=14 buffer=18 x=0 y=0
+WAYLAND-COMMIT client=0 surface=14 buffer=18 1280x800 attach=0,0 pos=0,0 z=6 serial=93
+WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
+WAYLAND-BUF client=0 id=18 1280x800 fmt=0 p0=0xff07090f mid=0xff161b28
+WAYLAND-FRAME n=40
+WAYLAND-RELEASE client=0 buffer=18 serial=93
+WAYLAND-INPUT key client=0 code=25 state=0 mods=0
+WAYLAND-INPUT key client=0 code=30 state=1 mods=0
+WAYLAND-ATTACH client=0 surface=14 buffer=18 x=0 y=0
+WAYLAND-COMMIT client=0 surface=14 buffer=18 1280x800 attach=0,0 pos=0,0 z=6 serial=96
+WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
+WAYLAND-BUF client=0 id=18 1280x800 fmt=0 p0=0xff07090f mid=0xff161b28
+WAYLAND-FRAME n=41
+WAYLAND-RELEASE client=0 buffer=18 serial=96
+WAYLAND-INPUT key client=0 code=30 state=0 mods=0
+WAYLAND-INPUT key client=0 code=31 state=1 mods=0
+WAYLAND-ATTACH client=0 surface=14 buffer=18 x=0 y=0
+WAYLAND-COMMIT client=0 surface=14 buffer=18 1280x800 attach=0,0 pos=0,0 z=6 serial=99
+WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
+WAYLAND-BUF client=0 id=18 1280x800 fmt=0 p0=0xff07090f mid=0xff161b28
+WAYLAND-FRAME n=42
+WAYLAND-RELEASE client=0 buffer=18 serial=99
+WAYLAND-INPUT key client=0 code=31 state=0 mods=0
+WAYLAND-INPUT key client=0 code=31 state=1 mods=0
+WAYLAND-ATTACH client=0 surface=14 buffer=18 x=0 y=0
+WAYLAND-COMMIT client=0 surface=14 buffer=18 1280x800 attach=0,0 pos=0,0 z=6 serial=102
+WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
+WAYLAND-BUF client=0 id=18 1280x800 fmt=0 p0=0xff07090f mid=0xff161b28
+WAYLAND-FRAME n=43
+WAYLAND-RELEASE client=0 buffer=18 serial=102
+WAYLAND-INPUT key client=0 code=31 state=0 mods=0
+WAYLAND-INPUT key client=0 code=10 state=1 mods=0
+WAYLAND-ATTACH client=0 surface=14 buffer=18 x=0 y=0
+WAYLAND-COMMIT client=0 surface=14 buffer=18 1280x800 attach=0,0 pos=0,0 z=6 serial=105
+WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
+WAYLAND-BUF client=0 id=18 1280x800 fmt=0 p0=0xff07090f mid=0xff161b28
+WAYLAND-FRAME n=44
+WAYLAND-RELEASE client=0 buffer=18 serial=105
+WAYLAND-INPUT key client=0 code=10 state=0 mods=0
+WAYLAND-INPUT key client=0 code=28 state=1 mods=0
+GREETER-SUBMIT user=ferrum session=ferrum
+DM-AUTH-START user=ferrum session=ferrum
+NATIVEDYN-LD ok objs=23 libs=22 relocs=759 maps=44 map_bytes=847872 binding=eager loader_cycles=223116290 tsc_hz=23120166080
+WAYLAND-INPUT key client=0 code=28 state=0 mods=0
+DBUSD-ACCEPT client=16 slot=7
+DBUSD-AUTH client=7 uid=0 unix_fd=0
+DBUSD-HELLO unique=:1.14
+LOGIND-SESSION-NEW id=2 uid=1000 pid=13 seat=seat0 type=wayland
+DM-AUTH-PAM: umask 0022
+DBUSD-DISCONNECT unique=:1.14 reason=peer closed
+DM-LOGIND-SESSION id=2 uid=1000 pid=13
+DM-AUTH-OK user=ferrum uid=1000 gid=1000 env=27
+GREETER-OK
+DM-GREETER-OK-SENT pid=12
+DM-SESSION-START user=ferrum uid=1000 session=ferrum
+WAYLAND-CLIENT-GONE id=0 reason=poll-hup
+DM-SESSION-ENV id=ferrum session_id=2 type=wayland desktop=Ferrum runtime=/tmp/ferrum-dm-session wayland=/tmp/ferrum-dm-greeter/greeter.sock
+DM-SESSION-PAM-ENV FERRUM_PAM_ENV=1
+DM-SESSION-PAM-ENV PAM_KEYINIT=unavailable
+DM-SESSION-PAM-ENV PAM_GNOME_KEYRING=unavailable
+DM-SESSION-PAM-ENV XDG_RUNTIME_DIR=/tmp/ferrum-dm-session
+FERRUM-SESSION-PAM-ENV FERRUM_PAM_ENV=1
+FERRUM-SESSION-PAM-ENV PAM_KEYINIT=unavailable
+FERRUM-SESSION-PAM-ENV PAM_GNOME_KEYRING=unavailable
+WAYLAND-CLIENT id=0 fd=9
+WAYLAND-CLIENT-GONE id=0 reason=poll-hup
+FERRUM-SESSION-EXEC session=ferrum descriptor=/disk/usr/share/wayland-sessions/ferrum.desktop socket=/tmp/ferrum-dm-greeter/greeter.sock env=17
+SESSION-GPU-STAT path=/disk/lib/dri/virtio_gpu_dri.so errno=3 uid=1000
+SESSION-GPU mode=softpipe reason=no-virtio-driver
+SESSION-START id=ferrum name="Ferrum Desktop" type=wayland display=/tmp/ferrum-dm-greeter/greeter.sock abi=native
+SESSION-CLIENT pid=14 path=/bin/ferrum-desktop
+DESKTOP-CONNECTED socket=/tmp/ferrum-dm-greeter/greeter.sock
+WAYLAND-CLIENT id=0 fd=9
+WAYLAND-BIND client=0 name=1 interface=wl_compositor version=4 id=4
+WAYLAND-BIND client=0 name=2 interface=wl_shm version=1 id=5
+WAYLAND-SEAT client=0 caps=3 pointer=true keyboard=true touch=false
+WAYLAND-BIND client=0 name=3 interface=wl_seat version=5 id=6
+WAYLAND-OUTPUT client=0 mode=1280x800
+WAYLAND-BIND client=0 name=4 interface=wl_output version=3 id=7
+WAYLAND-BIND client=0 name=5 interface=xdg_wm_base version=1 id=8
+WAYLAND-BIND client=0 name=6 interface=wl_data_device_manager version=3 id=9
+WAYLAND-DATA-DEVICE client=0 id=10 seat=6 version=3
+WAYLAND-KEYMAP client=0 format=0 size=0 fd=7
+DESKTOP-REGISTRY globals=12 pointer=11 keyboard=12
+DESKTOP-OUTPUT 1280x800
+DESKTOP-ARENA tag=startup used=256 free=7935 total=8191 granule=4096
+WAYLAND-POOL client=0 id=15 size=4096000 mmap=4096000
+WAYLAND-BUFFER client=0 id=16 pool=15 offset=0 1280x800 stride=5120 format=1
+WAYLAND-ATTACH client=0 surface=14 buffer=16 x=0 y=0
+WAYLAND-POOL client=0 id=18 size=225280 mmap=225280
+WAYLAND-BUFFER client=0 id=19 pool=18 offset=0 1280x44 stride=5120 format=0
+WAYLAND-POOL client=0 id=21 size=399360 mmap=401408
+WAYLAND-DRAW items=1 first=1280x800 fmt=1 at=0,0 src0=0x00080b13 srcmid=0x00101321
+WAYLAND-BUF client=0 id=16 1280x800 fmt=1 p0=0x00080b13 mid=0x00101321
+WAYLAND-BUF client=0 id=19 1280x44 fmt=0 p0=0x00000000 mid=0x00000000
+WAYLAND-FRAME n=45
+WAYLAND-SURFACE-ENTER client=0 surface=14 output=7
+WAYLAND-COMMIT client=0 surface=14 buffer=16 1280x800 attach=0,0 pos=0,0 z=7 serial=112
+WAYLAND-MAP client=0 surface=14 x=0 y=0 w=1280 h=800 scale=1
+WAYLAND-RELEASE client=0 buffer=16 serial=112
+WAYLAND-BUFFER client=0 id=22 pool=21 offset=0 1280x78 stride=5120 format=0
+WAYLAND-ATTACH client=0 surface=17 buffer=19 x=0 y=0
+WAYLAND-ATTACH client=0 surface=20 buffer=22 x=0 y=722
+WAYLAND-TOPLEVEL client=0 id=25 surface=23 x=80 y=112
+WAYLAND-TITLE client=0 id=25 title="Ferrum Terminal"
+WAYLAND-APPID client=0 id=25 app_id="ferrum.text"
+WAYLAND-DRAW items=2 first=1280x800 fmt=1 at=0,0 src0=0x00080b13 srcmid=0x00101321
+WAYLAND-BUF client=0 id=16 1280x800 fmt=1 p0=0x00080b13 mid=0x00101321
+WAYLAND-BUF client=0 id=19 1280x44 fmt=0 p0=0x00000000 mid=0xff161b28
+WAYLAND-BUF client=0 id=22 1280x78 fmt=0 p0=0x00000000 mid=0xff8edcff
+WAYLAND-FRAME n=46
+WAYLAND-SURFACE-ENTER client=0 surface=17 output=7
+WAYLAND-COMMIT client=0 surface=17 buffer=19 1280x44 attach=0,0 pos=0,0 z=8 serial=113
+WAYLAND-MAP client=0 surface=17 x=0 y=0 w=1280 h=44 scale=1
+WAYLAND-DRAW items=3 first=1280x800 fmt=1 at=0,0 src0=0x00080b13 srcmid=0x00101321
+WAYLAND-BUF client=0 id=16 1280x800 fmt=1 p0=0x00080b13 mid=0x00101321
+WAYLAND-BUF client=0 id=19 1280x44 fmt=0 p0=0x00000000 mid=0xff161b28
+WAYLAND-BUF client=0 id=22 1280x78 fmt=0 p0=0x00000000 mid=0xff8edcff
+WAYLAND-FRAME n=47
+WAYLAND-SURFACE-ENTER client=0 surface=20 output=7
+WAYLAND-COMMIT client=0 surface=20 buffer=22 1280x78 attach=0,722 pos=0,0 z=9 serial=114
+WAYLAND-MAP client=0 surface=20 x=0 y=722 w=1280 h=78 scale=1
+WAYLAND-UNMAP client=0 surface=23 was_mapped=false
+WAYLAND-CONFIGURE client=0 toplevel=25 xdg=24 serial=115 0x0 states=[4]
+WAYLAND-RELEASE client=0 buffer=19 serial=113
+WAYLAND-RELEASE client=0 buffer=22 serial=114
+DESKTOP-WINDOW id=0 name="Ferrum Terminal" surface=23 w=536 h=346 logical=520x330 frame=8 serial=115
+DESKTOP-CHROME id=0 frame=8 title_h=30 close=502,15,20,20 max=480,15,20,20
+WAYLAND-ACK client=0 xdg=24 serial=115
+WAYLAND-ACK client=0 xdg=24 serial=115
+WAYLAND-POOL client=0 id=26 size=741824 mmap=745472
+WAYLAND-BUFFER client=0 id=27 pool=26 offset=0 536x346 stride=2144 format=0
+DESKTOP-TERM-PGRP pgid=1 sid=0
+DESKTOP-TERM-OPEN pid=15 pts=0 cols=63 rows=18 master=4 argv=i
+WAYLAND-ATTACH client=0 surface=23 buffer=27 x=0 y=0
+WAYLAND-DRAW items=4 first=1280x800 fmt=1 at=0,0 src0=0x00080b13 srcmid=0x00101321
+WAYLAND-BUF client=0 id=16 1280x800 fmt=1 p0=0x00080b13 mid=0x00101321
+WAYLAND-BUF client=0 id=19 1280x44 fmt=0 p0=0x00000000 mid=0xff161b28
+WAYLAND-BUF client=0 id=22 1280x78 fmt=0 p0=0x00000000 mid=0xff8edcff
+WAYLAND-BUF client=0 id=27 536x346 fmt=0 p0=0x00000000 mid=0xff0c0f16
+DESKTOP-TASKBAR name=text x=284 y=9 w=50 h=26
+DESKTOP-LAUNCH name=text id=0 windows=1 workspace=1
+WAYLAND-FRAME n=48
+WAYLAND-SURFACE-ENTER client=0 surface=23 output=7
+WAYLAND-SELECTION-DEVICE client=0 device=10 old_gen=0 gen=0 old_offer=None
+WAYLAND-INPUT keyboard-focus client=0 surface=23
+WAYLAND-COMMIT client=0 surface=23 buffer=27 536x346 attach=0,0 pos=80,112 z=10 serial=116
+WAYLAND-MAP client=0 surface=23 x=80 y=112 w=536 h=346 scale=1
+WAYLAND-RELEASE client=0 buffer=27 serial=116
+WAYLAND-ATTACH client=0 surface=17 buffer=19 x=0 y=0
+WAYLAND-ATTACH client=0 surface=20 buffer=22 x=0 y=722
+WAYLAND-TOPLEVEL client=0 id=30 surface=28 x=112 y=144
+WAYLAND-TITLE client=0 id=30 title="Clock"
+WAYLAND-APPID client=0 id=30 app_id="ferrum.clock"
+WAYLAND-COMMIT client=0 surface=17 buffer=19 1280x44 attach=0,0 pos=0,0 z=8 serial=118
+WAYLAND-COMMIT client=0 surface=20 buffer=22 1280x78 attach=0,722 pos=0,0 z=9 serial=119
+WAYLAND-UNMAP client=0 surface=28 was_mapped=false
+WAYLAND-CONFIGURE client=0 toplevel=30 xdg=29 serial=120 0x0 states=[4]
+WAYLAND-DRAW items=4 first=1280x800 fmt=1 at=0,0 src0=0x00080b13 srcmid=0x00101321
+WAYLAND-BUF client=0 id=16 1280x800 fmt=1 p0=0x00080b13 mid=0x00101321
+WAYLAND-BUF client=0 id=19 1280x44 fmt=0 p0=0x00000000 mid=0xff161b28
+WAYLAND-BUF client=0 id=22 1280x78 fmt=0 p0=0x00000000 mid=0xff8edcff
+WAYLAND-BUF client=0 id=27 536x346 fmt=0 p0=0x00000000 mid=0xff0c0f16
+DESKTOP-WINDOW id=1 name="Clock" surface=28 w=336 h=230 logical=320x214 frame=8 serial=120
+DESKTOP-CHROME id=1 frame=8 title_h=30 close=302,15,20,20 max=280,15,20,20
+DESKTOP-TASKBAR name=text x=284 y=9 w=50 h=26
+DESKTOP-TASKBAR name=clock x=338 y=9 w=58 h=26
+DESKTOP-LAUNCH name=clock id=1 windows=2 workspace=1
+WAYLAND-FRAME n=49
+WAYLAND-RELEASE client=0 buffer=19 serial=118
+WAYLAND-RELEASE client=0 buffer=22 serial=119
+WAYLAND-ACK client=0 xdg=29 serial=120
+WAYLAND-ACK client=0 xdg=29 serial=120
+WAYLAND-POOL client=0 id=31 size=309120 mmap=311296
+WAYLAND-BUFFER client=0 id=32 pool=31 offset=0 336x230 stride=1344 format=0
+WAYLAND-ATTACH client=0 surface=28 buffer=32 x=0 y=0
+WAYLAND-ATTACH client=0 surface=17 buffer=19 x=0 y=0
+WAYLAND-ATTACH client=0 surface=20 buffer=22 x=0 y=722
+WAYLAND-DRAW items=5 first=1280x800 fmt=1 at=0,0 src0=0x00080b13 srcmid=0x00101321
+DESKTOP-OUTPUT-CHANGE 1280x800 (ignored)
+DESKTOP-FOCUS name=text id=0
+WAYLAND-BUF client=0 id=16 1280x800 fmt=1 p0=0x00080b13 mid=0x00101321
+WAYLAND-BUF client=0 id=19 1280x44 fmt=0 p0=0x00000000 mid=0xff161b28
+WAYLAND-BUF client=0 id=22 1280x78 fmt=0 p0=0x00000000 mid=0xff8edcff
+WAYLAND-BUF client=0 id=27 536x346 fmt=0 p0=0x00000000 mid=0xff0c0f16
+WAYLAND-BUF client=0 id=32 336x230 fmt=0 p0=0x00000000 mid=0xff0f1420
+WAYLAND-FRAME n=50
+WAYLAND-SURFACE-ENTER client=0 surface=28 output=7
+WAYLAND-SELECTION-DEVICE client=0 device=10 old_gen=0 gen=0 old_offer=None
+WAYLAND-INPUT keyboard-focus client=0 surface=28
+WAYLAND-COMMIT client=0 surface=28 buffer=32 336x230 attach=0,0 pos=112,144 z=11 serial=121
+WAYLAND-MAP client=0 surface=28 x=112 y=144 w=336 h=230 scale=1
+WAYLAND-COMMIT client=0 surface=17 buffer=19 1280x44 attach=0,0 pos=0,0 z=8 serial=124
+WAYLAND-COMMIT client=0 surface=20 buffer=22 1280x78 attach=0,722 pos=0,0 z=9 serial=125
+DESKTOP-FOCUS name=none
+DESKTOP-FOCUS name=clock id=1
+WAYLAND-DRAW items=5 first=1280x800 fmt=1 at=0,0 src0=0x00080b13 srcmid=0x00101321
+WAYLAND-BUF client=0 id=16 1280x800 fmt=1 p0=0x00080b13 mid=0x00101321
+WAYLAND-BUF client=0 id=19 1280x44 fmt=0 p0=0x00000000 mid=0xff161b28
+WAYLAND-BUF client=0 id=22 1280x78 fmt=0 p0=0x00000000 mid=0xff8edcff
+WAYLAND-BUF client=0 id=27 536x346 fmt=0 p0=0x00000000 mid=0xff0c0f16
+WAYLAND-BUF client=0 id=32 336x230 fmt=0 p0=0x00000000 mid=0xff0f1420
+WAYLAND-FRAME n=51
+WAYLAND-RELEASE client=0 buffer=32 serial=121
+WAYLAND-RELEASE client=0 buffer=19 serial=124
+WAYLAND-RELEASE client=0 buffer=22 serial=125
+DESKTOP-FOCUS-FLUSH name=clock
+WAYLAND-ATTACH client=0 surface=17 buffer=19 x=0 y=0
+WAYLAND-ATTACH client=0 surface=20 buffer=22 x=0 y=722
+WAYLAND-ATTACH client=0 surface=23 buffer=27 x=0 y=0
+WAYLAND-ATTACH client=0 surface=28 buffer=32 x=0 y=0
+WAYLAND-ATTACH client=0 surface=17 buffer=19 x=0 y=0
+WAYLAND-ATTACH client=0 surface=20 buffer=22 x=0 y=722
+WAYLAND-COMMIT client=0 surface=17 buffer=19 1280x44 attach=0,0 pos=0,0 z=8 serial=126
+WAYLAND-COMMIT client=0 surface=20 buffer=22 1280x78 attach=0,722 pos=0,0 z=9 serial=127
+WAYLAND-COMMIT client=0 surface=23 buffer=27 536x346 attach=0,0 pos=80,112 z=10 serial=128
+WAYLAND-COMMIT client=0 surface=28 buffer=32 336x230 attach=0,0 pos=112,144 z=11 serial=129
+WAYLAND-DRAW items=5 first=1280x800 fmt=1 at=0,0 src0=0x00080b13 srcmid=0x00101321
+WAYLAND-BUF client=0 id=16 1280x800 fmt=1 p0=0x00080b13 mid=0x00101321
+DESKTOP-BAR x=6 y=4 w=1268 h=36
+DESKTOP-PILL n=1 x=126 y=10 w=26 h=24 active=1
+DESKTOP-PILL n=2 x=156 y=10 w=26 h=24 active=0
+DESKTOP-PILL n=3 x=186 y=10 w=26 h=24 active=0
+DESKTOP-PILL n=4 x=216 y=10 w=26 h=24 active=0
+DESKTOP-PILL n=5 x=246 y=10 w=26 h=24 active=0
+DESKTOP-DOCK x=415 y=728 w=450 h=66
+DESKTOP-DOCK-ITEM name=text x=427 y=734 w=54 h=54
+DESKTOP-DOCK-ITEM name=clock x=489 y=734 w=54 h=54
+DESKTOP-DOCK-ITEM name=about x=551 y=734 w=54 h=54
+DESKTOP-DOCK-ITEM name=system x=613 y=734 w=54 h=54
+DESKTOP-DOCK-ITEM name=cheats x=675 y=734 w=54 h=54
+DESKTOP-DOCK-ITEM name=notes x=737 y=734 w=54 h=54
+DESKTOP-DOCK-ITEM name=browser x=799 y=734 w=54 h=54
+WAYLAND-BUF client=0 id=19 1280x44 fmt=0 p0=0x00000000 mid=0xff161b28
+WAYLAND-BUF client=0 id=22 1280x78 fmt=0 p0=0x00000000 mid=0xff8edcff
+WAYLAND-BUF client=0 id=27 536x346 fmt=0 p0=0x00000000 mid=0xff0c0f16
+WAYLAND-BUF client=0 id=32 336x230 fmt=0 p0=0x00000000 mid=0xff0f1420
+DESKTOP-WORKSPACE-PILLS count=5 x0=126 y=10 w=26 h=24 gap=4
+DESKTOP-LAUNCHER x=10 y=9 w=34 h=26
+DESKTOP-TASKBAR name=text x=284 y=9 w=50 h=26
+DESKTOP-TASKBAR name=clock x=338 y=9 w=58 h=26
+DESKTOP-THEME name=ferrum-nocturne accent=0x8aa9ff surface=0x161b28 text=0xdde5f7 radius=10 spacing=12 stored="ferrum" mapped=1
+DESKTOP-LAYOUT w=1280 h=800 panel_h=44 bar=6,4,1268,36 dock=0,722,1280,78 menu=0,0,0,0
+DESKTOP-READY w=1280 h=800 windows=2 workspace=1 theme=ferrum-nocturne abi=native protocol=xdg-shell+wl_shm
+run /bin/loginctl --address /run/dbus/system_bus_socket list-sessions
+run: pid 16 started
+DBUSD-ACCEPT client=17 slot=7
+DBUSD-AUTH client=7 uid=0 unix_fd=1
+DBUSD-HELLO unique=:1.15
+SESSION id=2 uid=1000 user=ferrum seat=seat0 path=/org/freedesktop/login1/session/2
+LOGINCTL-SESSIONS count=1
+DBUSD-DISCONNECT unique=:1.15 reason=peer closed
+run: pid 16 exited (0)
+ferrum:/# WAYLAND-INPUT key client=0 code=125 state=1 mods=64
+WAYLAND-INPUT key client=0 code=16 state=1 mods=64
+DESKTOP-SHORTCUT key=meta-q action=quit
+DESKTOP-ARENA tag=quit used=514 free=7677 total=8191 granule=4096
+DESKTOP-QUIT reason=meta-q windows=0
+WAYLAND-CLIENT-GONE id=0 reason=poll-hup
+SESSION-CLIENT-EXIT pid=14 status=0
+SESSION-DONE id=ferrum status=0
+DM-SESSION-END pid=12 user=ferrum id=ferrum code=0
+DBUSD-ACCEPT client=18 slot=7
+DBUSD-AUTH client=7 uid=0 unix_fd=0
+DBUSD-HELLO unique=:1.16
+DM-AUTH-RELEASE pid=13 code=0
+DBUSD-DISCONNECT unique=:1.16 reason=peer closed
+DM-COMPOSITOR-DROP-CLIENTS pid=11
+WAYLAND-FRAME n=55
+WAYLAND-CLIENTS-DROPPED slots=1
+DM-GREETER-RESTART
+DM-GREETER-START pid=12 socket=/tmp/ferrum-dm-greeter/greeter.sock
+DESKTOP-CONNECTED socket=/tmp/ferrum-dm-greeter/greeter.sock
+WAYLAND-CLIENT id=0 fd=9
+WAYLAND-BIND client=0 name=1 interface=wl_compositor version=4 id=4
+WAYLAND-BIND client=0 name=2 interface=wl_shm version=1 id=5
+WAYLAND-SEAT client=0 caps=3 pointer=true keyboard=true touch=false
+WAYLAND-BIND client=0 name=3 interface=wl_seat version=5 id=6
+WAYLAND-OUTPUT client=0 mode=1280x800
+WAYLAND-BIND client=0 name=4 interface=wl_output version=3 id=7
+WAYLAND-BIND client=0 name=5 interface=xdg_wm_base version=1 id=8
+WAYLAND-BIND client=0 name=6 interface=wl_data_device_manager version=3 id=9
+WAYLAND-DATA-DEVICE client=0 id=10 seat=6 version=3
+WAYLAND-KEYMAP client=0 format=0 size=0 fd=7
+DESKTOP-REGISTRY globals=12 pointer=11 keyboard=12
+DESKTOP-OUTPUT 1280x800
+DESKTOP-ARENA tag=startup used=256 free=7935 total=8191 granule=4096
+GREETER-BEFORE-SCAN
+GREETER-SCAN-START
+GREETER-SCAN-DIR n=4 idx=0
+GREETER-SCAN-FILE len=393
+GREETER-SESSION-ENTRY id=ferrum label=Ferrum Desktop desktop=Ferrum type=wayland
+GREETER-SCAN-FILE len=583
+GREETER-SCAN-FILE len=686
+GREETER-SCAN-FILE len=764
+GREETER-SCAN-DIR n=-3 idx=1
+GREETER-SCAN-DIR n=1 idx=2
+GREETER-SCAN-FILE len=386
+GREETER-SCAN-DIR n=-3 idx=3
+GREETER-SCAN-END n=1
+GREETER-SESSIONS count=1
+GREETER-BEFORE-DROP
+GREETER-AFTER-DROP
+GREETER-READY socket=/tmp/ferrum-dm-greeter/greeter.sock sessions=1 uid=999 drop_rc=0
+WAYLAND-TOPLEVEL client=0 id=16 surface=14 x=16 y=48
+WAYLAND-TITLE client=0 id=1DESKTOP-WINDOW id=0 name="Ferrum Login" surface=14 w=1280 h=800 logical=1264x784 frame=8 serial=137
+DESKTOP-CHROME id=0 frame=8 title_h=30 close=1246,15,20,20 max=1224,15,20,20
+run /bin/loginctl --address /run/dbus/system_bus_sockWAYLAND-ACK client=0 xdg=15 serial=137
+WAYLAND-ACK client=0 xdg=15 serial=137
+WAYLAND-POOL client=0 id=17 size=4096000 mmap=4096000
+WAYLAND-BUFFER client=0 id=18 pool=17 offset=0 1280x800 stride=5120 format=0
+WAYLAND-BUF client=0 id=18 1280x800 fmt=0 p0=0x00000000 mid=0x00000000
+et list-seWAYLAND-FRAME n=56
+WAYLAND-CONFIGURE client=0 toplevel=16 xdg=15 serial=138 1280x800 states=[1, 4]
+WAYLAND-BUF client=0 id=18 1280x800 fmt=0 p0=0x00000000 mid=0x00000000
+ssions
+run: pid 13 started
+WAYLAND-FRAME n=57
+WAYLAND-ACK client=0 xdg=15 serial=138
+GREETER-CANVAS w=1280 h=800 bg=ff07090f card=ff161b28 button=ff8aa9ff text=ffdde5f7
+GREETER-THEME name=ferrum-nocturne
+GREETER-CARD x=260 y=140 w=760 h=520
+GREETER-USERNAME x=296 y=314 w=688 h=44
+GREETER-SESSION-ENTRY n=0 id=ferrum label=Ferrum Desktop desktop=Ferrum type=wayland selected=1
+GREETER-PASSWORD x=296 y=404 w=440 h=44
+GREETER-SESSION x=760 y=404 w=224 h=44
+GREETER-BUTTON x=804 y=490 w=180 h=48
+GREETER-ERROR x=296 y=560 w=688 h=64
+GREETER-POWER-BUTTON x=770 y=182 w=104 h=30
+GREETER-REBOOT-BUTTON x=882 y=182 w=102 h=30
+GREETER-SESSION-LIST x=296 y=452 w=450 h=96 rows=4
+DBUSD-ACCEPT client=19 slot=7
+WAYLAND-ATTACH client=0 surface=14 buffer=18 x=0 y=0
+WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
+WAYLAND-BUF client=0 id=18 1280x800 fmt=0 p0=0xff07090f mid=0xff161b28
+WAYLAND-FRAME n=58
+WAYLAND-SURFACE-ENTER client=0 surface=14 output=7
+WAYLAND-SELECTION-DEVICE client=0 device=10 old_gen=0 gen=0 old_offer=None
+WAYLAND-INPUT keyboard-focus client=0 surface=14
+WAYLAND-COMMIT client=0 surface=14 buffer=18 1280x800 attach=0,0 pos=0,0 z=12 serial=139
+WAYLAND-MAP client=0 surface=14 x=0 y=0 w=1280 h=800 scale=1
+WAYLAND-RELEASE client=0 buffer=18 serial=139
+DBUSD-AUTH client=7 uid=0 unix_fd=1
+DBUSD-HELLO unique=:1.17
+LOGINCTL-SESSIONS count=0
+run: pid 13 exited (0)
+ferrum:/# DBUSD-DISCONNECT unique=:1.17 reason=peer closed

@@ -1,0 +1,214 @@
+  wayland-native.elf 418688 bytes (shipped in initrd)
+  ferrum-desktop.elf 397440 bytes (shipped in initrd)
+mkinitrd: build/initrd.img (4460330 bytes, archive 12912120, saved 8451790, crc32c 0x9d5ff162, 148 entries, sha256 20c521fbec65b61aa738a51bc528fb4d98abccd56c281e28242fe05098d8689e)
+[7/7] UEFI disk image
+wrote build/ferrum-uefi.img: 512 MiB, kernel 11586888 bytes / 22631 sectors, ESP 133120 sectors, efi=yes, fs=yes (LBA 135168, 786432 sectors)
+layout: kernel relocated to LBA 921600 (+22631 sectors), ESP LBA 2048
+== PAM ABI + real C client + real DM + logind + password change (BIOS + UEFI)
+PAM-ABI-PASS checks=48 symbols=21 modules=21 needed=21
+  BIOS: booted
+  BIOS: PASS PAM item/token/putenv ABI
+  BIOS: PASS wrong password rejected; uid-1000 auth accepted
+  BIOS: PASS pam_access/pam_time read real policy
+  BIOS: PASS pam_group/pam_mkhomedir real effects
+  BIOS: PASS pam_faildelay failed-auth path
+  BIOS: PASS held logind session, PAM env, clean close
+  BIOS: PASS password change/reject/change-back
+  BIOS: greeter ready
+  BIOS: PASS DM wrong password rejected
+  BIOS: PASS DM login, PAM env reached session
+  BIOS: PASS logind sees the DM session
+  BIOS: PASS DM logout released PAM/logind session
+PASS bios: real C client + real DM + logind + password change (/home/ubuntu/ferrum-worktrees/pam-full/build/pam-session-bios.log)
+  UEFI: booted
+  UEFI: PASS PAM item/token/putenv ABI
+  UEFI: PASS wrong password rejected; uid-1000 auth accepted
+  UEFI: PASS pam_access/pam_time read real policy
+  UEFI: PASS pam_group/pam_mkhomedir real effects
+  UEFI: PASS pam_faildelay failed-auth path
+  UEFI: PASS held logind session, PAM env, clean close
+  UEFI: PASS password change/reject/change-back
+  UEFI: greeter ready
+  UEFI: PASS DM wrong password rejected
+FAIL UEFI: no GREETER-USERNAME geometry
+0 h=800 logical=1264x784 frame=8 serial=4
+DESKTOP-CHROME id=0 frame=8 title_h=30 close=1246,15,20,20 max=1224,15,20,20
+WAYLAND-ACK client=0 xdg=15 serial=4
+WAYLAND-ACK client=0 xdg=15 serial=4
+WAYLAND-POOL client=0 id=17 size=4096000 mmap=4096000
+WAYLAND-BUFFER client=0 id=18 pool=17 offset=0 1280x800 stride=5120 format=0
+WAYLAND-BUF client=0 id=18 1280x800 fmt=0 p0=0x00000000 mid=0x00000000
+WAYLAND-PRESENT mode=drm 1280x800
+WAYLAND-FRAME n=1
+WAYLAND-CONFIGURE client=0 toplevel=16 xdg=15 serial=5 1280x800 states=[1, 4]
+WAYLAND-BUF client=0 id=18 1280x800 fmt=0 p0=0x00000000 mid=0x00000000
+GREETER-CANVAS w=1280 h=800 bg=ff07090f card=ff161b28 button=ff8aa9ff text=ffdde5f7
+WAYLAND-FRAME n=2
+WAYLAND-ACK client=0 xdg=15 serial=5
+WAYLAND-ATTACH client=0 surface=14 buffer=18 x=0 y=0
+GREETER-THEME name=ferrum-nocturne
+GREETER-CARD x=260 y=140 w=760 h=520
+GREETER-USERNAME x=296 y=314 w=688 h=44
+GREETER-SESSION-ENTRY n=0 id=ferrum label=Ferrum Desktop desktop=Ferrum type=wayland selected=1
+GREETER-PASSWORD x=296 y=404 w=440 h=44
+GREETER-SESSION x=760 y=404 w=224 h=44
+GREETER-BUTTON x=804 y=490 w=180 h=48
+WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
+WAYLAND-BUF client=0 id=18 1280x800 fmt=0 p0=0xff07090f mid=0xff161b28
+WAYLAND-FRAME n=3
+WAYLAND-SURFACE-ENTER client=0 surface=14 output=7
+WAYLAND-SELECTION-DEVICE client=0 device=10 old_gen=0 gen=0 old_offer=None
+WAYLAND-INPUT keyboard-focus client=0 surface=14
+WAYLAND-COMMIT client=0 surface=14 buffer=18 1280x800 attach=0,0 pos=0,0 z=1 serial=6
+WAYLAND-MAP client=0 surface=14 x=0 y=0 w=1280 h=800 scale=1
+WAYLAND-RELEASE client=0 buffer=18 serial=6
+GREETER-ERROR x=296 y=560 w=688 h=64
+GREETER-POWER-BUTTON x=770 y=182 w=104 h=30
+GREETER-REBOOT-BUTTON x=882 y=182 w=102 h=30
+GREETER-SESSION-LIST x=296 y=452 w=450 h=96 rows=4
+WAYLAND-INPUT abs code=0 value=16396
+WAYLAND-INPUT abs code=1 value=13779
+WAYLAND-POINTER x=639 y=335 hit_client=0 hit_surface=14
+WAYLAND-INPUT pointer-enter client=0 surface=14 x=639 y=335
+WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
+WAYLAND-BUF client=0 id=18 1280x800 fmt=0 p0=0xff07090f mid=0xff161b28
+WAYLAND-FRAME n=4
+WAYLAND-INPUT button-raw code=272 value=1
+WAYLAND-RAISE client=0 surface=14 z=2
+WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
+WAYLAND-BUF client=0 id=18 1280x800 fmt=0 p0=0xff07090f mid=0xff161b28
+WAYLAND-FRAME n=5
+WAYLAND-INPUT button client=0 button=272 state=1
+WAYLAND-ATTACH client=0 surface=14 buffer=18 x=0 y=0
+WAYLAND-COMMIT client=0 surface=14 buffer=18 1280x800 attach=0,0 pos=0,0 z=2 serial=10
+WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
+WAYLAND-BUF client=0 id=18 1280x800 fmt=0 p0=0xff07090f mid=0xff161b28
+WAYLAND-FRAME n=6
+WAYLAND-RELEASE client=0 buffer=18 serial=10
+WAYLAND-INPUT button-raw code=272 value=0
+WAYLAND-INPUT button client=0 button=272 state=0
+WAYLAND-INPUT key client=0 code=33 state=1 mods=0
+WAYLAND-ATTACH client=0 surface=14 buffer=18 x=0 y=0
+WAYLAND-COMMIT client=0 surface=14 buffer=18 1280x800 attach=0,0 pos=0,0 z=2 serial=13
+WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
+WAYLAND-BUF client=0 id=18 1280x800 fmt=0 p0=0xff07090f mid=0xff161b28
+WAYLAND-FRAME n=7
+WAYLAND-RELEASE client=0 buffer=18 serial=13
+WAYLAND-INPUT key client=0 code=33 state=0 mods=0
+WAYLAND-INPUT key client=0 code=18 state=1 mods=0
+WAYLAND-ATTACH client=0 surface=14 buffer=18 x=0 y=0
+WAYLAND-INPUT key client=0 code=18 state=0 mods=0
+WAYLAND-COMMIT client=0 surface=14 buffer=18 1280x800 attach=0,0 pos=0,0 z=2 serial=17
+WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
+WAYLAND-BUF client=0 id=18 1280x800 fmt=0 p0=0xff07090f mid=0xff161b28
+WAYLAND-FRAME n=8
+WAYLAND-RELEASE client=0 buffer=18 serial=17
+WAYLAND-INPUT key client=0 code=19 state=1 mods=0
+WAYLAND-ATTACH client=0 surface=14 buffer=18 x=0 y=0
+WAYLAND-COMMIT client=0 surface=14 buffer=18 1280x800 attach=0,0 pos=0,0 z=2 serial=19
+WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
+WAYLAND-BUF client=0 id=18 1280x800 fmt=0 p0=0xff07090f mid=0xff161b28
+WAYLAND-FRAME n=9
+WAYLAND-RELEASE client=0 buffer=18 serial=19
+WAYLAND-INPUT key client=0 code=19 state=0 mods=0
+WAYLAND-INPUT key client=0 code=19 state=1 mods=0
+WAYLAND-ATTACH client=0 surface=14 buffer=18 x=0 y=0
+WAYLAND-INPUT key client=0 code=19 state=0 mods=0
+WAYLAND-COMMIT client=0 surface=14 buffer=18 1280x800 attach=0,0 pos=0,0 z=2 serial=23
+WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
+WAYLAND-BUF client=0 id=18 1280x800 fmt=0 p0=0xff07090f mid=0xff161b28
+WAYLAND-FRAME n=10
+WAYLAND-RELEASE client=0 buffer=18 serial=23
+WAYLAND-INPUT key client=0 code=22 state=1 mods=0
+WAYLAND-ATTACH client=0 surface=14 buffer=18 x=0 y=0
+WAYLAND-COMMIT client=0 surface=14 buffer=18 1280x800 attach=0,0 pos=0,0 z=2 serial=25
+WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
+WAYLAND-BUF client=0 id=18 1280x800 fmt=0 p0=0xff07090f mid=0xff161b28
+WAYLAND-FRAME n=11
+WAYLAND-RELEASE client=0 buffer=18 serial=25
+WAYLAND-INPUT key client=0 code=22 state=0 mods=0
+WAYLAND-INPUT key client=0 code=50 state=1 mods=0
+WAYLAND-ATTACH client=0 surface=14 buffer=18 x=0 y=0
+WAYLAND-COMMIT client=0 surface=14 buffer=18 1280x800 attach=0,0 pos=0,0 z=2 serial=28
+WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
+WAYLAND-BUF client=0 id=18 1280x800 fmt=0 p0=0xff07090f mid=0xff161b28
+WAYLAND-FRAME n=12
+WAYLAND-RELEASE client=0 buffer=18 serial=28
+WAYLAND-INPUT key client=0 code=50 state=0 mods=0
+WAYLAND-INPUT abs code=0 value=13219
+WAYLAND-INPUT abs code=1 value=17470
+WAYLAND-POINTER x=515 y=425 hit_client=0 hit_surface=14
+WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
+WAYLAND-BUF client=0 id=18 1280x800 fmt=0 p0=0xff07090f mid=0xff161b28
+WAYLAND-FRAME n=13
+WAYLAND-INPUT button-raw code=272 value=1
+WAYLAND-RAISE client=0 surface=14 z=3
+WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
+WAYLAND-BUF client=0 id=18 1280x800 fmt=0 p0=0xff07090f mid=0xff161b28
+WAYLAND-FRAME n=14
+WAYLAND-INPUT button client=0 button=272 state=1
+WAYLAND-ATTACH client=0 surface=14 buffer=18 x=0 y=0
+WAYLAND-COMMIT client=0 surface=14 buffer=18 1280x800 attach=0,0 pos=0,0 z=3 serial=31
+WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
+WAYLAND-BUF client=0 id=18 1280x800 fmt=0 p0=0xff07090f mid=0xff161b28
+WAYLAND-FRAME n=15
+WAYLAND-RELEASE client=0 buffer=18 serial=31
+WAYLAND-INPUT button-raw code=272 value=0
+WAYLAND-INPUT button client=0 button=272 state=0
+WAYLAND-INPUT key client=0 code=17 state=1 mods=0
+WAYLAND-ATTACH client=0 surface=14 buffer=18 x=0 y=0
+WAYLAND-COMMIT client=0 surface=14 buffer=18 1280x800 attach=0,0 pos=0,0 z=3 serial=34
+WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
+WAYLAND-BUF client=0 id=18 1280x800 fmt=0 p0=0xff07090f mid=0xff161b28
+WAYLAND-FRAME n=16
+WAYLAND-RELEASE client=0 buffer=18 serial=34
+WAYLAND-INPUT key client=0 code=17 state=0 mods=0
+WAYLAND-INPUT key client=0 code=19 state=1 mods=0
+WAYLAND-ATTACH client=0 surface=14 buffer=18 x=0 y=0
+WAYLAND-COMMIT client=0 surface=14 buffer=18 1280x800 attach=0,0 pos=0,0 z=3 serial=37
+WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
+WAYLAND-BUF client=0 id=18 1280x800 fmt=0 p0=0xff07090f mid=0xff161b28
+WAYLAND-FRAME n=17
+WAYLAND-RELEASE client=0 buffer=18 serial=37
+WAYLAND-INPUT key client=0 code=19 state=0 mods=0
+WAYLAND-INPUT key client=0 code=24 state=1 mods=0
+WAYLAND-ATTACH client=0 surface=14 buffer=18 x=0 y=0
+WAYLAND-COMMIT client=0 surface=14 buffer=18 1280x800 attach=0,0 pos=0,0 z=3 serial=40
+WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
+WAYLAND-BUF client=0 id=18 1280x800 fmt=0 p0=0xff07090f mid=0xff161b28
+WAYLAND-FRAME n=18
+WAYLAND-RELEASE client=0 buffer=18 serial=40
+WAYLAND-INPUT key client=0 code=24 state=0 mods=0
+WAYLAND-INPUT key client=0 code=49 state=1 mods=0
+WAYLAND-ATTACH client=0 surface=14 buffer=18 x=0 y=0
+WAYLAND-COMMIT client=0 surface=14 buffer=18 1280x800 attach=0,0 pos=0,0 z=3 serial=43
+WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
+WAYLAND-BUF client=0 id=18 1280x800 fmt=0 p0=0xff07090f mid=0xff161b28
+WAYLAND-FRAME n=19
+WAYLAND-RELEASE client=0 buffer=18 serial=43
+WAYLAND-INPUT key client=0 code=49 state=0 mods=0
+WAYLAND-INPUT key client=0 code=34 state=1 mods=0
+WAYLAND-ATTACH client=0 surface=14 buffer=18 x=0 y=0
+WAYLAND-COMMIT client=0 surface=14 buffer=18 1280x800 attach=0,0 pos=0,0 z=3 serial=46
+WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
+WAYLAND-BUF client=0 id=18 1280x800 fmt=0 p0=0xff07090f mid=0xff161b28
+WAYLAND-FRAME n=20
+WAYLAND-RELEASE client=0 buffer=18 serial=46
+WAYLAND-INPUT key client=0 code=34 state=0 mods=0
+WAYLAND-INPUT key client=0 code=28 state=1 mods=0
+GREETER-SUBMIT user=ferrum session=ferrum
+DM-AUTH-START user=ferrum session=ferrum
+NATIVEDYN-LD ok objs=23 libs=22 relocs=759 maps=44 map_bytes=847872 binding=eager loader_cycles=224249502 tsc_hz=24572234680
+WAYLAND-INPUT key client=0 code=28 state=0 mods=0
+DM-AUTH-PAM: Authentication failure
+DM-AUTH-FAIL worker=7 Authentication failure
+GREETER-FAIL code=7 msg=Authentication failure
+WAYLAND-ATTACH client=0 surface=14 buffer=18 x=0 y=0
+WAYLAND-COMMIT client=0 surface=14 buffer=18 1280x800 attach=0,0 pos=0,0 z=3 serial=50
+WAYLAND-DRAW items=1 first=1280x800 fmt=0 at=0,0 src0=0xff07090f srcmid=0xff161b28
+WAYLAND-BUF client=0 id=18 1280x800 fmt=0 p0=0xff07090f mid=0xff161b28
+WAYLAND-FRAME n=21
+WAYLAND-RELEASE client=0 buffer=18 serial=50
+
+PAM-SESSION: FAIL (1/2 firmware targets)
+make: *** [Makefile:1385: test-pam-session] Error 1

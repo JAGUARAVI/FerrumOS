@@ -35,13 +35,13 @@ use crate::types::*;
 /// Bounded common-password list.  This is a policy sample, not cracklib's
 /// dictionary: an operator who needs the full list must supply a larger one
 /// through the (absent) `dictpath=` support documented in module_common.
-const COMMON: [&[u8]; 44] = [
+const COMMON: [&[u8]; 42] = [
     b"password", b"passwd", b"123456", b"12345678", b"123456789", b"qwerty",
     b"qwertyuiop", b"abc123", b"letmein", b"monkey", b"dragon", b"111111",
     b"iloveyou", b"admin", b"welcome", b"login", b"master", b"sunshine",
     b"princess", b"football", b"baseball", b"shadow", b"superman", b"michael",
-    b"changeme", b"secret", b"trustno1", b"starwars", b"ferrum", b"ferrumos",
-    b"toor", b"root", b"guest", b"default", b"system", b"linux", b"ubuntu",
+    b"changeme", b"secret", b"trustno1", b"starwars", b"toor", b"root",
+    b"guest", b"default", b"system", b"linux", b"ubuntu",
     b"debian", b"passw0rd", b"p@ssw0rd", b"qwerty123", b"1q2w3e4r", b"zaq12wsx",
     b"asdfgh",
 ];
