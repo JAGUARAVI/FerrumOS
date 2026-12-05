@@ -204,10 +204,12 @@ def run(image: str, keep: bool) -> tuple[bool, str, bytes]:
         pw = geom["pass"]
         full.click(s, pw[0] + 40, pw[1] + pw[3] // 2, sw, sh)
         full.type_text(s, "ferrum")
+        full.select_session(s, SESSION_ID)
         full.key(s, "ret", 0.3)
         full.expect(s, b"GDM-GREETER-SUBMIT user=ferrum", start, 180)
         full.expect(s, b"GDM-AUTH-OK user=ferrum uid=1000", start, 900)
         full.expect(s, b"GDM-LOGIND-SESSION", start, 180)
+        full.expect(s, b"GDM-STATE-SAVE user=ferrum session=sway ok=1", start, 180)
         full.expect(s, b"FERRUM-SESSION-EXEC", start, 300)
         full.expect(s, (f"SESSION-START id={SESSION_ID}").encode(), start, 300)
         full.expect(s, b"DE-SESSION-MAP-OK", start, 1200)
@@ -224,7 +226,6 @@ def run(image: str, keep: bool) -> tuple[bool, str, bytes]:
 
         end = len(s.serial.all)
         s.qmp.key("q")
-        full.expect(s, b"GDM-STATE-SAVE user=ferrum", end, 300)
         full.expect(s, b"GDM-GREETER-RESTART", end, 120)
         full.expect(s, b"GDM-GREETER-READY", end, 900)
         text = bytes(s.serial.all)[end:]

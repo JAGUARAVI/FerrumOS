@@ -65,7 +65,7 @@ macro_rules! gdm_log {
 }
 
 const COMPOSITOR: &[u8] = b"/disk/bin/wayland-native";
-const GREETER: &[u8] = b"/disk/bin/greeter";
+const GREETER: &[u8] = b"/disk/bin/gdm-greeter";
 const SESSION_LAUNCHER: &[u8] = b"/disk/bin/ferrum-session";
 const DESKTOP: &[u8] = b"/disk/bin/ferrum-desktop";
 const DBUSD: &[u8] = b"/disk/bin/dbusd";
@@ -73,9 +73,9 @@ const LOGIND: &[u8] = b"/bin/logind";
 
 const GREETER_UID: u32 = 999;
 const GREETER_GID: u32 = 999;
-const GREETER_DIR: &[u8] = b"/tmp/ferrum-dm-greeter";
+const GREETER_DIR: &[u8] = b"/tmp/ferrum-gdm-greeter";
 const SESSION_DIR: &[u8] = b"/tmp/ferrum-dm-session";
-const GREETER_SOCK: &[u8] = b"/tmp/ferrum-dm-greeter/greeter.sock";
+const GREETER_SOCK: &[u8] = b"/tmp/ferrum-gdm-greeter/greeter.sock";
 const SESSION_SOCK: &[u8] = b"/tmp/ferrum-dm-session/session.sock";
 const DBUS_ADDR: &[u8] = b"/run/dbus/system_bus_socket";
 
@@ -383,8 +383,8 @@ fn save_gdm_state(user: &str, session: &str) {
     let _ = mkdir(SDDM_STATE_DIR);
     let mut tmp = SDDM_STATE.to_vec();
     tmp.extend_from_slice(b".tmp");
-    let ok = write_file(&tmp, body.as_bytes()) == 0
-        && rename(&tmp, SDDM_STATE) == 0;
+    let wrote = write_file(&tmp, body.as_bytes()) > 0;
+    let ok = wrote && rename(&tmp, SDDM_STATE) == 0;
     if !ok {
         // Fall back to a direct write so a filesystem without rename support
         // still remembers the choice; the content is not secret.
@@ -983,7 +983,7 @@ fn run_greeter(dm: &mut Dm) -> GreeterResult {
         }
         users_blob.push_str(&format!("{}:{}:{}\n", u.name, Dec(u.uid as i64), u.real_name));
     }
-    let users_path = b"/tmp/ferrum-dm-greeter/users.txt";
+    let users_path = b"/tmp/ferrum-gdm-greeter/users.txt";
     let _ = write_file(users_path, users_blob.as_bytes());
     let pid = spawn_ex(
         GREETER,
