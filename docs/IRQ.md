@@ -279,9 +279,14 @@ Evidence: `kernel/src/irq.rs` (`command`, `self_test`),
   and `irq` reports IOAPIC routing unavailable.
 * **No IOMMU interrupt remapping** (VT-d/AMD-Vi). MSI is not safe behind an
   active remapping unit; firmware must leave the IOMMU off or transparent.
-* **No interrupt steering or affinity.** Every device vector targets the BSP
-  LAPIC. APs own only their local timer and receive reschedule/TLB IPIs; no
-  device interrupt is delivered to an AP.
+  The platform report (`boot.iommu.vtd ... intremap=0 ecap_ir=1`) states the
+  unit's IR capability separately from the kernel not programming an IRT.
+* **No interrupt steering or affinity in the drivers.** Every driver vector
+  targets the BSP LAPIC; APs own only their local timer and receive
+  reschedule/TLB IPIs.  `kernel/src/msix.rs` can program an arbitrary MSI-X
+  entry and move a live vector to an AP, and `make test-platform` proves it
+  with the `edu` device (`msix affinity 1` -> 8 delivered on CPU1, 0 on the
+  BSP), but no shipped driver uses multi-vector steering yet.
 * **One NVMe completion vector** shared by the admin and I/O queues. No
   multi-vector per queue, interrupt coalescing or per-CPU completion queues.
 * **No MSI-X table remapping** when the table is in a different BIR than the

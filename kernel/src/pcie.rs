@@ -1060,6 +1060,36 @@ impl PcieDevice {
 
 pub const MAX_PCIE: usize = 128;
 
+/// Cached enumeration result.  `PcieDevice` is large (capability lists,
+/// bridge windows, SR-IOV BAR sizes); building the 128-entry array on a task
+/// stack would blow the 48 KiB task-stack budget when sysfs reads a platform
+/// attribute.  `report()` refreshes it at boot and `cached_*` readers use it.
+static mut CACHE: [PcieDevice; MAX_PCIE] = [PcieDevice::empty(); MAX_PCIE];
+static CACHE_COUNT: AtomicU32 = AtomicU32::new(0);
+
+fn refresh_cache() {
+    let mut n = 0usize;
+    {
+        let out = unsafe { &mut *core::ptr::addr_of_mut!(CACHE) };
+        n = enumerate(out);
+    }
+    CACHE_COUNT.store(n as u32, Ordering::Release);
+}
+
+/// Number of PCIe functions from the last boot-time enumeration.
+pub fn cached_count() -> u32 {
+    CACHE_COUNT.load(Ordering::Acquire)
+}
+
+/// One cached device, copied out (the entry itself is too large to return
+/// by reference safely while other readers exist).
+pub fn cached_at(i: usize) -> Option<PcieDevice> {
+    if i >= cached_count() as usize {
+        return None;
+    }
+    Some(unsafe { core::ptr::read(core::ptr::addr_of!(CACHE[i])) })
+}
+
 /// Depth-first enumeration from bus 0.  Bridges are descended only when they
 /// have a programmed secondary bus; a bridge with secondary 0 has no devices
 /// behind it yet (firmware has not configured it, and this kernel never
@@ -1276,10 +1306,15 @@ pub fn report() {
         bad,
         if bad == 0 { "ok" } else { "FAIL" }
     );
-    let mut devs = [PcieDevice::empty(); MAX_PCIE];
-    let n = enumerate(&mut devs);
+    refresh_cache();
+    let n = cached_count() as usize;
     crate::sprintln!("boot.pci.devices {}", n);
-    for d in devs[..n].iter() {
+    for d in 0..n {
+        let d = match cached_at(d) {
+            Some(v) => v,
+            None => break,
+        };
+        let d = &d;
         let (bus, dev, func) = d.addr;
         crate::sprintln!(
             "boot.pci.dev {:02x}:{:02x}.{} {:04x}:{:04x} {} pcie={} type={} link={}x{}",

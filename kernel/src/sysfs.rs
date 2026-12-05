@@ -3627,11 +3627,14 @@ fn emit_platform(e: Entry, out: &mut Sink) -> Result<(), i64> {
             Ok(())
         }
         K_PLATFORM_PCIE_DEVICES => {
-            let mut devs =
-                [crate::pcie::PcieDevice::empty(); crate::pcie::MAX_PCIE];
-            let n = crate::pcie::enumerate(&mut devs);
+            // Use the boot-time cache: the 128-entry array is too large for
+            // a task stack (it would push the Linux read path over the
+            // 48 KiB task-stack budget).
+            let n = crate::pcie::cached_count() as usize;
             out.line(format_args!("{}\n", n));
-            for d in devs[..n].iter() {
+            for i in 0..n {
+                let Some(d) = crate::pcie::cached_at(i) else { break };
+                let d = &d;
                 out.line(format_args!(
                     "{:04x}:{:04x}@{:02x}:{:02x}.{} pcie={} type={}\n",
                     d.vendor,
