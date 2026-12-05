@@ -7,8 +7,13 @@ name = "ferrum-ffs2-core"
 version = "0.1.0"
 
 [[package]]
+name = "ferrum-gpu-core"
+version = "0.1.0"
+
+[[package]]
 name = "ferrum-kernel"
 version = "0.1.0"
 dependencies = [
  "ferrum-ffs2-core",
+ "ferrum-gpu-core",
 ]

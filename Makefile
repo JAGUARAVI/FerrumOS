@@ -171,7 +171,9 @@ KERNEL_SRCS := $(wildcard $(KERNEL_DIR)/src/*) \
                $(KERNEL_DIR)/Cargo.toml $(KERNEL_DIR)/Cargo.lock \
                $(KERNEL_DIR)/linker.ld $(KERNEL_DIR)/.cargo/config.toml \
                $(wildcard ffs2/core/src/*.rs) \
-               $(wildcard kernel/ffs2_core/src/*.rs) kernel/ffs2_core/Cargo.toml
+               $(wildcard kernel/ffs2_core/src/*.rs) kernel/ffs2_core/Cargo.toml \
+               $(wildcard gpu/core/src/*.rs) gpu/core/Cargo.toml \
+               $(wildcard kernel/gpu_core/src/*.rs) kernel/gpu_core/Cargo.toml
 LINUX_FIXTURE := compat/artifacts/linux-hello
 BOOT_SRCS   := boot/stage1.S boot/stage2.S tools/build_boot.sh
 UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
@@ -2178,6 +2180,14 @@ test-virgl: $(KERNEL_BIN) $(STAGE1) $(STAGE2) ffs2-tools
 	@echo "== Mesa virgl EGL/GLES2 3D + host readback (BIOS, TCG, virtio-gpu-gl)"
 	@set -eu; python3 tests/gpu/virgl_test.py
 
+# Native AMD/NVIDIA GPU stack: the driver sequencing (probe, PSP/SMU, GSP,
+# GMC/PFIFO, rings and fences, EDID/DP, modeset) runs against the in-tree
+# register model, and the guest proves the driver declines cleanly when no
+# matching hardware is present.  There is no physical AMD/NVIDIA card here.
+test-gpu-hw: $(BIOS_IMG) $(KERNEL_BIN)
+	@echo "== native AMD/NVIDIA GPU stack (host driver suite + guest enumeration)"
+	@set -eu; python3 tests/gpu/native_test.py
+
 # Full EGL/GBM window-surface -> ADDFB2 -> direct virgl scanout path.  The
 # client is a real Mesa virgl client; the kernel binds the host virgl texture
 # to scanout 0 and the gate proves the exact resource id from live KMS state
@@ -2491,6 +2501,7 @@ help:
 	@echo "  make test-gpu      GPU M1: feature/capset probe, GEM, virgl 3D clear/readback"
 	@echo "  make test-egl      Mesa softpipe EGL/GLES2 + GBM + render node + wl_shm"
 	@echo "  make test-virgl    Mesa virgl 3D EGL/GLES2 + host pixel readback"
+	@echo "  make test-gpu-hw   native AMD/NVIDIA driver suite + guest enumeration"
 	@echo "  make test-egl-gbm  Mesa virgl EGL/GBM -> ADDFB2 direct scanout + QEMU trace"
 	@echo "  make test-dmabuf   GBM/EGL -> linux-dmabuf -> compositor PRIME import -> scanout"
 	@echo "  make test-gl-clients  real Xwayland GLX glxinfo/glxgears + GTK3/4 GL (QMP)"

@@ -212,39 +212,39 @@ const DRM_CLOEXEC: u32 = 0o2000000;
 // VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM = 2.
 const VIRTIO_GPU_FORMAT_XRGB8888: u32 = 2;
 
-const DRM_IOCTL_BASE: u8 = b'd';
-const DRM_IOCTL_VERSION: u8 = 0x00;
+pub const DRM_IOCTL_BASE: u8 = b'd';
+pub const DRM_IOCTL_VERSION: u8 = 0x00;
 const DRM_IOCTL_GET_UNIQUE: u8 = 0x01;
-const DRM_IOCTL_GET_MAGIC: u8 = 0x02;
+pub const DRM_IOCTL_GET_MAGIC: u8 = 0x02;
 const DRM_IOCTL_GEM_CLOSE: u8 = 0x09;
-const DRM_IOCTL_GET_CAP: u8 = 0x0c;
+pub const DRM_IOCTL_GET_CAP: u8 = 0x0c;
 const DRM_IOCTL_SET_CLIENT_CAP: u8 = 0x0d;
-const DRM_IOCTL_AUTH_MAGIC: u8 = 0x11;
-const DRM_IOCTL_SET_MASTER: u8 = 0x1e;
-const DRM_IOCTL_DROP_MASTER: u8 = 0x1f;
+pub const DRM_IOCTL_AUTH_MAGIC: u8 = 0x11;
+pub const DRM_IOCTL_SET_MASTER: u8 = 0x1e;
+pub const DRM_IOCTL_DROP_MASTER: u8 = 0x1f;
 const DRM_IOCTL_WAIT_VBLANK: u8 = 0x3a;
 const DRM_IOCTL_PRIME_HANDLE_TO_FD: u8 = 0x2d;
 const DRM_IOCTL_PRIME_FD_TO_HANDLE: u8 = 0x2e;
-const DRM_IOCTL_MODE_GETRESOURCES: u8 = 0xa0;
-const DRM_IOCTL_MODE_GETCRTC: u8 = 0xa1;
-const DRM_IOCTL_MODE_GETFB: u8 = 0xad;
-const DRM_IOCTL_MODE_ADDFB: u8 = 0xae;
-const DRM_IOCTL_MODE_RMFB: u8 = 0xaf;
-const DRM_IOCTL_MODE_SETCRTC: u8 = 0xa2;
+pub const DRM_IOCTL_MODE_GETRESOURCES: u8 = 0xa0;
+pub const DRM_IOCTL_MODE_GETCRTC: u8 = 0xa1;
+pub const DRM_IOCTL_MODE_GETFB: u8 = 0xad;
+pub const DRM_IOCTL_MODE_ADDFB: u8 = 0xae;
+pub const DRM_IOCTL_MODE_RMFB: u8 = 0xaf;
+pub const DRM_IOCTL_MODE_SETCRTC: u8 = 0xa2;
 const DRM_IOCTL_MODE_GETGAMMA: u8 = 0xa4;
 const DRM_IOCTL_MODE_SETGAMMA: u8 = 0xa5;
-const DRM_IOCTL_MODE_GETENCODER: u8 = 0xa6;
-const DRM_IOCTL_MODE_GETCONNECTOR: u8 = 0xa7;
+pub const DRM_IOCTL_MODE_GETENCODER: u8 = 0xa6;
+pub const DRM_IOCTL_MODE_GETCONNECTOR: u8 = 0xa7;
 const DRM_IOCTL_MODE_GETPROPERTY: u8 = 0xaa;
 const DRM_IOCTL_MODE_GETPROPBLOB: u8 = 0xac;
-const DRM_IOCTL_MODE_PAGE_FLIP: u8 = 0xb0;
-const DRM_IOCTL_MODE_DIRTYFB: u8 = 0xb1;
-const DRM_IOCTL_MODE_CREATE_DUMB: u8 = 0xb2;
-const DRM_IOCTL_MODE_MAP_DUMB: u8 = 0xb3;
+pub const DRM_IOCTL_MODE_PAGE_FLIP: u8 = 0xb0;
+pub const DRM_IOCTL_MODE_DIRTYFB: u8 = 0xb1;
+pub const DRM_IOCTL_MODE_CREATE_DUMB: u8 = 0xb2;
+pub const DRM_IOCTL_MODE_MAP_DUMB: u8 = 0xb3;
 const DRM_IOCTL_MODE_DESTROY_DUMB: u8 = 0xb4;
 const DRM_IOCTL_MODE_GETPLANERESOURCES: u8 = 0xb5;
 const DRM_IOCTL_MODE_GETPLANE: u8 = 0xb6;
-const DRM_IOCTL_MODE_ADDFB2: u8 = 0xb8;
+pub const DRM_IOCTL_MODE_ADDFB2: u8 = 0xb8;
 const DRM_IOCTL_MODE_OBJ_GETPROPERTIES: u8 = 0xb9;
 const DRM_IOCTL_MODE_GETFB2: u8 = 0xce;
 const DRM_IOCTL_SYNCOBJ_CREATE: u8 = 0xbf;
@@ -1081,7 +1081,7 @@ impl DrmClient {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct DrmVersion {
+pub struct DrmVersion {
     major: i32,
     minor: i32,
     patchlevel: i32,
@@ -2812,6 +2812,16 @@ fn write_mode_name(m: &mut DrmModeModeinfo, w: u32, h: u32) {
     m.name[copy] = 0;
 }
 
+/// Public wrappers so the native GPU card shares the checked user-copy
+/// helpers instead of reimplementing them.
+pub unsafe fn read_struct_user<T: Copy>(pml4: u64, ptr: u64) -> Result<T, i32> {
+    read_struct(pml4, ptr)
+}
+
+pub unsafe fn write_struct_user<T: Copy>(pml4: u64, ptr: u64, value: &T) -> Result<(), i32> {
+    write_struct(pml4, ptr, value)
+}
+
 unsafe fn read_struct<T: Copy>(pml4: u64, ptr: u64) -> Result<T, i32> {
     if ptr == 0 {
         return Err(EFAULT);
@@ -3371,6 +3381,10 @@ unsafe fn install_dmabuf_fd(slot: usize, cloexec: bool) -> i64 {
 
 /// Drop the GEM reference owned by a closing dma-buf descriptor.
 pub unsafe fn dmabuf_release(id: u16) -> bool {
+    if id & crate::drm_hw::DMABUF_NATIVE != 0 {
+        return crate::drm_hw::dmabuf_release(id);
+    }
+
     if !present() {
         return false;
     }
@@ -3387,6 +3401,10 @@ unsafe fn dmabuf_object(id: u16) -> Option<Gem> {
 }
 
 pub unsafe fn dmabuf_size(id: u16) -> u64 {
+    if id & crate::drm_hw::DMABUF_NATIVE != 0 {
+        return crate::drm_hw::dmabuf_size(id);
+    }
+
     let _g = DRM_LOCK.lock();
     dmabuf_object(id).map(|g| g.size).unwrap_or(0)
 }
@@ -3421,6 +3439,11 @@ unsafe fn dmabuf_sync_obj(gem: &Gem) -> i64 {
 }
 
 pub unsafe fn dmabuf_sync(id: u16) -> i64 {
+    if id & crate::drm_hw::DMABUF_NATIVE != 0 {
+        // Native surfaces are coherent system memory; a sync is a no-op that
+        // reports success only for a live object.
+        return if crate::drm_hw::dmabuf_size(id) != 0 { 0 } else { -2 };
+    }
     if !present() {
         return ENODEV as i64;
     }
@@ -3442,6 +3465,19 @@ pub unsafe fn dmabuf_read(
 ) -> i64 {
     if len == 0 {
         return 0;
+    }
+    if id & crate::drm_hw::DMABUF_NATIVE != 0 {
+        let size = crate::drm_hw::dmabuf_size(id);
+        if *offset >= size {
+            return 0;
+        }
+        let want = (size - *offset).min(len as u64) as usize;
+        let n = crate::drm_hw::dmabuf_read_user(id, *offset, pml4, ptr, want);
+        if n < 0 {
+            return n;
+        }
+        *offset = offset.saturating_add(n as u64);
+        return n;
     }
     let _g = DRM_LOCK.lock();
     let Some(gem) = dmabuf_object(id) else {
@@ -3478,6 +3514,19 @@ pub unsafe fn dmabuf_write(
     if len == 0 {
         return 0;
     }
+    if id & crate::drm_hw::DMABUF_NATIVE != 0 {
+        let size = crate::drm_hw::dmabuf_size(id);
+        if *offset >= size {
+            return 0;
+        }
+        let want = (size - *offset).min(len as u64) as usize;
+        let n = crate::drm_hw::dmabuf_write_user(id, *offset, pml4, ptr, want);
+        if n < 0 {
+            return n;
+        }
+        *offset = offset.saturating_add(n as u64);
+        return n;
+    }
     let _g = DRM_LOCK.lock();
     let Some(gem) = dmabuf_object(id) else {
         return EBADF as i64;
@@ -3510,6 +3559,9 @@ pub unsafe fn mmap_dmabuf(
     off: u64,
     writable: bool,
 ) -> i64 {
+    if id & crate::drm_hw::DMABUF_NATIVE != 0 {
+        return crate::drm_hw::mmap_dmabuf(pml4, id, va, len, off, writable);
+    }
     if !present() {
         return ENODEV as i64;
     }

@@ -1,0 +1,14 @@
+[package]
+name = "ferrum-gpu-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "FerrumOS vendor-neutral GPU core: PCI registry, VRAM/GTT, rings/fences, KMS, EDID/DP, ATOM/VBIOS, PSP/SMU and GSP/GPFIFO sequencing"
+
+[lib]
+name = "gpu_core"
+path = "src/lib.rs"
+
+# Standalone workspace: the kernel includes these modules by path through a thin
+# no_std wrapper, and the host runs the unit tests here.
+[workspace]

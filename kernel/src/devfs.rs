@@ -33,6 +33,9 @@ pub const ROLE_SND_TIMER: u8 = 16;
 /// Device registered at runtime by a loadable kernel module.
 pub const ROLE_MODULE: u8 = 17;
 pub const ROLE_SND_PCM_CAPTURE: u8 = 18;
+/// Native AMD/NVIDIA KMS card (`card1`), a second DRM node with its own
+/// driver backend.
+pub const ROLE_DRM_HW: u8 = 19;
 const ROLE_UNUSED: u8 = 0xff;
 
 pub const PARENT_DEV: u8 = 0;
@@ -59,7 +62,7 @@ pub struct DevInfo {
 
 const NO_EV: u8 = 0xff;
 
-const DEVICES: [DevInfo; 23] = [
+const DEVICES: [DevInfo; 24] = [
     DevInfo { name: "null", parent: PARENT_DEV, major: 1, minor: 3, mode: 0o20666, role: ROLE_NULL, evdev: NO_EV },
     DevInfo { name: "zero", parent: PARENT_DEV, major: 1, minor: 5, mode: 0o20666, role: ROLE_ZERO, evdev: NO_EV },
     DevInfo { name: "full", parent: PARENT_DEV, major: 1, minor: 7, mode: 0o20666, role: ROLE_FULL, evdev: NO_EV },
@@ -81,6 +84,9 @@ const DEVICES: [DevInfo; 23] = [
     DevInfo { name: "card0", parent: PARENT_DRI, major: 226, minor: 0, mode: 0o20666, role: ROLE_DRM, evdev: NO_EV },
     // Render-only node: no KMS/mode/dumb ioctls, but GEM/PRIME/syncobj work.
     DevInfo { name: "renderD128", parent: PARENT_DRI, major: 226, minor: 128, mode: 0o20666, role: ROLE_DRM_RENDER, evdev: NO_EV },
+    // Native AMD/NVIDIA KMS card.  A client reaches it only when a driver
+    // bound; `visible()` keeps the node out of the tree otherwise.
+    DevInfo { name: "card1", parent: PARENT_DRI, major: 226, minor: 1, mode: 0o20666, role: ROLE_DRM_HW, evdev: NO_EV },
     // Playback-only raw PCM; the 14:4 number follows the conventional
     // /dev/audio assignment but no OSS ioctl surface is implemented.
     DevInfo { name: "audio", parent: PARENT_DEV, major: 14, minor: 4, mode: 0o20666, role: ROLE_AUDIO, evdev: NO_EV },
@@ -96,8 +102,10 @@ const DEVICES: [DevInfo; 23] = [
     DevInfo { name: "timer", parent: PARENT_SND, major: 116, minor: 33, mode: 0o20666, role: ROLE_SND_TIMER, evdev: NO_EV },
 ];
 
+// Fixed rows before evdev are 9; six evdev nodes follow; then seven more
+// (card0, renderD128, card1, audio, audioctl, and the four ALSA nodes).
 const _: () = assert!(
-    FIRST_EVDEV_ID as usize + EVDEV_COUNT as usize + 8 == DEVICES.len()
+    FIRST_EVDEV_ID as usize + EVDEV_COUNT as usize + 9 == DEVICES.len()
 );
 
 /// First devfs id owned by a loadable module.  The fixed table keeps ids
@@ -321,7 +329,7 @@ pub fn open_desc(kind: u8, id: u16) -> Result<u64, i64> {
         return Ok(0);
     }
     match info(id).map(|d| d.role) {
-        Some(ROLE_DRM) | Some(ROLE_DRM_RENDER) => {
+        Some(ROLE_DRM) | Some(ROLE_DRM_RENDER) | Some(ROLE_DRM_HW) => {
             crate::drm::client_open().ok_or(-12i64) // ENOMEM
         }
         Some(ROLE_EVDEV) => {
@@ -348,7 +356,9 @@ pub fn release_desc(kind: u8, id: u16, token: u64) {
         return;
     }
     match info(id).map(|d| d.role) {
-        Some(ROLE_DRM) | Some(ROLE_DRM_RENDER) => crate::drm::client_release(token),
+        Some(ROLE_DRM) | Some(ROLE_DRM_RENDER) | Some(ROLE_DRM_HW) => {
+            crate::drm::client_release(token)
+        }
         Some(ROLE_EVDEV) => crate::evdev::consumer_release(info(id).unwrap().evdev),
         Some(ROLE_SND_PCM) => crate::alsa::pcm_release(),
         Some(ROLE_MODULE) => crate::module::dev_release(id),
@@ -444,6 +454,7 @@ pub fn visible(id: u16) -> bool {
     match d.role {
         ROLE_EVDEV => crate::evdev::present(d.evdev),
         ROLE_DRM | ROLE_DRM_RENDER => crate::drm::present(),
+        ROLE_DRM_HW => crate::drm_hw::present(),
         ROLE_AUDIO | ROLE_AUDIOCTL => crate::hda::present(),
         // The ALSA nodes are static devfs rows; without the HDA controller
         // they must not be visible to `/dev` population, `/sys/dev/char` or
@@ -470,6 +481,7 @@ pub fn readiness(id: u16, offset: u64) -> Option<(bool, bool, bool)> {
         ROLE_EVDEV => (crate::evdev::pending(d.evdev, offset), false, false),
         ROLE_DRM => (crate::drm::flip_events_pending() != 0, false, false),
         ROLE_DRM_RENDER => (false, false, false),
+        ROLE_DRM_HW => (false, false, false),
         ROLE_AUDIO => (false, crate::hda::writable(), false),
         ROLE_AUDIOCTL => (false, true, false),
         ROLE_SND_PCM => (
@@ -751,6 +763,7 @@ pub unsafe fn ioctl(
         ROLE_EVDEV => crate::evdev::ioctl(d.evdev, cmd, arg, pml4),
         ROLE_DRM => crate::drm::ioctl_dev(id as u8, offset, cmd, arg, pml4),
         ROLE_DRM_RENDER => crate::drm::ioctl_dev(id as u8, offset, cmd, arg, pml4),
+        ROLE_DRM_HW => crate::drm_hw::ioctl_dev(offset, cmd, arg, pml4),
         ROLE_AUDIO => crate::hda::audio::ioctl_audio(cmd, arg, pml4),
         ROLE_AUDIOCTL => crate::hda::audio::ioctl_control(cmd, arg, pml4),
         ROLE_SND_PCM => crate::alsa::pcm_ioctl(cmd, arg, pml4, nonblock),

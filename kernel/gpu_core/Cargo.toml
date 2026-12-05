@@ -1,0 +1,14 @@
+[package]
+name = "ferrum-gpu-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Thin no_std wrapper that compiles the in-tree GPU core into the kernel"
+
+[lib]
+name = "gpu_core"
+path = "src/lib.rs"
+
+# Standalone workspace: this wrapper is a kernel dependency, not a member of
+# the host-test workspace at gpu/core.
+[workspace]
