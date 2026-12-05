@@ -17,7 +17,7 @@ VM, no libc in the native binaries, and no Linux desktop session.
 | Linux-ABI compositor `/disk/bin/wayland` | **Bounded** | Same protocol core built with `std`/glibc; used to host Linux-ABI clients. |
 | Text clipboard | **Bounded** | `wl_data_device` selection and DnD payloads; one text MIME family. No images, primary selection or history. |
 | GTK3/GTK4 windows | **Partial** | One 480x240 hello window per toolkit on the shipped compositor. No GTK session, portals, settings or application suite. |
-| GNOME Shell 46 (packaged) | **Bounded M1, gate PASS** | The real Ubuntu 24.04 GNOME Shell 46.0 / Mutter 46.2 / GJS 1.80.2 runtime is the `ferrum-gnome-46.2` `.fpkg` v2 package (2666 files, 244,587,473 bytes installed, package SHA-256 `92d13f90…6226`), installed by the guest `pkg` manager and started by `ferrum-session --session gnome`.  The shell is a nested `--wayland --no-x11` compositor on the native `wl_shm` compositor, hosted by Xwayland 24.1.6 and a minimal X11 WM.  The 2026-12-02 fresh transaction installed all four packages, rebooted, listed the descriptor, mapped the 800x600 stage and painted the packaged wallpaper across the desktop (`wallpaper_red=99830`, `fraction=0.8757`); `pkg verify` returned OK and host fsck passed.  Mutter/Cogl selects the guest virgl renderer in `--headless --virtual-monitor` mode (`make test-gnome-gpu`) and in the nested X11 session; the native compositor imports Xwayland's `wl_drm` prime buffers and calls `FERRUM_DMABUF_SYNC` before compositing.  `gnome_test.py --mode nested --gpu require` paints the non-black 800x600 GNOME stage (`wallpaper=25896`).  The package QMP gate keeps the softpipe fallback by default; presentation is GPU render + CPU composite, not dmabuf scanout.  No gnome-session, GDM, system bus, gsd/logind settings daemons, colord, ibus, inner Xwayland, physical-GPU or physical-hardware claim. |
+| GNOME Shell 46 (packaged) | **Bounded M1, gate PASS** | The real Ubuntu 24.04 GNOME Shell 46.0 / Mutter 46.2 / GJS 1.80.2 runtime is the `ferrum-gnome-46.2` `.fpkg` v2 package (2666 files, 244,587,473 bytes installed, package SHA-256 `92d13f90…6226`), installed by the guest `pkg` manager and started by `ferrum-session --session gnome`.  The shell is a nested `--wayland --no-x11` compositor on the native `wl_shm` compositor, hosted by Xwayland 24.1.6 and a minimal X11 WM.  The 2026-12-02 fresh transaction installed all four packages, rebooted, listed the descriptor, mapped the 800x600 stage and painted the packaged wallpaper across the desktop (`wallpaper_red=99830`, `fraction=0.8757`); `pkg verify` returned OK and host fsck passed.  Mutter/Cogl selects the guest virgl renderer in `--headless --virtual-monitor` mode (`make test-gnome-gpu`) and in the nested X11 session; the native compositor imports Xwayland's `wl_drm` prime buffers and calls `FERRUM_DMABUF_SYNC` before compositing.  `gnome_test.py --mode nested --gpu require` paints the non-black 800x600 GNOME stage (`wallpaper=25896`).  The package QMP gate keeps the softpipe fallback by default; presentation is GPU render + CPU composite, not dmabuf scanout.  The installable DM gate also drives desktop use inside that session with a packaged GNOME Shell extension: Activities overview (Super + live window thumbnails), the app grid, launching a packaged GTK3 app from the Shell, Mutter move/resize/maximize/alt-tab and a second workspace, Settings (`gnome-control-center system`) with live pixels, the Shell's Eval/Extensions/Screenshot D-Bus interfaces, a real `org.freedesktop.Notifications` banner, `org.gnome.ScreenSaver` lock/unlock, and a native logind suspend inhibitor; see `### Desktop use beyond the painted shell` below.  No gnome-session, GDM, system bus, gsd/logind settings daemons, colord, ibus, inner Xwayland, physical-GPU or physical-hardware claim. |
 | Hyprland 0.42 (nested) | **Bounded M1** | Real Hyprland 0.42.0 + Aquamarine 0.2.0 through the Linux ABI, nested `WAYLAND-1` xdg_toplevel on the native `wl_shm` compositor; when the host virgl probe succeeds, Mesa virgl renders on the virtio-gpu render node and the output FBO is read back into a `wl_shm` swapchain (`make test-de-hyprland`), otherwise Mesa softpipe. GTK3 session client.  `make test-de-hyprland` installs the real `.fpkg` set from a local repo, reboots, launches through the DM `ferrum-session`, and proves QMP pixels, pointer/keyboard delivery and a clean exit. The same DM path with an unprivileged uid (`make test-dm-hyprland` on `34363307`) selects virgl after the devtmpfs mode fix and proves green/blue then red/yellow QMP pixels, input, logout to the greeter and logind poweroff. No dmabuf, DRM scanout, zero-copy, Xwayland, GNOME/KDE parity or physical-hardware claim; libgallium is a staged image asset under the v1 package caps. |
 | Sway 1.9 (nested) | **Bounded M1** | Real Ubuntu Sway 1.9 / wlroots 0.17 through the Linux ABI on the nested pixman software renderer, hosting a GTK3 session shell. `ferrum-sway` is fully package-installed (Sway, swaybg wallpaper and the static `sway-session` helper) and `make test-dm-sway` proves typed greeter -> PAM -> logind -> installed Sway -> QMP wallpaper/client pixels/input -> logout -> painted greeter -> logind poweroff. No DRM/GBM/EGL, swaybar/lock/idle, portal, Xwayland, multi-output or physical-hardware claim. |
 | KDE/Xfce/Weston | **Not implemented** | No session manager or toolkit-desktop integration; the bounded guest Mesa virgl EGL/GBM path exists, but none of these desktops is integrated. |
@@ -1401,6 +1401,62 @@ Evidence is in
 partial runs remain in the parent directory for provenance.  The
 2026-11-28 KVM mapped reference under
 `tests/desktop/evidence-gnome-2026-11-28/mapped/` is separate.
+
+### Desktop use beyond the painted shell
+
+The installable-session gate also drives the session the way a user does.
+Nothing below is a separate desktop implementation: every step runs inside
+the same packaged GNOME Shell the login lane starts.
+
+**Control path.**  `ferrum-gnome` carries a normal GNOME Shell extension,
+`ferrum-gnome-test.ferrum.invalid` (installed under
+`/disk/usr/share/gnome-shell/extensions` and enabled by `gnome-launch`'s
+session settings).  The extension turns on the shell's development *unsafe
+mode* — the same state Looking Glass' debug flag sets, which is what makes
+`org.gnome.Shell.Eval` reachable — and exports `org.ferrum.GnomeTest` on the
+session bus with `State`, `Eval`, `ActivateApp`, `LaunchSettings`,
+`ShowOverview`, `ShowApps`, `HideOverview` and `Workspace`.  `State` reports
+the shell's own view of the session: `overview.visible`,
+`appDisplay.active`, the workspace count/index, the Mutter window list with
+each `get_frame_rect()`, the focused window, and the notification-tray
+banner/notification state.  It is a test surface, not a desktop feature; a
+session without the package simply has no such object.
+
+**Coverage (asserted, not inferred).**
+
+| Step | What is driven | What is required |
+|---|---|---|
+| App launch | `Shell.AppSystem.lookup_app('org.ferrum.GnomeApp.desktop').open_new_window()` — the desktop entry the package carries | the app's own `GNOME-APP-READY`, a real Mutter window whose `get_frame_rect()` is at least 200x150, and its four quadrant colours in QMP pixels |
+| Window management | `move_frame`, `move_resize_frame`, `maximize`/`unmaximize` on that window | shell-reported frame position/size changes, `maximized` state, and repainted quadrants after the resize |
+| Alt-tab | QMP Alt held across Tab | focus moves to a different window in the shell's window list |
+| Second workspace | `change_workspace()` + `Workspace(1)`/`Workspace(0)` | `active_workspace` 1 then 0, the window's `workspace` is 1, and the app's quadrants are absent from the painted first workspace |
+| Activities overview | QMP Super (`meta_l`) | `overview_visible` true, a pixel change over the client area, at least one live window thumbnail in the overview, then false after the second Super |
+| Hot corner | absolute pointer moved into the stage origin | recorded as triggered/not-triggered; the pointer-pressure path is a *non-claim* when a synthetic absolute pointer does not satisfy the barrier |
+| App grid | Super+A chord, falling back to the shell's `showApps()` | `appDisplay.active`, a pixel change, and the packaged app id in the shell's installed-app list |
+| Settings | `LaunchSettings('system')` -> `/disk/bin/gnome-control-center system` | a `Settings` window in the shell's list, a large light GTK4 body and dark text pixels in QMP |
+| Shell D-Bus | `org.gnome.Shell.Eval`, `org.gnome.Shell.Extensions.ListExtensions`/`ShellVersion`, `org.gnome.Shell.Screenshot.Screenshot`, `org.gnome.Shell.Introspect` | Eval replies; Extensions reports the running GNOME version and its extension map; Screenshot writes a real PNG (or the sender-allowlist refusal is recorded); Introspect's `AccessDenied` is recorded verbatim |
+| Notification | `org.freedesktop.Notifications.Notify` to the shell's own FDO daemon | a returned notification id, the tray's `banner_visible`/notification count, and a top-right QMP pixel change |
+| Lock/unlock | `org.gnome.ScreenSaver.Lock`, `GetActive`, `SetActive(false)` | `GetActive` true, the lock shield painted over the desktop, then false and the desktop repainted |
+| Inhibit | native `/bin/loginctl inhibit --what sleep --mode block` (the fd-negotiated path `gdbus` cannot request) | `LOGINCTL-INHIBIT-READY`, the inhibitor in `ListInhibitors`, and `CanSuspend` refusing (this logind answers `na`) |
+
+`pkg verify ferrum-gnome` still covers every installed payload (3512 files,
+~283 MB) and the gate still ends in the DM logout -> painted greeter ->
+`loginctl` count 0 -> greeter poweroff -> logind poweroff -> host fsck chain.
+
+**Non-claims.**  The overview/grid/lock steps run under
+`--nested --wayland --no-x11` on the native `wl_shm` compositor, so they are
+not GNOME-on-DRM, GDM or gnome-session parity.  The hot corner's
+pointer-pressure trigger is measured but not asserted.  The screenshot
+interface's sender allowlist and `org.gnome.Shell.Introspect`'s
+`AccessDenied` are reported as the real behaviour, not bypassed.  The unlock
+dialog's GDM verifier service is not in the package: `Lock` proves the shield
+paints and `GetActive` is true, and the gate unlocks through the shell's own
+`deactivate()` path (recorded as `unlock_path=shell-deactivate`) rather than
+claiming PAM-backed unlock.  The inhibitor is held for a bounded window by the
+native client, not persisted by a session daemon.  There is no
+accessibility/AT-SPI, IME, portal or hardware-GPU claim; presentation is still
+virgl render + CPU readback/composite.  Extension-version validation and
+third-party extension installation are not exercised.
 
 ## Coverage and limits
 

@@ -1376,10 +1376,13 @@ test-dm-sway: $(BIOS_IMG) $(FFS2_IMG) $(KERNEL_BIN) $(HOSTFS_BIN) \
 # to a repainted greeter, run pkg verify, power off through logind and fsck
 # the image.  This uses the existing DM/PAM/logind/session architecture; it
 # is not GDM, gnome-session or GNOME OS parity.  See docs/DESKTOP.md.
+# The desktop-use coverage (overview/app grid/window management/Settings/
+# Shell D-Bus/notifications/lock/inhibit) lives in tests/desktop/gnome_use.py
+# and runs inside this same installable-session gate.
 test-dm-gnome: $(BIOS_IMG) $(KERNEL_BIN) $(HOSTFS_BIN) ffs2-tools \
                $(AUTH_ETC_STAMP) $(PAM_STAMP) $(DM_STAMP) $(USER_STAMP) \
                $(WAYLAND_NATIVE_ELF) $(BUILD)/de-session-client
-	@echo "== DM -> installed ferrum-gnome .fpkg -> PAM/logind -> GNOME 46 virgl -> logout -> poweroff (BIOS, QMP)"
+	@echo "== DM -> installed ferrum-gnome .fpkg -> PAM/logind -> GNOME 46 virgl -> desktop use -> logout -> poweroff (BIOS, QMP)"
 	@set -eu; QEMU_SLOTS=1 python3 tests/desktop/dm_gnome_test.py --gpu require --evidence build/dm-gnome-evidence
 
 # Real Ubuntu GNOME Shell 46 / Mutter 46.2 / GJS through the FerrumOS Linux
@@ -2310,7 +2313,7 @@ help:
 	@echo "  make test-dm       graphical display manager greeter/session/logout (BIOS, QMP)"
 	@echo "  make test-dm-hyprland  DM -> installed Hyprland .fpkg -> logout -> poweroff (BIOS, QMP)"
 	@echo "  make test-dm-sway  DM -> installed Sway/GTK .fpkg -> logout -> poweroff (BIOS, QMP)"
-	@echo "  make test-dm-gnome DM -> installed GNOME 46 .fpkg -> virgl login -> poweroff (BIOS, QMP)"
+	@echo "  make test-dm-gnome DM -> installed GNOME 46 .fpkg -> virgl login -> desktop use -> poweroff (BIOS, QMP)"
 	@echo "  make test-dm-sddm  SDDM-class typed login -> Sway/GTK session -> logout (BIOS, QMP)"
 	@echo "  make test-dm-x11   display-manager X11 session via rootless Xwayland (BIOS, QMP)"
 	@echo "  make test-de-hyprland  Hyprland/Aquamarine nested wl_shm session (.fpkg, QMP)"
