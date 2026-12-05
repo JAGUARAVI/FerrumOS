@@ -1026,13 +1026,17 @@ recovery, FAT rename and VFS rename, but none is wired into a Makefile target.  
 Host-only checks, run on this tree:
 
 * `cargo test` in `ffs2/core`: 25 passed (2 library smoke, 12 core, 11 metadata).
-* `cargo test` in `ffs2/writer`: 24 passed (4 library, 5 crash-replay, 15 write).
+* `cargo test` in `ffs2/writer`: 24 passed (4 library, 5 crash-replay, 15 write); the crash-replay
+  test now covers 13 operation scenarios (quota create/remove, fallocate and punch included) with
+  ~20 old-or-new crash images each.
 * `cargo test` in `ffs2/crashdev`: 5 passed.
 * `tests/ffs2/test_ffs2.py`: 21 checks, including determinism, independent SipHash agreement and a corruption
   matrix.
 * `tests/ffs2/test_write.py`: 19 checks, including ENOSPC, crash replay, torn-superblock detection, ring
   repair and fuzz (250 mutated images, 0 panics).
-* `tests/ffs2/test_repair.py`: 22 checks, including dry-run and refusals.
+* `tests/ffs2/test_repair.py`: 23 checks, including dry-run, refusals and preserving a live quota tree.
+`tests/ffs2/test_quota.py`: 14 checks, including tree-10 persistence, the lowered-limit fsck rule,
+unwritten allocation, sparse/mid-block punch exactness and punch-of-sparse releasing nothing.
 
 `ffs2-mkfs` with the documented 32 MiB arguments was run twice; both images had the same SHA-256, and strict
 fsck reported 8/8 slots, four inodes, one extent and `clean`.
