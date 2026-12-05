@@ -962,7 +962,7 @@ def main() -> int:
                 mf = re.search(rb"floating=(\S+)", line)
                 if not mf or mf.group(1) != b"0":
                     continue
-                m2 = re.search(rb"address=(0x[0-9a-f]+)", line)
+                m2 = re.search(rb"address=(?:0x)?([0-9a-f]+)", line)
                 if m2:
                     order.append(m2.group(1))
             return order
@@ -973,7 +973,7 @@ def main() -> int:
             fail("master/stack layout needs two tiled clients, got "
                  f"{before_order}")
         aw_before = probe(s, "activewindow")
-        m = re.search(rb"HYPRPROBE-ACTIVEWINDOW[^\n]*?address=(0x[0-9a-f]+)", aw_before)
+        m = re.search(rb"HYPRPROBE-ACTIVEWINDOW[^\n]*?address=(?:0x)?([0-9a-f]+)", aw_before)
         if not m:
             fail("Hyprland IPC reports no active window before the layout key")
         focused_before = m.group(1)
@@ -982,7 +982,7 @@ def main() -> int:
         after = probe(s, "clients")
         after_order = tiled_order(after)
         aw_after = probe(s, "activewindow")
-        m = re.search(rb"HYPRPROBE-ACTIVEWINDOW[^\n]*?address=(0x[0-9a-f]+)", aw_after)
+        m = re.search(rb"HYPRPROBE-ACTIVEWINDOW[^\n]*?address=(?:0x)?([0-9a-f]+)", aw_after)
         if not m:
             fail("Hyprland IPC reports no active window after the layout key")
         focused_after = m.group(1)
