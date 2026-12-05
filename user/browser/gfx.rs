@@ -46,9 +46,21 @@ fn chan(v: u32, c: Chan) -> u32 {
 
 #[inline]
 pub fn pack(rgb: u32) -> u32 {
-    let r = (rgb >> 16) & 0xff;
-    let g = (rgb >> 8) & 0xff;
-    let b = rgb & 0xff;
+    let mut r = (rgb >> 16) & 0xff;
+    let mut g = (rgb >> 8) & 0xff;
+    let mut b = rgb & 0xff;
+    // `style::Style::alpha` (CSS opacity) is carried in the top byte of the
+    // 0xRRGGBB colour.  Blending happens here, once, at pack time, so every
+    // fill/outline/text path gets the same result without per-call changes:
+    // a translucent colour is mixed with the white page background (the
+    // engine's default canvas) at the eight bits the display has.
+    let a = (rgb >> 24) & 0xff;
+    if a != 0 && a != 255 {
+        let inv = 255 - a;
+        r = (r * a + 255 * inv) / 255;
+        g = (g * a + 255 * inv) / 255;
+        b = (b * a + 255 * inv) / 255;
+    }
     unsafe { chan(r, RCH) | chan(g, GCH) | chan(b, BCH) }
 }
 

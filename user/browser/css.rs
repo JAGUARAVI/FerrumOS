@@ -450,12 +450,24 @@ fn apply_prop(s: &mut Style, prop: &[u8], value: &[u8]) -> bool {
         };
         return true;
     } else if eq_ci(prop, b"text-decoration") || eq_ci(prop, b"text-decoration-line") {
-        s.underline = if crate::util::find_ci(value, b"underline").is_some() {
-            1
-        } else {
-            2
-        };
-        return true;
+        // `none` clears both decorations; otherwise each keyword is
+        // independent, so `underline line-through` draws both lines.
+        if eq_ci(trim(value), b"none") {
+            s.underline = 2;
+            s.strike = 2;
+            return true;
+        }
+        let has_u = crate::util::find_ci(value, b"underline").is_some();
+        let has_s = crate::util::find_ci(value, b"line-through").is_some();
+        if has_u {
+            s.underline = 1;
+        } else if crate::util::find_ci(value, b"overline").is_none() {
+            s.underline = 2;
+        }
+        if has_s {
+            s.strike = 1;
+        }
+        return has_u || has_s || eq_ci(trim(value), b"overline");
     } else if eq_ci(prop, b"text-align") {
         s.align = if eq_ci(value, b"center") {
             2
@@ -710,6 +722,78 @@ fn apply_prop(s: &mut Style, prop: &[u8], value: &[u8]) -> bool {
             s.gap = v.max(0);
             return true;
         }
+    } else if eq_ci(prop, b"white-space") {
+        // normal/nowrap/pre/pre-wrap/pre-line; pre-wrap and pre-line keep
+        // the collapse rules closest to `pre`, which is the visible half.
+        s.white_space = if eq_ci(value, b"nowrap") {
+            2
+        } else if eq_ci(value, b"pre") || eq_ci(value, b"pre-wrap")
+            || eq_ci(value, b"pre-line")
+        {
+            3
+        } else if eq_ci(value, b"normal") {
+            1
+        } else {
+            return false;
+        };
+        return true;
+    } else if eq_ci(prop, b"text-transform") {
+        s.text_case = if eq_ci(value, b"uppercase") {
+            1
+        } else if eq_ci(value, b"lowercase") {
+            2
+        } else if eq_ci(value, b"none") {
+            3
+        } else {
+            return false;
+        };
+        return true;
+    } else if eq_ci(prop, b"letter-spacing") {
+        if eq_ci(value, b"normal") {
+            s.letter_spacing = 1; // a non-zero "explicitly normal" marker
+            return true;
+        }
+        // Store 1/16 px so 0.5px is representable; a whole number of pixels
+        // is `n * 16`.  Negative tracking is legal in CSS, and `parse_px`
+        // clamps to >= 0, so the sign is read here directly.
+        let v = trim(value);
+        let (val, unit) = if v.ends_with(b"px") {
+            (&v[..v.len() - 2], 16i32)
+        } else if v.ends_with(b"em") || v.ends_with(b"rem") {
+            let n = if v.ends_with(b"rem") {
+                &v[..v.len() - 3]
+            } else {
+                &v[..v.len() - 2]
+            };
+            (n, 16 * 16)
+        } else {
+            (v, 16i32)
+        };
+        if let Some(n) = parse_dec(trim(val)) {
+            s.letter_spacing = (n.saturating_mul(unit)).clamp(-4000, 4000) as i16;
+            return true;
+        }
+    } else if eq_ci(prop, b"opacity") {
+        if let Some(p) = parse_pct(value) {
+            // 0..=100 percent -> 1..=100 stored; 0 becomes the explicit
+            // "transparent but set" value 1.
+            s.opacity = (p.clamp(0, 100) as u8).max(1);
+            return true;
+        }
+        if let Some(dec) = crate::util::parse_dec(value) {
+            let pct = (dec.clamp(0, 1) * 100) as u8;
+            s.opacity = pct.max(1);
+            return true;
+        }
+    } else if eq_ci(prop, b"box-sizing") {
+        s.border_box = if eq_ci(value, b"border-box") {
+            1
+        } else if eq_ci(value, b"content-box") {
+            2
+        } else {
+            return false;
+        };
+        return true;
     } else if eq_ci(prop, b"font") {
         for t in tokens(value) {
             if let Some(scale) = parse_font_scale(t) {
