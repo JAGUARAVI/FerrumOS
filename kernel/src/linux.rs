@@ -16105,7 +16105,11 @@ fn sys_getsockopt(r: &LinuxRegs) -> i64 {
             let proto = crate::net::socket_proto(id);
             let family = crate::net::socket_family(id).unwrap_or(AF_INET as u8);
             fdtable::open_put(open);
-            if r.rsi != SOL_SOCKET && r.rsi != IPPROTO_IP && r.rsi != IPPROTO_IPV6 {
+            if r.rsi != SOL_SOCKET
+                && r.rsi != IPPROTO_IP
+                && r.rsi != IPPROTO_IPV6
+                && r.rsi != IPPROTO_TCP
+            {
                 return EOPNOTSUPP as i64;
             }
             if r.r8 == 0 || r.r10 == 0 {
