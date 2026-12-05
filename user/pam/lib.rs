@@ -1128,6 +1128,16 @@ unsafe fn converse_one(
     }
     let r = &*rp;
     if r.resp.is_null() {
+        // Informational messages expect no reply: a conversation function may
+        // (and this kit's client does) leave resp NULL for PAM_TEXT_INFO and
+        // PAM_ERROR_MSG.  Linux-PAM treats that as success; returning
+        // PAM_CONV_ERR here made pam_motd/pam_mail's pam_info() fail after the
+        // text had already been printed, so the log showed unprefixed text
+        // followed by a spurious "Authentication failure".
+        if style == PAM_TEXT_INFO || style == PAM_ERROR_MSG {
+            out[0] = 0;
+            return Ok(0);
+        }
         return Err(PAM_CONV_ERR);
     }
     let n = c_len(r.resp).min(out.len().saturating_sub(1));
