@@ -180,13 +180,18 @@ pub fn psp_directory(blob: &[u8]) -> GpuResult<PspDirectory> {
 }
 
 /// Build a PSP directory with one entry per `(type, payload)` pair.
+///
+/// The directory checksum is the 32-bit sum of the header and entry table
+/// with the checksum field itself zeroed, two's-complement negated, which is
+/// the `$PS1` convention.  The payload bytes are excluded: the PSP
+/// authenticates each signed blob separately.
 pub fn build_psp_directory(parts: &[(u32, &[u8])]) -> Vec<u8> {
     let header = 0x10;
     let table = parts.len() * 12;
     let mut data_off = header + table;
     let mut out = Vec::new();
     out.extend_from_slice(&PSP_DIR_MAGIC.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes()); // checksum placeholder
+    out.extend_from_slice(&0u32.to_le_bytes()); // checksum, filled below
     out.extend_from_slice(&(parts.len() as u32).to_le_bytes());
     out.extend_from_slice(&(header as u32).to_le_bytes());
     let mut offsets = Vec::new();
@@ -199,6 +204,13 @@ pub fn build_psp_directory(parts: &[(u32, &[u8])]) -> Vec<u8> {
         out.extend_from_slice(&(p.len() as u32).to_le_bytes());
         out.extend_from_slice(&offsets[i].to_le_bytes());
     }
+    // Sum the header + entries (payload starts at `data_off`), with the
+    // checksum word still zero, and store its negation.
+    let mut sum = 0u32;
+    for chunk in out.chunks_exact(4) {
+        sum = sum.wrapping_add(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    }
+    out[4..8].copy_from_slice(&0u32.wrapping_sub(sum).to_le_bytes());
     for (_, p) in parts {
         out.extend_from_slice(p);
         let pad = (0x1000 - (p.len() % 0x1000)) % 0x1000;
@@ -505,6 +517,12 @@ mod tests {
         assert_eq!(d.count, 2);
         assert_eq!(d.entries[0].fw_type, psp_type::PSP_FW_TYPE_GFX);
         assert_eq!(d.entries[0].size, 512);
+        // Header + entry table must sum to zero, checksum included.
+        let mut sum = 0u32;
+        for chunk in dir[..0x10 + 2 * 12].chunks_exact(4) {
+            sum = sum.wrapping_add(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        }
+        assert_eq!(sum, 0, "PSP directory checksum must be self-consistent");
         let e = d.entries[0];
         assert_eq!(&dir[e.offset as usize..e.offset as usize + 4], &[0x11; 4]);
         let mut bad = dir.clone();

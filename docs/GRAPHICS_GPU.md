@@ -48,7 +48,12 @@ against `sim::SimBus`.  Eleven tests exercise:
 * NVIDIA pre-GSP: Kepler and Pascal bring up display and FIFO without WPR2;
 * NVIDIA submission: a GPFIFO entry whose method releases a semaphore;
 * NVIDIA display: EDID over SOR AUX, link training, head timing/scanout
-  read-back.
+  read-back;
+* KMS atomic validation: a valid committed timing, an out-of-range
+  destination, a disconnected connector and a plane on the wrong CRTC;
+* arena partition invariants (fixed state never overlaps VRAM) and the
+  backing-offset conversion rejecting addresses past the arena;
+* hot-plug connect/disconnect on both vendors.
 
 Run it with:
 
@@ -56,7 +61,7 @@ Run it with:
 cd gpu/core && cargo test
 ```
 
-That is 50 unit tests plus 11 end-to-end tests.  `make test-gpu-hw` runs the
+That is 50 unit tests plus 19 end-to-end tests.  `make test-gpu-hw` runs the
 same suite and, when a QEMU build exposes `virtio`/vendor overrides, adds a
 guest enumeration run (see below).
 
