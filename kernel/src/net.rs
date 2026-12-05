@@ -3384,7 +3384,7 @@ pub fn vlan_del(name: &str) -> Result<(), &'static str> {
 /// Hardware counters that expose RX-ring overruns (e1000 MPC/RNBC, RTL8139
 /// accumulated RxMissed; virtio has no equivalent and reports zeros).
 /// ICMP-error path counters: `(received, admitted, mapped, stored)`.
-pub fn icmp_error_stats() -> (u64, u64, u64) {
+pub fn icmp_error_stats() -> (u64, u64, u64, u64) {
     with_net(|n| {
         (
             n.icmp_errors_rx,

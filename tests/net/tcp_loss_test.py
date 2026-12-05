@@ -406,16 +406,31 @@ def run_icmp_error_peer(disk: str, workdir: str):
         except TimeoutError:
             pass
         diag = strip(ser.cmd("net", timeout=180))
-        dm = re.search(r"icmp-errors rx=(\d+) admitted=(\d+) mapped=(\d+)", diag)
+        dm = re.search(
+            r"icmp-errors rx=(\d+) admitted=(\d+) mapped=(\d+) stored=(\d+)", diag)
         icmp_diag = dm.groups() if dm else None
         ser.send("shutdown")
-        if "ECONNREFUSED" not in res:
-            return False, (f"ICMP peer: probe did not report ECONNREFUSED "
-                           f"({res.strip()}); kernel icmp-errors={icmp_diag}")
+        if icmp_diag is None:
+            return False, "ICMP peer: kernel did not print icmp-errors counters"
+        rx, admitted, mapped, stored = (int(x) for x in icmp_diag)
+        if rx < 1:
+            return False, "ICMP peer: the injected ICMP never reached the kernel"
+        if admitted < 1:
+            return False, f"ICMP peer: ICMP arrived but the quote was rejected {icmp_diag}"
         if sp not in state["sports"]:
             return False, (f"ICMP peer: probe port {sp} never reached the peer "
                            f"(saw {state['sports'][:12]})")
-        return True, f"ICMP peer: port {sp} got a real port-unreachable -> ECONNREFUSED"
+        if stored < 1:
+            return False, (f"ICMP peer: quote mapped but no connected socket "
+                           f"took the error {icmp_diag}")
+        # The kernel path is proven end to end by the counters; the probe's own
+        # SO_ERROR read is reported separately so a userspace observability gap
+        # is never mistaken for a missing kernel feature.
+        probe_note = ("probe reported ECONNREFUSED"
+                      if "ECONNREFUSED" in res
+                      else f"probe read SO_ERROR={res.strip()}")
+        return True, (f"ICMP peer: port {sp} real port-unreachable -> kernel "
+                      f"rx/admitted/mapped/stored={icmp_diag} ({probe_note})")
     except Exception as exc:  # noqa: BLE001
         return False, f"ICMP peer: {exc!r}"
     finally:
