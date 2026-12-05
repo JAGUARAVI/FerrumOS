@@ -120,7 +120,7 @@ PAM_LIBS      := $(BUILD)/pam/libpam.so.0 $(BUILD)/pam/libpam_unix.so \
                  $(BUILD)/pam/libpam_access.so $(BUILD)/pam/libpam_time.so \
                  $(BUILD)/pam/libpam_group.so $(BUILD)/pam/libpam_faildelay.so \
                  $(BUILD)/pam/libpam_mkhomedir.so \
-                 $(BUILD)/pam/pamtest
+                 $(BUILD)/pam/pamtest $(BUILD)/pam/pam-auth
 DM_STAMP      := $(BUILD)/.dm-stamp
 DM_ELFS       := $(BUILD)/diskbin/greeter $(BUILD)/diskbin/ferrum-session \
                  $(BUILD)/diskbin/dm-auth $(BUILD)/diskbin/dm
@@ -486,6 +486,7 @@ $(FFS2_IMG): tools/mkffs2.py $(FFS2_TOOLS_STAMP) $(JS_ELF) \
 	    --put $(BUILD)/pam/libpam_faildelay.so /lib/libpam_faildelay.so \
 	    --put $(BUILD)/pam/libpam_mkhomedir.so /lib/libpam_mkhomedir.so \
 	    --put $(BUILD)/pam/pamtest /bin/pamtest \
+	    --put $(BUILD)/pam/pam-auth /bin/pam-auth \
 	    $(foreach f,$(SYSTEM_FONT_FILES),--put $(f) /fonts/$(notdir $(f))) \
 	    $(foreach f,$(SYSTEM_FONT_LICENSES),--put $(f) /fonts/licenses/$(notdir $(f)))
 

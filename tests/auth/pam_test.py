@@ -131,7 +131,7 @@ def make_image(work: str) -> str:
         "libpam_faillock.so", "libpam_pwquality.so", "libpam_keyinit.so",
         "libpam_gnome_keyring.so", "libpam_access.so", "libpam_time.so",
         "libpam_group.so", "libpam_faildelay.so", "libpam_mkhomedir.so",
-        "pamtest",
+        "pamtest", "pam-auth",
     )
     need = [os.path.join(PAM, n) for n in modules]
     for p in need:
@@ -142,7 +142,9 @@ def make_image(work: str) -> str:
     files = []
     for p in need:
         name = os.path.basename(p)
-        files.append((p, "/lib/" + name if name != "pamtest" else "/bin/pamtest"))
+        files.append(
+            (p, "/lib/" + name if name not in ("pamtest", "pam-auth")
+             else "/bin/" + name))
     services = (
         "login", "su", "passwd", "sshd", "ferrum-dm", "ferrum-dm-x11",
         "pamtest", "ferrum-auth", "ferrum-account", "ferrum-password",

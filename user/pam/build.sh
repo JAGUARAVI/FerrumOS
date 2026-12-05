@@ -24,6 +24,7 @@
 #   build/pam/libpam_faildelay.so  real failed-auth delay
 #   build/pam/libpam_mkhomedir.so  create the account home directory
 #   build/pam/pamtest              real dynamically linked C PAM client
+#   build/pam/pam-auth             PAM worker for the static login/su/passwd
 #
 # No dlopen: modules are separate ET_DYN objects linked as DT_NEEDED
 # dependencies of libpam and selected through /etc/pam.d.  The native loader
@@ -155,4 +156,38 @@ readelf -dW "$OUT/libpam.so.0" | grep -q 'NEEDED.*libpam_unix.so'
 readelf -dW "$OUT/libpam.so.0" | grep -q 'NEEDED.*libpam_nologin.so'
 readelf -dW "$OUT/libpam.so.0" | grep -q 'NEEDED.*libpam_keyinit.so'
 readelf -dW "$OUT/libpam.so.0" | grep -q 'NEEDED.*libpam_gnome_keyring.so'
-echo "pam: libpam.so.0 + 16 modules + pamtest OK -> $OUT"
+# The native login tools are static images: they cannot link libpam, so they
+# spawn this dynamic worker for authentication/account/password policy while
+# keeping their own credential transition.  It is the same shape as dm-auth.
+echo "  pam: pam-auth (PAM worker for login/su/passwd)"
+"$RUSTC" \
+    --edition 2021 \
+    --crate-type bin \
+    --target "$TARGET" \
+    -C opt-level=2 \
+    -C panic=abort \
+    -C debuginfo=0 \
+    -C strip=debuginfo \
+    -C codegen-units=1 \
+    -C relocation-model=pic \
+    -C code-model=large \
+    -C no-redzone=yes \
+    -C link-arg=-nostdlib \
+    -C link-arg=-Wl,--build-id=none \
+    -C link-arg=-Wl,-z,noexecstack \
+    -C link-arg=-Wl,--gc-sections \
+    -C link-arg=-Wl,--hash-style=both \
+    -C link-arg=-Wl,-z,lazy \
+    -C link-arg=-pie \
+    -C link-arg=-T"$ROOT/user/native_ld/pie.ld" \
+    -C link-arg=-Wl,--dynamic-linker=/bin/ld-ferrum \
+    -C link-arg=-L"$OUT" \
+    -C link-arg=-l:libpam.so.0 \
+    -C link-arg=-Wl,--allow-shlib-undefined \
+    -C link-arg=-Wl,-rpath-link,"$OUT" \
+    "$ROOT/user/pam/auth_worker.rs" -o "$OUT/pam-auth" 2>"$OUT/pam-auth.build.log"
+[ -s "$OUT/pam-auth.build.log" ] && echo "    (warnings: $OUT/pam-auth.build.log)"
+FERRUM_MAX_ELF_SIZE=$((2 * 1024 * 1024)) "$VALIDATE" --mode interp "$OUT/pam-auth"
+readelf -dW "$OUT/pam-auth" | grep -q 'NEEDED.*libpam.so.0'
+
+echo "pam: libpam.so.0 + 16 modules + pamtest + pam-auth OK -> $OUT"

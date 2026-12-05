@@ -70,7 +70,8 @@ def fail(msg: str) -> None:
 
 
 def prepare(src: str, work: str, tag: str) -> str:
-    for p in [os.path.join(PAM, n) for n in MODULES] + [os.path.join(PAM, "pamtest")]:
+    for p in [os.path.join(PAM, n) for n in MODULES] + [
+        os.path.join(PAM, "pamtest"), os.path.join(PAM, "pam-auth")]:
         if not os.path.exists(p):
             fail(f"missing {p}; run make test-pam")
     if not os.path.exists(src):
@@ -83,6 +84,7 @@ def prepare(src: str, work: str, tag: str) -> str:
     for n in MODULES:
         files.append((os.path.join(PAM, n), "/lib/" + n))
     files.append((os.path.join(PAM, "pamtest"), "/bin/pamtest"))
+    files.append((os.path.join(PAM, "pam-auth"), "/bin/pam-auth"))
     for n in SERVICES:
         files.append((os.path.join(ROOT, "tests", "pam", "pam.d", n),
                       "/etc/pam.d/" + n))

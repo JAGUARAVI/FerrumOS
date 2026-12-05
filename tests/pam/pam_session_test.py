@@ -75,7 +75,8 @@ def fail(msg: str) -> None:
 
 
 def prepare(src: str, work: str, tag: str) -> str:
-    for p in [os.path.join(PAM, n) for n in MODULES] + [os.path.join(PAM, "pamtest")]:
+    for p in [os.path.join(PAM, n) for n in MODULES] + [
+        os.path.join(PAM, "pamtest"), os.path.join(PAM, "pam-auth")]:
         if not os.path.exists(p):
             fail(f"missing {p}; run make test-pam")
     if not os.path.exists(src):
@@ -88,6 +89,7 @@ def prepare(src: str, work: str, tag: str) -> str:
     for n in MODULES:
         files.append((os.path.join(PAM, n), "/lib/" + n))
     files.append((os.path.join(PAM, "pamtest"), "/bin/pamtest"))
+    files.append((os.path.join(PAM, "pam-auth"), "/bin/pam-auth"))
     for n in DM_FILES:
         p = os.path.join(DISKBIN, n)
         if os.path.exists(p):
@@ -380,6 +382,33 @@ def c_client_phase(s, tag: str, transcript: bytearray) -> None:
     transcript += out
     expect(out, b"PAMTEST-AUTH-OK", 0, 10)
     print(f"  {tag}: PASS password change/reject/change-back", flush=True)
+
+    # ---- the real login tools go through the same PAM policy -----------
+    # `su` and `passwd` are static images; they spawn /bin/pam-auth, so these
+    # assertions are about the shipped binaries, not about /bin/pamtest.
+    out = cmd(s, "run /bin/su absentuser", b"ferrum:/# ", 120)
+    transcript += out
+    expect(out, b"su: unknown user", 0, 10)
+    # A weak token must be refused by /etc/pam.d/passwd (pam_pwquality).
+    # `passwd` prompts on the console, so drive the two prompts explicitly:
+    # as root it asks only for the new token twice.
+    start = len(s.serial.all)
+    s.send("run /bin/passwd ferrum")
+    expect(s, b"New password:", start, 120)
+    s.send("abc")
+    expect(s, b"Retype new password:", start, 120)
+    s.send("abc")
+    expect(s, b"ferrum:/# ", start, 600)
+    out = all_text(s)[start:]
+    transcript += out
+    expect(out, b"passwd: Authentication token error", 0, 10)
+    expect(out, b"Password quality check failed", 0, 10)
+    # The account is unchanged: the old token still authenticates.
+    out = cmd(s, "run /disk/bin/pamtest auth gdm-password ferrum ferrum",
+              b"PAMTEST-RESULT", 900)
+    transcript += out
+    expect(out, b"PAMTEST-AUTH-OK", 0, 10)
+    print(f"  {tag}: PASS real su/passwd use the PAM stack", flush=True)
 
 
 def dm_phase(s, tag: str, transcript: bytearray) -> None:

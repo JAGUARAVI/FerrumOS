@@ -17,7 +17,11 @@ use super::*;
 use core::cmp::Ordering;
 
 pub const MAX_REPOS: usize = 8;
-const MAX_INDEX_BYTES: usize = 1024 * 1024;
+// A real desktop package set is large: the ferrum-gnome index carries 3410
+// file records and reaches ~1.04 MiB before compression.  Keep a fixed bound
+// so a hostile repository cannot exhaust memory, but high enough for the
+// shipped -DE index.
+const MAX_INDEX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_DB_BYTES: usize = 2 * 1024 * 1024;
 const MAX_DB_PACKAGES: usize = 128;
 const MAX_PLAN: usize = 24;
