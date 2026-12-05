@@ -230,6 +230,9 @@ $(USER_STAMP): $(USER_SRCS) $(BOA_STAMP) $(TLS_STAMP)
 	fi
 	@echo "[2/7] native SDK (C/C++/Rust samples into build/user)"
 	@set -eu; \
+	# A clean clone has no tools/ferrum-sdk/sysroot; generate it here so
+	# `make` works from scratch instead of failing with "sysroot missing".
+	if [ ! -d $(SDK_DIR)/sysroot ]; then $(SDK_DIR)/install.sh >/dev/null; fi; \
 	if python3 tools/sdk_samples.py > $(BUILD)/sdk-samples.log 2>&1; then \
 	    tail -3 $(BUILD)/sdk-samples.log; \
 	else \
@@ -1357,13 +1360,16 @@ $(PAM_STAMP): user/pam/build.sh $(wildcard user/pam/*.rs) \
 	@set -eu; user/pam/build.sh
 	@touch $@
 
+# Depend on the wayland stamp instead of re-running user/wayland/build.sh
+# here. Both rules used to invoke it, so a parallel `make -jN` ran two copies
+# concurrently over the same output files (a build race only visible with -j).
 $(DM_STAMP): user/dm/build.sh $(wildcard user/dm/*.rs) $(PAM_STAMP) \
-             $(wildcard user/wayland/*.rs) $(wildcard user/desktop/*.rs) \
+             $(WAYLAND_STAMP) \
+             $(wildcard user/desktop/*.rs) \
              $(wildcard user/dbus/*.rs) user/userlib.rs user/validate.sh \
-             kernel/src/font.rs user/wayland/build.sh user/desktop/build.sh \
+             kernel/src/font.rs user/desktop/build.sh \
              user/dbus/build.sh
 	@echo "[dm] greeter + ferrum-session + dm-auth + dm"
-	@set -eu; user/wayland/build.sh
 	@set -eu; user/desktop/build.sh
 	@set -eu; user/dbus/build.sh
 	@set -eu; user/dm/build.sh
