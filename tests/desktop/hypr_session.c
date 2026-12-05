@@ -23,6 +23,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <sys/types.h>
+#include <signal.h>
 #include <sys/wait.h>
 #include <time.h>
 
@@ -82,7 +83,8 @@ int main(void)
         (char *)"-a", (char *)"foot",
         (char *)"-w", (char *)"600x360",
         (char *)"-H",
-        (char *)"-d", (char *)"info",
+        (char *)"-d", (char *)"debug",
+        (char *)"--",
         (char *)"/disk/bin/sh", (char *)"-c", (char *)"while :; do :; done",
         NULL,
     };
@@ -93,7 +95,8 @@ int main(void)
         (char *)"-a", (char *)"foot",
         (char *)"-w", (char *)"600x360",
         (char *)"-H",
-        (char *)"-d", (char *)"info",
+        (char *)"-d", (char *)"debug",
+        (char *)"--",
         (char *)"/disk/bin/sh", (char *)"-c", (char *)"while :; do :; done",
         NULL,
     };
@@ -110,6 +113,32 @@ int main(void)
     } else {
         printf("HYPR-SESSION-SKIP bar=%s\n", BAR);
         fflush(stdout);
+    }
+
+    /* Direct check of the terminal's shell contract, independent of foot:
+     * a BusyBox `sh -c` pure-shell loop must stay alive on the Linux ABI. */
+    {
+        pid_t probe = fork();
+        if (probe == 0) {
+            execl(TERM_SHELL, "sh", "-c", "while :; do :; done", (char *)0);
+            _exit(127);
+        }
+        if (probe > 0) {
+            struct timespec ts = { .tv_sec = 2, .tv_nsec = 0 };
+            nanosleep(&ts, NULL);
+            int st = 0;
+            pid_t r = waitpid(probe, &st, WNOHANG);
+            if (r == probe)
+                printf("HYPR-SESSION-SHELL-EXITED status=%d signaled=%d signal=%d\n",
+                       WIFEXITED(st) ? WEXITSTATUS(st) : -1,
+                       WIFSIGNALED(st) ? 1 : 0,
+                       WIFSIGNALED(st) ? WTERMSIG(st) : 0);
+            else
+                printf("HYPR-SESSION-SHELL-ALIVE pid=%d\n", (int)probe);
+            fflush(stdout);
+            if (r != probe)
+                kill(probe, SIGKILL);
+        }
     }
 
     /* Supervise the terminals.  A client that exits mid-session is a real
