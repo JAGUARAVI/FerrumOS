@@ -151,6 +151,11 @@ fn clock_minutes(s: &[u8]) -> Option<u32> {
     }
     let hh = (digits[0] - b'0') as u32 * 10 + (digits[1] - b'0') as u32;
     let mm = (digits[2] - b'0') as u32 * 10 + (digits[3] - b'0') as u32;
+    // Linux-PAM accepts `2400` as the end of the day (1440 minutes); every
+    // other hour must be a real clock hour.
+    if hh == 24 && mm == 0 {
+        return Some(1440);
+    }
     if hh > 23 || mm > 59 {
         return None;
     }

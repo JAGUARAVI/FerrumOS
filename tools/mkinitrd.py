@@ -753,13 +753,14 @@ def print_table(entries: list[EntryInfo], blob: bytes) -> None:
 
 
 def write_image(path: str, blob: bytes) -> None:
-    # An unchanged image must keep its old mtime: `build/kernel.bin` depends on
-    # the initrd (it is embedded), so rewriting identical bytes on every make
-    # would force a full kernel relink each time.  Comparing first makes the
-    # build idempotent.
+    # An unchanged image keeps its contents but must look up to date to make,
+    # otherwise every `make` reruns this rule because the initrd is older than
+    # the userland stamp.  Refresh the mtime without rewriting the bytes; the
+    # kernel (which embeds the initrd) then relinks once at most.
     try:
         with open(path, "rb") as fh:
             if fh.read() == blob:
+                os.utime(path, None)
                 return
     except OSError:
         pass

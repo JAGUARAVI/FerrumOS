@@ -162,7 +162,7 @@ def run_one(mode: str, work: str, keep: bool) -> tuple[bool, str, bytes]:
         # ---- pam_access -------------------------------------------------
         cases = [
             ("acct-rhost pamaccess ferrum 192.168.5.9 console", 0, "cidr allow"),
-            ("acct-rhost pamaccess ferrum 10.9.9.7 console", 6, "cidr deny"),
+            ("acct-rhost pamaccess expired 10.9.9.7 console", 6, "cidr deny"),
             ("acct-rhost pamaccess ferrum 127.0.0.1 console", 0, "loopback allow"),
             ("acct-rhost pamaccess blocked 192.168.5.9 console", 6, "account deny"),
             ("acct-rhost pamaccess blocked 8.8.8.8 tty1", 6, "ALL deny"),

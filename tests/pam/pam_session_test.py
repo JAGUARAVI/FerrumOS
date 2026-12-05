@@ -248,7 +248,9 @@ def c_client_phase(s, tag: str, transcript: bytearray) -> None:
               b"PAMTEST-RESULT", 300)
     transcript += out
     expect(out, b"PAMTEST-ACCT rc=0", 0, 10)
-    out = cmd(s, "run /disk/bin/pamtest acct-rhost pamaccess ferrum 10.9.9.7 console",
+    # `ferrum` is in the wheel group, so the earlier `+:@wheel:tty` line wins;
+    # use an account with no earlier match for the CIDR deny.
+    out = cmd(s, "run /disk/bin/pamtest acct-rhost pamaccess expired 10.9.9.7 console",
               b"PAMTEST-RESULT", 300)
     transcript += out
     expect(out, b"PAMTEST-ACCT rc=6", 0, 10)
