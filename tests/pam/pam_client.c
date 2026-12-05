@@ -104,7 +104,29 @@ static unsigned long c_len(const char *s) {
     return n;
 }
 
-static void out(const char *s) { sys_write(1, s, c_len(s)); }
+/* Line-buffered output.  Diagnostics from other tasks on the console (dbusd
+ * logs DBUSD-ACCEPT/DISCONNECT while pam_systemd talks to the bus) otherwise
+ * land between a label and its value, splitting a result the harness must
+ * match exactly.  Every line is flushed with one write so it stays whole. */
+static char g_line[1024];
+static unsigned long g_line_len;
+
+static void line_flush(void) {
+    if (g_line_len) {
+        sys_write(1, g_line, g_line_len);
+        g_line_len = 0;
+    }
+}
+
+static void out(const char *s) {
+    if (!s) return;
+    while (*s) {
+        if (g_line_len >= sizeof(g_line) - 1) line_flush();
+        g_line[g_line_len++] = *s;
+        if (*s == '\n') line_flush();
+        s++;
+    }
+}
 
 /* Emit one labelled conversation message in a single write.  Writing the
  * "PAM-MSG-INFO " prefix and the text as two syscalls lets another process on
@@ -114,6 +136,7 @@ static void out(const char *s) { sys_write(1, s, c_len(s)); }
 static void out_msg(const char *label, const char *m) {
     char buf[1024];
     unsigned long k = 0;
+    line_flush();
     const char *p = label;
     while (*p && k < sizeof(buf) - 1) buf[k++] = *p++;
     p = m;
@@ -127,7 +150,7 @@ static void out_oct(unsigned long v) {
     int i = 0;
     if (v == 0) { out("0"); return; }
     while (v && i < 30) { b[i++] = (char)('0' + (v & 7)); v >>= 3; }
-    while (i > 0) sys_write(1, &b[--i], 1);
+    while (i > 0) { char c = b[--i]; char t[2]; t[0] = c; t[1] = 0; out(t); }
 }
 
 static void out_int(long v) {
@@ -137,7 +160,7 @@ static void out_int(long v) {
     if (v < 0) { out("-"); u = (unsigned long)(-v); } else { u = (unsigned long)v; }
     if (u == 0) { out("0"); return; }
     while (u && i < 30) { b[i++] = (char)('0' + (u % 10)); u /= 10; }
-    while (i > 0) sys_write(1, &b[--i], 1);
+    while (i > 0) { char c = b[--i]; char t[2]; t[0] = c; t[1] = 0; out(t); }
 }
 
 static int eq(const char *a, const char *b) {
