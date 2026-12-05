@@ -326,6 +326,11 @@ class Session:
     def shell(self, cmd: str, limit: float, markers: list[str] | None = None,
               require_exit: bool = True) -> str:
         self.serial.send(cmd)
+        # One guest command may legitimately run for a long time on a loaded
+        # TCG host (a GCC C++17 compile was 1085 s).  Never poll for less than
+        # FERRUM_GUEST_CMD_FLOOR seconds: a short read window reports a
+        # timeout that is the harness's, not the guest's.
+        limit = max(limit, float(os.environ.get("FERRUM_GUEST_CMD_FLOOR", "600")))
         out = self.serial.read_until(PROMPT, limit)
         self.transcript.extend(out)
         text = out.decode("utf-8", "replace")
