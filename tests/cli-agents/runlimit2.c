@@ -8,7 +8,7 @@
 #include <time.h>
 #include <unistd.h>
 static pid_t child;
-static void on_alarm(int s){(void)s; if(child>0) kill(child,SIGKILL); const char*m="RUNLIMIT2-TIMEOUT\n"; write(1,m,strlen(m)); _exit(124);}
+static void on_alarm(int s){(void)s; if(child>0) { kill(-child,SIGKILL); kill(child,SIGKILL); } const char*m="RUNLIMIT2-TIMEOUT\n"; write(1,m,strlen(m)); _exit(124);}
 static void msleep(int ms){struct timespec ts={ms/1000,(long)(ms%1000)*1000000L};nanosleep(&ts,0);}
 int main(int argc,char**argv){
     if(argc<3){fprintf(stderr,"usage: runlimit2 SECONDS PROGRAM [ARG...]\n");return 2;}
@@ -16,7 +16,7 @@ int main(int argc,char**argv){
     signal(SIGALRM,on_alarm); alarm((unsigned)sec);
     child=fork();
     if(child<0){perror("fork");return 1;}
-    if(child==0){execvp(argv[2],&argv[2]);perror("exec");_exit(127);}
+    if(child==0){setpgid(0,0); execvp(argv[2],&argv[2]);perror("exec");_exit(127);}
     int st=0;
     for(;;){pid_t w=waitpid(child,&st,0); if(w==child)break; if(w<0&&errno!=EINTR){perror("waitpid");_exit(125);}}
     alarm(0);
