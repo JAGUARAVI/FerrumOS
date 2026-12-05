@@ -1786,18 +1786,21 @@ TCG scheduling timeout in the third client's tile-commit handshake, not a
 tiling-logic regression (this work does not modify the tiling code).  It is
 reported as a flake, not as green.
 
-The X11 apps gate (`make test-x11-apps`) was run against this compositor: the
-first run exposed a real regression (the compositor sent `wl_output`
-`description` at event index 6, which libwayland rejects as "interface
-'wl_output' has no event 6", so Xwayland dropped the connection).  After
-fixing the indices to name=4/description=5, Xwayland connected, the EWMH WM
-became ready, and the gate passed xrdb, xdpyinfo, setxkbmap, MIT-SHM,
-selection, three simultaneous xev clients, XI2 raw events, XTEST and the
-override-redirect popup before timing out at the later activation stage
-under the same host load.  A baseline-compositor run of the same gate under
-that load failed *earlier* (at `xdpyinfo`).  The fix is proven necessary and
-correct (Xwayland no longer errors), but the full X11 apps gate is not
-reported green here.
+The X11 apps gate (`make test-x11-apps`, BIOS stage) was run four times
+against this compositor.  The first run exposed a real regression: the
+compositor sent `wl_output` `description` at event index 6, libwayland
+rejects it as "interface 'wl_output' has no event 6", and Xwayland dropped
+the connection.  After fixing the indices to name=4 / description=5,
+Xwayland connected, the EWMH WM became ready, and successive runs passed
+xrdb, xdpyinfo, setxkbmap, MIT-SHM, PRIMARY+CLIPBOARD selection, three
+simultaneous xev clients, XI2 raw events and XTEST.  The runs then hit
+timing-sensitive steps (one at the xdg-activation `act-xev` exit, two at the
+ConfigureRequest resize / resize-client exit) on a host at load average
+10-19 with up to ten guest builds from other lanes.  A baseline-compositor
+run under the same load failed *earlier* (at `xdpyinfo`).  The wl_output fix
+is proven necessary and correct, Xwayland stays up through the core X11
+suite, but the full X11 apps gate is **not** reported green here; the
+resize and activation steps need a quiet host or a re-run.
 
 ## Captures
 QMP captures: [Ferrum Nocturne shell](screenshot-desktop.png), [typed display-manager greeter](screenshot-dm-greeter.png), [display-manager desktop session](screenshot-dm-desktop.png), [Sway 1.9 + GTK3 session through the SDDM-class gate](screenshot-dm-sddm-sway.png), [rootless Xwayland X11 probe through the display manager](screenshot-dm-x11.png), [greeter after logout](screenshot-dm-return.png), [real PTY terminal](screenshot-terminal.png), [framebuffer desktop](screenshot-gui.png), [GTK4 hello window](screenshot-gtk4.png), and the [browser Wayland toplevel](../tests/screenshots/evidence-2026-11-24-browser/browser-wayland.png).  The dated 2026-11-24 gallery, including launcher, System Monitor, drag/maximize/snap/workspace and Wayland frames, is in [`tests/screenshots/evidence-2026-11-24/`](../tests/screenshots/evidence-2026-11-24/) with a per-gate manifest in [`tests/screenshots/README.md`](../tests/screenshots/README.md).
