@@ -244,6 +244,9 @@ fn cidr_match(host: &[u8], spec: &[u8]) -> bool {
 
 /// Match one origin pattern against the PAM rhost and tty.
 fn origin_matches(pattern: &[u8], rhost: &[u8], tty: &[u8], local: bool) -> bool {
+    if pattern.is_empty() {
+        return false;
+    }
     if pattern == b"ALL" {
         return true;
     }

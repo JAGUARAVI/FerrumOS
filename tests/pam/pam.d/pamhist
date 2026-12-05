@@ -1,0 +1,5 @@
+# pamhist: pam_unix remember=N password-history policy.
+auth     required   pam_unix.so
+account  required   pam_unix.so
+password requisite  pam_pwquality.so minlen=8 difok=1 nousercheck
+password required   pam_unix.so remember=2

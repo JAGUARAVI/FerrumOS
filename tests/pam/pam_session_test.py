@@ -61,6 +61,7 @@ SERVICES = [
     "common-auth", "common-account", "common-password", "common-session",
     "gdm-password", "sddm", "polkit-1", "pamaccess", "pamtime",
     "pamgroup", "pamhomedir", "pamdelay", "pamknown",
+    "pamjump", "pamjumpbad", "pamsubstack", "pamhist",
 ]
 
 DM_FILES = [

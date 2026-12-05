@@ -165,9 +165,13 @@ newuser:{}:{LAST_CHANGE}:0:99999:7:::\n",
         ("pamknown", include_str!("../pam/pam.d/pamknown")),
     ];
     // These are kept separate because the list above is at its bound.
-    let pam_extra: [(&str, &str); 2] = [
+    let pam_extra: [(&str, &str); 6] = [
         ("pamnologin", include_str!("../pam/pam.d/pamnologin")),
         ("pamdelay", include_str!("../pam/pam.d/pamdelay")),
+        ("pamjump", include_str!("../pam/pam.d/pamjump")),
+        ("pamjumpbad", include_str!("../pam/pam.d/pamjumpbad")),
+        ("pamsubstack", include_str!("../pam/pam.d/pamsubstack")),
+        ("pamhist", include_str!("../pam/pam.d/pamhist")),
     ];
     for (name, data) in pam {
         let p = etc.join("pam.d").join(name);

@@ -1040,8 +1040,12 @@ fn eval_scope(
                     state.impression = 1;
                     state.status = rc;
                 }
-                if action == ACT_DONE && state.impression > 0 {
-                    return state.status;
+                if action == ACT_DONE {
+                    // Linux-PAM's `done` jumps straight to the decision, even
+                    // when an earlier module left a negative impression: the
+                    // accumulated status is returned and no later entry may
+                    // reset it.
+                    break;
                 }
             }
             ACT_BAD | ACT_DIE => {

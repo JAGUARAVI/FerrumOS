@@ -1309,11 +1309,55 @@ extern "C" fn user_enter(reg_argc: usize, reg_argv: *const *const u8, sp: *const
 // ---------------------------------------------------------------------------
 
 #[panic_handler]
-fn panic_handler(_info: &core::panic::PanicInfo) -> ! {
-    const MSG: &[u8] = b"panic\n";
-    unsafe {
-        syscall3(SYS_WRITE, 2, MSG.as_ptr() as usize, MSG.len());
-        syscall1(SYS_EXIT, 101);
+fn panic_handler(info: &core::panic::PanicInfo) -> ! {
+    // The location is the single most useful field when a freestanding
+    // userland panic reaches the serial console; print it, then exit.
+    if let Some(loc) = info.location() {
+        let mut buf = [0u8; 160];
+        let mut n = 0usize;
+        for &c in b"panic at " {
+            buf[n] = c;
+            n += 1;
+        }
+        for &c in loc.file().as_bytes() {
+            if n + 16 >= buf.len() {
+                break;
+            }
+            buf[n] = c;
+            n += 1;
+        }
+        buf[n] = b':';
+        n += 1;
+        let mut v = loc.line();
+        let mut tmp = [0u8; 12];
+        let mut tn = 0usize;
+        if v == 0 {
+            tmp[0] = b'0';
+            tn = 1;
+        } else {
+            while v > 0 {
+                tmp[tn] = b'0' + (v % 10) as u8;
+                v /= 10;
+                tn += 1;
+            }
+        }
+        while tn > 0 {
+            buf[n] = tmp[tn - 1];
+            n += 1;
+            tn -= 1;
+        }
+        buf[n] = b'\n';
+        n += 1;
+        unsafe {
+            syscall3(SYS_WRITE, 2, buf.as_ptr() as usize, n);
+            syscall1(SYS_EXIT, 101);
+        }
+    } else {
+        const MSG: &[u8] = b"panic\n";
+        unsafe {
+            syscall3(SYS_WRITE, 2, MSG.as_ptr() as usize, MSG.len());
+            syscall1(SYS_EXIT, 101);
+        }
     }
     loop {
         core::hint::spin_loop();

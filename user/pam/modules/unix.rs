@@ -116,7 +116,7 @@ unsafe fn record_history(user: &[u8], hash: &[u8], remember: usize) {
         // Build this account's new list: the replaced hash, then the stored
         // history, capped at `remember`.
         let mut entry = [0u8; 48];
-        let el = user.len().min(entry.len());
+        let el = user.len().min(entry.len() - 2);
         entry[..el].copy_from_slice(&user[..el]);
         let mut eo = el;
         entry[eo] = b':';
@@ -157,7 +157,7 @@ unsafe fn record_history(user: &[u8], hash: &[u8], remember: usize) {
     if !written && remember > 0 {
         // No entry yet: append one.
         let mut entry = [0u8; 64];
-        let el = user.len().min(entry.len());
+        let el = user.len().min(entry.len() - 2);
         entry[..el].copy_from_slice(&user[..el]);
         let mut eo = el;
         entry[eo] = b':';
