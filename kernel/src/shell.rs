@@ -680,6 +680,8 @@ fn execute(text: &str) {
             }
         }
         "msix" => crate::platform_cmd::msix_shell(&args[1..n]),
+        "acpi" => crate::acpi_platform::print_info(),
+        "display" => crate::display::print_info(),
         "sockstat" => sockstat_cmd(),
         "tcpselftest" => {
             let failures = crate::net::tcp_selftest();
