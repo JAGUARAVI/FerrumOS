@@ -195,6 +195,18 @@ def collect_gtk_support() -> None:
     RUNTIME["share/licenses/shared-mime-info/copyright"] = mime_copyright
 
 
+def patched_runtime_libc() -> str:
+    """The shared glibc with the one-site popen()/system() shell patch.
+
+    Xwayland and glibc exec the literal `/bin/sh`; the initrd's `/bin/sh` is
+    the FerrumOS native shell, so both literals point at `/tmp/sh`, which the
+    session launchers fill from the packaged dash.  The GNOME package and the
+    KDE package both reuse this file; a second copy would diverge.
+    """
+    from gnome_pkg import patched_libc
+    return patched_libc()
+
+
 def collect_hypr_runtime(path: str) -> None:
     """Add Hyprland's ldd closure, minus DE-runtime and Mesa-owned files."""
     env = dict(os.environ)
@@ -487,7 +499,7 @@ def main() -> int:
     # the GNOME image: Xwayland needs /tmp/sh, and ferrum-gnome must not own a
     # second libc.so.6 just to carry that patch.  This must happen after the
     # Sway/GTK add_binary() calls, which collect (and would overwrite) libc.
-    RUNTIME["lib/libc.so.6"] = patched_libc()
+    RUNTIME["lib/libc.so.6"] = patched_runtime_libc()
     # Once the Hyprland prefix exists, build the real package even when the
     # caller only asked for --gnome.  A repository is shared by the GNOME,
     # Hyprland and DM gates; replacing the real Hyprland payload with the
