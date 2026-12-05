@@ -1,0 +1,183 @@
+== ALSA mmap PCM + real libasound test (q35, intel-hda, WAV capture)
+  WAV /home/ubuntu/ferrum-worktrees/audio-full/build/audio-mmap.wav 791916 bytes, 2ch/16bit 44100 Hz, 791872 data bytes
+  bands: 1k=2792355367766624 700=110458400147712 880=2794024766269880; peak=11998 rate-confusion 1k/919=87.9 880/851=31.5
+FerrumOS BIOS loader
+  e820: 0009
+  kernel: loaded
+  vbe: linear framebuffer @ 0xfd000000
+  entering long mode
+
+FerrumOS kernel 0.1 (monolithic Rust)
+handoff @ 0x6000  loader=BIOS  fb=1024x768x32 @ 0xfd000000  rsdp=0x0
+  e820 base=0x0000000000 len=0x000009fc00 type=1
+  e820 base=0x000009fc00 len=0x0000000400 type=2
+  e820 base=0x00000f0000 len=0x0000010000 type=2
+  e820 base=0x0000100000 len=0x003fedf000 type=1
+  e820 base=0x003ffdf000 len=0x0000021000 type=2
+  e820 base=0x00b0000000 len=0x0010000000 type=2
+  e820 base=0x00fed1c000 len=0x0000004000 type=2
+  e820 base=0x00fffc0000 len=0x0000040000 type=2
+  e820 base=0xfd00000000 len=0x0300000000 type=2
+  physical memory: 1023 MiB usable in 9 entries
+  cpu: AuthenticAMD QEMU TCG CPU version 2.5+
+  features: nx=true smep=true smap=true apic=true invtsc=false pcid=false invpcid=false xsave=true avx=true pku=true
+  paging: low identity map 0..8 GiB, pml4=0x1e31000
+  modules: 16 MiB arena at 0x003e000000 (text RX, data RW+NX)
+secretmem: 8 MiB pool at 0x6000000, removed from the direct map
+frame: dense DB 262111 frames x 16 B = 4096 KiB @ 0x5400000 (no hash cap, no global lock)
+frame: selftest ok
+  paging: identity map up to 64 GiB (1 GiB pages above 8 GiB), bitmap 32 KiB @ 0x5000000
+  pmm: 1023 MiB usable, 918 MiB free (0 MiB above 8 GiB), cap 65536 MiB
+FerrumOS 0.1  monolithic x86_64 Rust kernel
+  boot: BIOS   display: linear framebuffer   cpu: QEMU TCG CPU version 2.5+
+  memory: 1023 MiB usable, 918 MiB free (0 MiB >8 GiB), 78816 KiB reserved, cap 65536 MiB
+  paging: 64 GiB identity map (1 GiB pages above 8 GiB), NX=true SMEP=true
+  heap: bitmap pages + slab caches, stress=true (1607 allocs, 0 KiB live)
+  timer: 1000 Hz PIT, TSC 2.750 GHz
+  usb: no xHCI controller
+  hda:   afg 1 widgets 2..5
+  hda:   widget 2 audio-out caps 0x0000001d pin 0x00000000
+  hda:   widget 3 pin caps 0x00400101 pin 0x00000010
+  hda:   widget 4 audio-in caps 0x0010011b pin 0x00000000
+  hda:   widget 5 pin caps 0x00400001 pin 0x00000020
+  hda:   pin 3 candidate config 0x00004010 device 0 connected=true score 120
+  hda:   selected dac 2 pin 3 (config 0x00004010)
+  hda:   dac amp caps 0x80034a4a: 74 step(s) x 74 x 0.25 dB
+  hda: codec 0 vendor 0x1af40022 afg 1 dac 2 pin 3 format 48kHz/16-bit/2ch
+  hda: Intel HDA 8086:2668 at 0:2:0 BAR0 0xfebf0000 mapped=identity codec 0 dac 2 pin 3
+  hda: /dev/audio ready: S16LE 48kHz stereo, 128 KiB ring, 16 BDL entries, stream tag 1 sdi 4; GCAP 0x4401 OSS=4 (one converter, software mix)
+  audio: mixer ready: 32 client slots x 64 KiB, canonical 48000 Hz S16LE stereo -> one HDA stream
+  alsa: /dev/snd/controlC0 + pcmC0D0p + pcmC0D0c + timer ready: 48 kHz S16LE stereo, 2048-frame periods, 8192..32768-frame ring, Master Playback Volume 100%/100% (hw amp yes)
+  alsa: pcmC0D0c is a sink-monitor loopback (post-gain played frames), 1024 KiB FIFO, no ADC/mmap; reads block while the sink is idle
+pagecache: capacity 32751 pages = 131004 KiB (RAM 1023 MiB / 8, slots 65536)
+  vfs: initrd mounted, 167 nodes, /tmp writable
+  initrd: 12519424 bytes from 4374036 embedded (LZ4, crc32c 0x4e67b167)
+  acpi: 1 logical CPUs detected, S5 poweroff 0/0
+smp: 1 CPUs, BSP id 0, LAPIC 0xfee00000
+smp:   madt cpu0 apic id 0 enabled
+smp:   madt ioapic0 id 0 addr 0xfec00000 gsi base 0
+smp:   madt iso0 bus 0 irq 0 -> gsi 2 flags 0x0000 (active-high,edge)
+smp:   madt iso1 bus 0 irq 5 -> gsi 5 flags 0x000d (active-high,level)
+smp:   madt iso2 bus 0 irq 9 -> gsi 9 flags 0x000d (active-high,level)
+smp:   madt iso3 bus 0 irq 10 -> gsi 10 flags 0x000d (active-high,level)
+smp:   madt iso4 bus 0 irq 11 -> gsi 11 flags 0x000d (active-high,level)
+irq: IOAPIC0 id 0 at 0xfec00000 ver 0x170020, 24 entries masked
+irq: IOAPIC0 irq1 -> gsi1 vec 0x21 active-high edge (PIC masked)
+irq: IOAPIC0 irq4 -> gsi4 vec 0x24 active-high edge (PIC masked)
+irq: IOAPIC0 irq12 -> gsi12 vec 0x2c active-high edge (PIC masked)
+  irq: legacy IOAPIC routing on, PIT on PIC/ExtINT (3 IOAPIC route(s), MSI vectors 0x60-0x7f)
+  net: no usable PCI NIC (no supported PCI NIC) - networking disabled
+  nvme: no NVMe controller found - NVMe storage disabled
+  ahci: 8086:2922 at PCI 00:1f.2 ABAR=0xfebf5000 version 1.0 ports=6 PI=0x3f slots=32 64-bit DMA
+  ahci: port 0: QEMU HARDDISK serial=QM00001 1048576 sectors x 512 B (512 MiB), LBA48
+  disk: FerrumFS2 mounted at /disk (384 MiB, 91927 blocks free)
+  esp: type 0xEF partition is not a valid FAT32 volume; skipped
+  vfs: persistent FFS2 attached at /disk
+  scheduler: O(1) global bitmap queues, 1 CPU(s) online, preemptive, PCID=off, lazy FPU=on
+boot complete in 4130 ms
+
+
+Welcome to the FerrumOS shell.
+Try help, run /bin/hello, bench, or selftest.
+
+ferrum:/# linux-dyn /disk/bin/mmap-probe mmap 1000 1200
+linux: build_stack enter argc=4 envc=1 argv0_len=20
+linux: build_stack exit sp=0x7fffec8c1cc0
+linux-dyn: pid 2 started (/disk/bin/mmap-probe)
+ALSA-MMAP-PROBE-UID uid=0 gid=0
+alsa: pcm open pid 2 (playback, 48 kHz S16LE stereo)
+ALSA-MMAP-ACCESS mmap=0 rw=0
+ALSA-MMAP-HW access=0 period=2048 buffer=32768
+ALSA-MMAP-RING period=2048 buffer=32768
+ALSA-MMAP-STATE after-prepare=2
+ALSA-MMAP-AVAIL initial=32768
+ALSA-MMAP-STATE after-start=3
+ALSA-MMAP-XRUN recover
+ALSA-MMAP-WRITE-OK frames=57600 period=2048 commits=29 waits=0 xruns=1
+ALSA-MMAP-AVAIL running=1792
+ALSA-MMAP-DRAIN-OK
+alsa: pcm release
+ALSA-MMAP-OK frames=57600
+linux-dyn: pid 2 exited (0)
+ferrum:/# linux-dyn /disk/bin/mmap-probe mmap 880 800
+linux: build_stack enter argc=4 envc=1 argv0_len=20
+linux: build_stack exit sp=0x7fffc3839cc0
+linux-dyn: pid 2 started (/disk/bin/mmap-probe)
+ALSA-MMAP-PROBE-UID uid=0 gid=0
+alsa: pcm open pid 2 (playback, 48 kHz S16LE stereo)
+ALSA-MMAP-ACCESS mmap=0 rw=0
+ALSA-MMAP-HW access=0 period=2048 buffer=32768
+ALSA-MMAP-RING period=2048 buffer=32768
+ALSA-MMAP-STATE after-prepare=2
+ALSA-MMAP-AVAIL initial=32768
+ALSA-MMAP-STATE after-start=3
+ALSA-MMAP-XRUN recover
+ALSA-MMAP-WRITE-OK frames=38400 period=2048 commits=19 waits=0 xruns=1
+ALSA-MMAP-AVAIL running=3328
+ALSA-MMAP-DRAIN-OK
+alsa: pcm release
+ALSA-MMAP-OK frames=38400
+linux-dyn: pid 2 exited (0)
+ferrum:/# linux-dyn /disk/bin/mmap-probe rewind 1200
+linux: build_stack enter argc=3 envc=1 argv0_len=20
+linux: build_stack exit sp=0x7fffe9a59cc0
+linux-dyn: pid 2 started (/disk/bin/mmap-probe)
+ALSA-MMAP-PROBE-UID uid=0 gid=0
+alsa: pcm open pid 2 (playback, 48 kHz S16LE stereo)
+ALSA-MMAP-ACCESS mmap=0 rw=0
+ALSA-MMAP-HW access=0 period=2048 buffer=16384
+ALSA-MMAP-RING period=2048 buffer=16384
+ALSA-MMAP-FILL ok=4096
+ALSA-MMAP-STATE after-fill=3
+ALSA-MMAP-REWINDABLE frames=4096
+ALSA-MMAP-REWIND-OK frames=2048
+ALSA-MMAP-AVAIL after-rewind=12288
+ALSA-MMAP-STATE before-rewrite=3
+ALSA-MMAP-REWRITE-OK frames=2048
+ALSA-MMAP-FORWARDABLE frames=12288
+ALSA-MMAP-FORWARD-OK frames=2048
+alsa: pcm release
+ALSA-MMAP-REWIND-TEST-OK
+linux-dyn: pid 2 exited (0)
+ferrum:/# linux-dyn /disk/bin/mmap-probe hwparams
+linux: build_stack enter argc=2 envc=1 argv0_len=20
+linux: build_stack exit sp=0x7fffc4d8ece0
+linux-dyn: pid 2 started (/disk/bin/mmap-probe)
+ALSA-MMAP-PROBE-UID uid=0 gid=0
+alsa: pcm open pid 2 (playback, 48 kHz S16LE stereo)
+ALSA-MMAP-ACCESS mmap=0 rw=0
+ALSA-MMAP-HW access=0 period=2048 buffer=8192
+ALSA-MMAP-NEGOTIATED want=1024/8192 got=2048/8192
+ALSA-MMAP-NEGOTIATED-WRITE frames=2048
+alsa: pcm release
+alsa: pcm open pid 2 (playback, 48 kHz S16LE stereo)
+ALSA-MMAP-ACCESS mmap=0 rw=0
+ALSA-MMAP-HW access=0 period=2048 buffer=16384
+ALSA-MMAP-NEGOTIATED want=2048/16384 got=2048/16384
+ALSA-MMAP-NEGOTIATED-WRITE frames=2048
+alsa: pcm release
+alsa: pcm open pid 2 (playback, 48 kHz S16LE stereo)
+ALSA-MMAP-ACCESS mmap=0 rw=0
+ALSA-MMAP-HW access=0 period=2048 buffer=32768
+ALSA-MMAP-NEGOTIATED want=2048/32768 got=2048/32768
+ALSA-MMAP-NEGOTIATED-WRITE frames=2048
+alsa: pcm release
+alsa: pcm open pid 2 (playback, 48 kHz S16LE stereo)
+ALSA-MMAP-ACCESS mmap=0 rw=0
+ALSA-MMAP-HW access=0 period=2048 buffer=32768
+ALSA-MMAP-NEGOTIATED want=4096/32768 got=2048/32768
+ALSA-MMAP-NEGOTIATED-WRITE frames=2048
+alsa: pcm release
+ALSA-MMAP-HWPARAMS-OK cases=4
+linux-dyn: pid 2 exited (0)
+ferrum:/# 
+FerrumOS ALSA mmap PCM test
+  PASS libasound negotiates SND_PCM_ACCESS_MMAP_INTERLEAVED
+  PASS snd_pcm_mmap_writei into the shared DMA ring (zero copy)
+  PASS 1 kHz and 880 Hz play with real amplitude and no rate confusion
+  PASS snd_pcm_drain after an mmap stream
+  RESULT: PASS
+  metrics: {'peak': 11998, 'p1000': 2792355367766624.0, 'p700': 110458400147712.0, 'p880': 2794024766269880.0, 'wrong1000': 87.90049668702676, 'wrong880': 31.49870519862469}
+  wav: /home/ubuntu/ferrum-worktrees/audio-full/build/audio-mmap.wav (791916 bytes)
+  log: /home/ubuntu/ferrum-worktrees/audio-full/build/audio-mmap-test.log
+EXIT=0

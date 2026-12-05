@@ -1,0 +1,16 @@
+== unprivileged DM session audio (uid 1000, libpulse + libasound, WAV)
+  image /tmp/opencode/audio-full/ferrum-audio-session-7qcjj49o/disk.img
+  booted with HDA + WAV audiodev
+  PASS greeter lists the audio session as the default
+  PASS PAM authenticated ferrum (uid 1000)
+  PASS logind session execs audiosession as uid 1000
+  PASS loginctl shows the live uid-1000 session
+  PASS unprivileged PulseAudio server exited cleanly
+  PASS audiosession completed every unprivileged check
+  PASS every marker: root-owned 0666 nodes, uid 1000 opens, EBUSY, libpulse, libasound
+  WAV /home/ubuntu/ferrum-worktrees/audio-full/build/audio-session.wav 1626284 bytes, 2ch/16bit 44100 Hz, 1626240 data bytes
+  bands: 1k=1142163798210784 440=1883148880531 660=368675797890 523=510756581740048 880=5208268065026048 392=19311479659160 294=95569656742; peak=16378
+  ratios: libpulse vol25=0.04 mute=0.018 simple=0.669 | libasound vol25=0.06 mute=0.004
+  evidence /home/ubuntu/ferrum-worktrees/audio-full/tests/audio/evidence-2026-12-02-session
+  PASS unprivileged DM session audio (uid 1000) + WAV analysis
+EXIT=0
