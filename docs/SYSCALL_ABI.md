@@ -404,8 +404,8 @@ principal handle. No native handle is ever a raw pointer. `NativeCredV1` is
 version/size checked.  `104` remains reserved for networking and `105` is the versioned `stat_meta` call; `106`/`107` are the per-task working directory; `108` is the `mmap_info` arena counter and
 `109` is the kernel-mediated `ping` probe, `111`-`113` are the bounded
 completion ring, and `114` is native `dup`.  `110` is the grouped-commit
-filesystem transaction used by `pkg`; `115-127` have no assigned native
-call.
+filesystem transaction used by `pkg` (and reachable from the Linux ABI since
+the multi-ABI fix); `115-127` have no assigned native call.
 
 ## Working directory (106/107)
 
