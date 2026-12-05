@@ -64,6 +64,12 @@ fn session_runtime_dir(out: &mut [u8; 128]) -> usize {
                 n += 1;
             }
         }
+        // The native `mkdir` is mkdir-p (an existing directory returns Ok),
+        // so it cannot be the uniqueness probe.  Test existence first; the
+        // display manager serialises logins, so test-then-create is enough.
+        if stat(&out[..n]) >= 0 {
+            continue;
+        }
         let r = mkdir(&out[..n]);
         if r == 0 {
             let _ = chmod(&out[..n], 0o700);
