@@ -34,6 +34,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -62,6 +63,15 @@ def run(cmd, **kw):
 
 
 class Qemu:
+    """One QEMU guest with a background serial reader.
+
+    A dedicated thread drains the serial socket; the test thread only waits on
+    the accumulated buffer.  Draining from the test thread is unreliable here:
+    QEMU's chardev can stop delivering bytes when the guest writes faster than
+    the reader polls, which shows up as a boot that never prints past the
+    loader even though the guest is running.
+    """
+
     def __init__(self, boot: str, image: str):
         self.dir = tempfile.mkdtemp(prefix="ferrum-quota-qemu-")
         self.sock = os.path.join(self.dir, "serial.sock")
@@ -75,41 +85,62 @@ class Qemu:
         self.proc = None
         self.ser = None
         self.buf = b""
+        self.lock = threading.Lock()
+        self.reader = None
+        self.stderr_path = os.path.join(self.dir, "qemu.stderr")
+        self.stderr = None
 
     def start(self):
+        self.stderr = open(self.stderr_path, "wb")
         self.proc = subprocess.Popen(
-            self.cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        deadline = time.time() + 40
+            self.cmd, stdout=subprocess.DEVNULL, stderr=self.stderr)
+        deadline = time.time() + 60
         while time.time() < deadline:
             try:
                 s = socket.socket(socket.AF_UNIX)
                 s.connect(self.sock)
-                s.settimeout(0.05)
                 self.ser = s
-                return
+                break
             except OSError:
                 if self.proc.poll() is not None:
                     break
                 time.sleep(0.05)
-        raise RuntimeError("cannot connect to QEMU serial socket")
+        if self.ser is None:
+            raise RuntimeError("cannot connect to QEMU serial socket")
+        self.reader = threading.Thread(target=self._read_loop, daemon=True)
+        self.reader.start()
 
-    def _pump(self):
-        try:
-            data = self.ser.recv(1024 * 1024)
-            if data:
-                self.buf += data
-        except socket.timeout:
-            pass
+    def _read_loop(self):
+        self.ser.settimeout(0.2)
+        while True:
+            try:
+                chunk = self.ser.recv(65536)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            if not chunk:
+                break
+            with self.lock:
+                self.buf += chunk
+
+    def snapshot(self) -> bytes:
+        with self.lock:
+            return self.buf
 
     def read_until(self, pattern: bytes, timeout: float) -> bytes:
         end = time.time() + timeout
         while time.time() < end:
-            m = re.search(pattern, self.buf)
+            with self.lock:
+                m = re.search(pattern, self.buf)
             if m:
-                out = self.buf[: m.end()]
-                self.buf = self.buf[m.end():]
+                with self.lock:
+                    out = self.buf[: m.end()]
+                    self.buf = self.buf[m.end():]
                 return out
-            self._pump()
+            if self.proc.poll() is not None:
+                break
+            time.sleep(0.02)
         return b""
 
     def send(self, text: str, timeout: float = 300) -> str:
@@ -118,6 +149,14 @@ class Qemu:
 
     def send_nowait(self, text: str):
         self.ser.sendall(text.encode() + b"\n")
+
+    def stderr_tail(self) -> str:
+        try:
+            self.stderr.flush()
+            with open(self.stderr_path, "rb") as f:
+                return f.read()[-1200:].decode("utf-8", "replace")
+        except OSError:
+            return ""
 
     def shutdown(self):
         try:
@@ -131,6 +170,11 @@ class Qemu:
                 self.proc.kill()
 
     def stop(self):
+        try:
+            if self.stderr:
+                self.stderr.close()
+        except OSError:
+            pass
         try:
             if self.proc and self.proc.poll() is None:
                 self.proc.kill()
@@ -194,6 +238,14 @@ def build_boot_image(work: str, probe: str) -> str:
              "--fs", fs, "--out", boot, "--size-mb", "512"])
     if r.returncode != 0:
         raise RuntimeError(f"mkdisk failed:\n{r.stdout[-800:]}{r.stderr[-800:]}")
+    # The kernel is ~11 MiB, far past the 983 KiB gap between LBA 128 and the
+    # ESP; without this pass the ESP overwrites the kernel tail and the loader
+    # jumps into filesystem bytes.  `make` runs the same helper.
+    r = run([sys.executable, os.path.join(ROOT, "tests", "net", "fix_layout.py"),
+             "--image", boot, "--kernel", os.path.join(BUILD, "kernel.bin"),
+             "--esp", os.path.join(BUILD, "efi-fat.img"), "--size-mb", "512"])
+    if r.returncode != 0:
+        raise RuntimeError(f"fix_layout failed:\n{r.stdout[-800:]}{r.stderr[-800:]}")
     return boot
 
 
@@ -287,7 +339,9 @@ def main() -> int:
             boot_timeout = int(os.environ.get("FERRUM_BOOT_TIMEOUT", "900"))
             boot_out = strip(q.read_until(PROMPT, boot_timeout))
             if not boot_out:
-                raise RuntimeError("boot did not reach the shell prompt")
+                raise RuntimeError(
+                    "boot did not reach the shell prompt; QEMU stderr:\n"
+                    + q.stderr_tail())
             if PANIC.search(boot_out.encode("utf-8", "replace")):
                 raise RuntimeError(f"boot panic:\n{boot_out[-800:]}")
             m = q.send("mount ffs2 ata1s /mnt/ffs2")
