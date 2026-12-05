@@ -17,7 +17,13 @@ use super::*;
 use core::cmp::Ordering;
 
 pub const MAX_REPOS: usize = 8;
-const MAX_INDEX_BYTES: usize = 1024 * 1024;
+/// Repository index bound.  A single GNOME v2 package already contributes
+/// ~720 KiB of per-file SHA-256 records, and the v1 index carries every
+/// entry's file list.  The old 1 MiB cap silently rejected a repository that
+/// also held the SDDM/GDM greeter packages ("repository index size out of
+/// bounds"), so the bound now matches the installed-database bound.  This is
+/// still a fixed, checked ceiling; it grows no dynamic allocation.
+const MAX_INDEX_BYTES: usize = 2 * 1024 * 1024;
 const MAX_DB_BYTES: usize = 2 * 1024 * 1024;
 const MAX_DB_PACKAGES: usize = 128;
 const MAX_PLAN: usize = 24;
