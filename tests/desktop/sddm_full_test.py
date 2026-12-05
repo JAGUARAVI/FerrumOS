@@ -240,6 +240,31 @@ def make_shadow_hash(salt: bytes, password: bytes) -> str:
     return r.stdout.strip()
 
 
+def verify_package_payload(name: str, payload: dict[str, str]) -> None:
+    """Prove the tested guest binaries are the ones the `.fpkg` installs.
+
+    `make_image` stages `build/diskbin/*` directly, which is fast but would
+    make the "packaged" claim decorative.  Extract the built package and
+    require byte-identical payloads, so a package that lags the binaries (or
+    vice versa) fails the gate instead of shipping untested bits.
+    """
+    arc = os.path.join(PACKAGES, name + "-0.1.1-x86_64.fpkg")
+    require(arc, f"run tests/desktop/de_packages.py ({name})")
+    root = os.path.join(tempfile.mkdtemp(prefix="ferrum-payload-"), name)
+    got = {guest: host for host, guest in sddm_test.extract_fpkg(arc, root)}
+    for guest, host in payload.items():
+        if guest not in got:
+            raise w.Fail(f"{name} does not install {guest}")
+        with open(got[guest], "rb") as f:
+            packed = f.read()
+        with open(host, "rb") as f:
+            built = f.read()
+        if packed != built:
+            raise w.Fail(f"{name} payload {guest} ({len(packed)} bytes) differs "
+                         f"from the tested binary {host} ({len(built)} bytes)")
+    print(f"  PASS {name} payload matches the tested binaries", flush=True)
+
+
 def make_image(work: str) -> str:
     require(FS_BASE, "run make")
     require(KERNEL)
@@ -248,6 +273,12 @@ def make_image(work: str) -> str:
     require(HOSTFS)
     require(os.path.join(DISKBIN, "sddm"), "run make test-dm-sddm")
     require(os.path.join(DISKBIN, "sddm-greeter"), "run make test-dm-sddm")
+    # The binaries this gate boots must be the ones the package installs, or
+    # "packaged SDDM" would be an unproven label on a hand-staged image.
+    verify_package_payload("ferrum-sddm", {
+        "/bin/sddm": os.path.join(DISKBIN, "sddm"),
+        "/bin/sddm-greeter": os.path.join(DISKBIN, "sddm-greeter"),
+    })
     fs = os.path.join(work, "ffs2.img")
     subprocess.run(["cp", "--sparse=always", FS_BASE, fs], check=True)
 

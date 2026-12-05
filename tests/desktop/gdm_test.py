@@ -53,6 +53,7 @@ STAGE1 = os.path.join(BUILD, "stage1.bin")
 STAGE2 = os.path.join(BUILD, "stage2.bin")
 HOSTFS = os.path.join(ROOT, "hostfs", "target", "release", "hostfs")
 DISKBIN = os.path.join(BUILD, "diskbin")
+PACKAGES = os.path.join(BUILD, "packages")
 PAM = os.path.join(BUILD, "pam")
 LOG = os.path.join(BUILD, "gdm-test.log")
 REPORT = os.path.join(BUILD, "gdm-evidence.json")
@@ -85,6 +86,23 @@ def make_image(work: str) -> str:
     require(FS_BASE, "run make")
     require(os.path.join(DISKBIN, "gdm"), "run make test-dm-sddm")
     require(os.path.join(DISKBIN, "gdm-greeter"), "run make test-dm-sddm")
+    # The binaries this gate boots must be the ones `ferrum-gdm` installs.
+    arc = os.path.join(PACKAGES, "ferrum-gdm-0.1.1-x86_64.fpkg")
+    require(arc, "run tests/desktop/de_packages.py --gdm")
+    root = os.path.join(tempfile.mkdtemp(prefix="ferrum-gdm-payload-"), "gdm")
+    got = {guest: host for host, guest in sddm_test.extract_fpkg(arc, root)}
+    for name in ("gdm", "gdm-greeter"):
+        guest = "/bin/" + name
+        if guest not in got:
+            raise w.Fail(f"ferrum-gdm does not install {guest}")
+        with open(got[guest], "rb") as f:
+            packed = f.read()
+        with open(os.path.join(DISKBIN, name), "rb") as f:
+            built = f.read()
+        if packed != built:
+            raise w.Fail(f"ferrum-gdm payload {guest} ({len(packed)} bytes) "
+                         f"differs from the tested binary ({len(built)} bytes)")
+    out("  PASS ferrum-gdm payload matches the tested binaries")
     fs = os.path.join(work, "ffs2.img")
     subprocess.run(["cp", "--sparse=always", FS_BASE, fs], check=True)
     auth = full.two_account_auth_etc(work)
