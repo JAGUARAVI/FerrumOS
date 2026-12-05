@@ -177,7 +177,8 @@ def stage_base(work, repo):
                  "hello.py", "hello.js", "hello.rs", "rust_std.rs",
                  "pyprobe.py", "pyembed.c", "nodeprobe.js", "pyext.c",
                  "nodeaddon.c", "native_hello.c", "native_tls.c",
-                 "staticprobe.cpp", "pyrepl.py", "nodehttp.js", "repl.sh"):
+                 "staticprobe.cpp", "pyrepl.py", "nodehttp.js", "repl.sh",
+                 "staticc.c", "looptcp.c"):
         p = os.path.join(stage, "tc", "src", name)
         mode = 0o755 if name.endswith(".sh") else 0o644
         entries.append((p, f"tc/src/{name}", mode))

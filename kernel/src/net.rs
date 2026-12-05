@@ -965,6 +965,9 @@ struct NetState {
     /// the historical single-NIC meaning; packet paths set it explicitly.
     cur: usize,
     present: bool,
+    /// `lo` exists for the whole boot: sockets bind 127.0.0.1 even with no
+    /// physical NIC (Linux has the same invariant).
+    loopback_present: bool,
     /// Primary NIC carrier state and edge counters.  Kept as the stable
     /// `net`/`ifconfig`/`NetInfo` view; every NIC also has its own state in
     /// `nic_link`/`nic_changes`.
@@ -1094,6 +1097,7 @@ impl NetState {
             ifaces: [Iface::empty(); netif::MAX_IFACES],
             cur: 0,
             present: false,
+            loopback_present: false,
             link: false,
             link_changes: 0,
             link_last_change_ms: 0,
@@ -2134,6 +2138,9 @@ pub fn ipv6_to_string(addr: &[u8; 16], out: &mut [u8]) -> usize {
 /// Probe and initialise the NIC. Returns true when a device is present (the
 /// link may still be down). Never panics; a missing NIC disables networking.
 pub fn init() -> bool {
+    // `lo` is not a NIC: it exists before any hardware probe and stays for
+    // the whole boot, so 127.0.0.1 works on a machine with no network card.
+    with_net(|n| n.loopback_present = true);
     let mut devices = [crate::pci::PciDevice::empty(); crate::pci::MAX_DEVICES];
     let ndev = crate::pci::list(&mut devices);
     let mut nics: [Nic; netif::MAX_NICS] = [const { Nic::empty() }; netif::MAX_NICS];
@@ -2226,7 +2233,11 @@ pub fn init() -> bool {
             n.present = false;
             n.link = false;
         });
-        crate::kprintln!("  net: no usable PCI NIC ({}) - networking disabled", reason);
+        crate::kprintln!(
+            "  net: no usable PCI NIC ({}) - external networking disabled, \
+             loopback 127.0.0.1/8 available",
+            reason
+        );
         return false;
     }
 
@@ -2348,10 +2359,14 @@ pub fn present() -> bool {
 }
 
 /// A NIC exists and the link is up. Socket creation requires this.
+/// True when an AF_INET/AF_INET6 socket can be created.  Loopback is always
+/// available (there is a `lo` interface), so this is true even with no NIC.
 pub fn ready() -> bool {
-    with_net(|n| refresh_link_locked(n) && n.present)
+    with_net(|n| refresh_link_locked(n) || n.loopback_present)
 }
 
+/// Carrier state of the primary NIC.  A NIC-less machine has an interface
+/// table (loopback) but no link; DHCP/ARP diagnostics use this.
 pub fn link_up() -> bool {
     with_net(|n| refresh_link_locked(n) && n.present)
 }
@@ -3226,6 +3241,42 @@ pub fn iface_snapshot(out: &mut [IfaceInfo; IFACE_TABLE_MAX]) -> usize {
         refresh_link_locked(n);
         let now = now_ms();
         let mut k = 0usize;
+        // `lo` is virtual and always present, like Linux.
+        if n.loopback_present && !out.is_empty() {
+            let mut name = [0u8; netif::NAME_MAX];
+            name[0] = b'l';
+            name[1] = b'o';
+            out[0] = IfaceInfo {
+                name,
+                name_len: 2,
+                parent: 0,
+                vlan: 0,
+                link: 1,
+                mac: [0; 6],
+                ip: netif::LOOPBACK_IPV4,
+                mask: netif::LOOPBACK_MASK,
+                gw: 0,
+                dns: 0,
+                ipv6_ll: [0; 16],
+                ipv6_ll_valid: 0,
+                ipv6_global: [0; 16],
+                ipv6_global_valid: 0,
+                ipv6_prefix_len: 0,
+                dhcp_lease: 0,
+                lease_secs: 0,
+                lease_left: 0,
+                dhcp_server: 0,
+                arp_count: 0,
+                ndp_count: 0,
+                rx_packets: n.lo_rx_packets,
+                tx_packets: n.lo_tx_packets,
+                rx_bytes: n.lo_rx_bytes,
+                tx_bytes: n.lo_tx_bytes,
+                rx_tagged_drops: 0,
+                tx_errors: 0,
+            };
+            k = 1;
+        }
         for f in n.ifaces.iter() {
             if !f.present || k >= out.len() {
                 continue;
@@ -3827,14 +3878,17 @@ fn handle_arp(n: &mut NetState, frame: &[u8]) {
 }
 
 fn ensure_mac(ip: u32, timeout_ms: u32) -> Result<[u8; 6], NetError> {
+    // Guest-internal destinations never touch the wire: a loopback connect
+    // must work on a machine with no network card at all, so this check
+    // precedes the NIC test.  (It returned NoDevice first, which made every
+    // 127.0.0.1 connect fail as ECONNREFUSED on a NIC-less guest.)
+    if is_loopback(ip) {
+        return Ok(with_net(|n| {
+            if n.present { n.primary().mac } else { [0; 6] }
+        }));
+    }
     if !present() {
         return Err(NetError::NoDevice);
-    }
-    // Guest-internal destinations never touch the wire (no ARP entry can
-    // exist for 127.0.0.1).  A local address returns the owning interface's
-    // MAC so the caller can short-circuit without ARP.
-    if is_loopback(ip) {
-        return Ok(with_net(|n| n.primary().mac));
     }
     let target = with_net(|n| {
         if let Some(i) = n
@@ -7553,8 +7607,20 @@ fn tcp_no_conn(
             return;
         }
     }
-    if flags & TCP_RST == 0 && tcp_find_listener(n, family, dport, dst).is_none() {
-        tcp_reject(n, family, src, dst, sport, dport, seq, ackno, flags, payload_len);
+    // This branch is only reached when the segment matched no live
+    // connection.  A listener is looked up by the *destination* port; a
+    // previous revision tested the client's source port here, so a SYN-ACK
+    // from a client's ephemeral port with no connection was answered with a
+    // RST.  On loopback that RST was delivered re-entrantly and tore down the
+    // connection whose SYN had just been accepted, which made every
+    // 127.0.0.1 connect() fail with ECONNREFUSED.
+    if flags & TCP_RST == 0 {
+        let has_listener = tcp_find_listener(n, family, dport, dst).is_some()
+            || tcp_find_listener(n, family, sport, src).is_some();
+        if !has_listener {
+            tcp_reject(n, family, src, dst, sport, dport, seq, ackno, flags,
+                       payload_len);
+        }
     }
 }
 
@@ -9376,7 +9442,9 @@ pub fn socket_bind(id: u16, ip: u32, port: u16) -> i32 {
         if bound || state != SOCK_CLOSED || remote_port != 0 {
             return EINVAL;
         }
-        if ip != 0 && !netif::is_local_v4(&n.ifaces, ip) {
+        // 127/8 is local on every socket; do not gate it on the `cur`
+        // interface slot, which may be a VLAN or a second NIC.
+        if ip != 0 && !is_loopback(ip) && !netif::is_local_v4(&n.ifaces, ip) {
             return EADDRNOTAVAIL;
         }
         let skip_tw = n.sockets[idx].reuseaddr;

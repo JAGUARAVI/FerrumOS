@@ -490,10 +490,15 @@ def stage_tree():
     # image without /disk/lib must still run it.  libstdc++.a lives in the
     # GCC tree; libc/libm/libpthread/libdl/librt/libutil/libc_nonshared and
     # libresolv/libmvec come from glibc.  They add ~13 MiB.
+    # On Ubuntu 24.04 libm.a is a GNU ld script that GROUPs the real
+    # libm-2.39.a and libmvec.a; staging only the script leaves every
+    # static math link undefined.  libpthread.a is an empty archive (glibc
+    # merged pthreads into libc).  Stage the real archive under both names
+    # and keep the glibc script out of the guest sysroot.
     STATIC_ARCHIVES = {
         gcc_dir: ("libstdc++.a", "libsupc++.a", "crtbeginT.o"),
         "/usr/lib/x86_64-linux-gnu": (
-            "libc.a", "libm.a", "libpthread.a", "libdl.a", "librt.a",
+            "libm-2.39.a", "libc.a", "libdl.a", "librt.a",
             "libutil.a", "libc_nonshared.a", "libresolv.a", "libmvec.a",
             "libcrypt.a"),
     }
@@ -505,6 +510,11 @@ def stage_tree():
                     f"toolchain: missing static archive {p} "
                     "(install libc6-dev/libstdc++-13-dev)")
             copy(p, os.path.join(slib, name), 0o644)
+    # `-lm` / `-lpthread` must resolve to a real archive in the guest.
+    copy(os.path.join("/usr/lib/x86_64-linux-gnu", "libm-2.39.a"),
+         os.path.join(slib, "libm.a"), 0o644)
+    copy(os.path.join("/usr/lib/x86_64-linux-gnu", "libpthread.a"),
+         os.path.join(slib, "libpthread.a"), 0o644)
     # Linker-visible names.  The real libraries are copied again under the
     # unversioned -l names because hostfs has no symlinks.
     for real, link in (("libc.so.6", "libc.so"), ("libm.so.6", "libm.so"),
@@ -515,10 +525,6 @@ def stage_tree():
                        ("libpthread.so.0", "libpthread.so"),
                        ("libutil.so.1", "libutil.so")):
         copy(lib_sources[real], os.path.join(slib, link), 0o644)
-    # The CPython embedding gate links -lpython3.12; the guest has the
-    # versioned DSO in /disk/lib, so the sysroot carries the linker name.
-    copy(os.path.join(lib_dir, "libpython3.12.so.1.0"),
-         os.path.join(slib, "libpython3.12.so"), 0o644)
     for name in GLIBC_LIBS + COMMON_LIBS:
         if name in lib_sources:
             copy(lib_sources[name], os.path.join(slib, name), 0o644)
@@ -528,6 +534,11 @@ def stage_tree():
     copy(PYTHON, os.path.join(pyroot, "bin", "python3.12"), 0o755)
     copy("/usr/lib/x86_64-linux-gnu/libpython3.12.so.1.0",
          os.path.join(lib_dir, "libpython3.12.so.1.0"), 0o644)
+    # The CPython embedding gate links -lpython3.12; the guest has the
+    # versioned DSO in /disk/lib, so the sysroot carries the linker name.
+    # This copy must come after the DSO is staged above.
+    copy(os.path.join(lib_dir, "libpython3.12.so.1.0"),
+         os.path.join(slib, "libpython3.12.so"), 0o644)
     copy_tree("/usr/lib/python3.12",
               os.path.join(pyroot, "lib", "python3.12"), 0o644)
 
@@ -674,7 +685,8 @@ def stage_tree():
                  "hello.js", "hello.rs", "cprobe.c", "cxx_threads.cpp",
                  "rust_std.rs", "pyprobe.py", "pyembed.c", "nodeprobe.js",
                  "pyext.c", "nodeaddon.c", "native_hello.c", "native_tls.c",
-                 "staticprobe.cpp", "pyrepl.py", "nodehttp.js"):
+                 "staticprobe.cpp", "pyrepl.py", "nodehttp.js",
+                 "staticc.c", "looptcp.c"):
         copy(os.path.join(ROOT, "tests", "toolchain", name),
              os.path.join(src, name), 0o644)
     copy(os.path.join(ROOT, "tests", "toolchain", "repl.sh"),
@@ -906,8 +918,15 @@ def build_ffs2(out_img, size_mb):
             stdout=subprocess.DEVNULL)
         os.unlink(plist)
     run([HOSTFS, "--image", raw, "--check"], stdout=subprocess.DEVNULL)
-    partition_fs(raw, out_img)
-    os.unlink(raw)
+    # Ship the raw FFS2 image, not an MBR-partitioned wrapper.  The kernel
+    # mounts either shape (`mount ffs2 ahci1:0`), but the host tools in this
+    # repo (`fsck.ffs2`, `hostfs`, and so every host artifact check) read a
+    # raw FFS2 image only; a partitioned volume could not be verified on the
+    # host at all.  The volume is generated output, never committed.
+    if os.path.exists(out_img):
+        os.unlink(out_img)
+    if os.path.exists(raw):
+        os.replace(raw, out_img)
 
 
 NODE_BUILTINS = (
@@ -1014,8 +1033,21 @@ def main(argv):
     if not a.reuse_stage:
         check_versions()
     stamp = os.path.join(STAGE, "tc", "manifest.json")
+    # The stamp must be the dependency set, not just this file: a builder edit
+    # is one input, but the staged sources (tests/toolchain/*) and the SDK
+    # archives change too, and a stale stage silently shipped an old tree once.
+    watched = [__file__]
+    for extra in ("tests/toolchain", "tools/ferrum-sdk/lib",
+                  "tools/ferrum-sdk/tcc"):
+        d = os.path.join(ROOT, extra)
+        if os.path.isdir(d):
+            for dp, _dirs, files in os.walk(d):
+                for name in files:
+                    watched.append(os.path.join(dp, name))
+    newest = max((os.path.getmtime(p) for p in watched
+                  if os.path.exists(p)), default=0)
     stale_stage = (os.path.exists(stamp) and
-                   os.path.getmtime(__file__) > os.path.getmtime(stamp))
+                   newest > os.path.getmtime(stamp))
     if not a.reuse_stage and (a.rebuild or not os.path.exists(stamp)
                               or stale_stage):
         if stale_stage:

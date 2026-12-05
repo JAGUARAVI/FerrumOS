@@ -492,6 +492,13 @@ def program_steps(s: Session, timeout: float) -> None:
           "PYMOD-SQLITE file=1 sum=42", "PYMOD-CODERS ",
           "PYMOD-HTTP port=", "PYMOD-OK true",
           "PYMOD-SOCKET-OK loopback=1"], max(timeout, 1800)),
+        ("static-c-compile",
+         f"linux /disk/bin/dash /disk/tc/wrap/clang -std=c11 -O2 -pthread "
+         f"-static -o {out}/staticc /disk/tc/src/staticc.c -lm", [],
+         max(timeout, 1800)),
+        ("static-c-run", f"linux {out}/staticc",
+         ["STATICC threads=1000 joined=2000 sorted=139 "
+          "buf=static-7-1.41 sqrt=12.0 OK"], 900),
         ("static-cxx-compile",
          f"linux /disk/bin/dash /disk/tc/wrap/clang++ -std=c++17 -O2 "
          f"-pthread -static -o {out}/staticprobe "
@@ -611,7 +618,8 @@ def host_checks(work: str) -> list[str]:
                         ("native-hello", "native-hello"),
                         ("native_from_py", "native_from_py"),
                         ("native_from_node", "native_from_node"),
-                        ("staticprobe", "staticprobe")):
+                        ("staticprobe", "staticprobe"),
+                        ("staticc", "staticc")):
         files[name] = fetch(f"/tc/out/{guest}", name)
 
     def readelf(path: str, *args: str) -> str:
@@ -710,6 +718,14 @@ def host_checks(work: str) -> list[str]:
     if "There is no dynamic section" not in dyn:
         raise Fail("static C++ probe has a dynamic section")
     checks.append("guest-built -static C++17 binary has no interpreter or "
+                  "dynamic section")
+    hdr = readelf(files["staticc"], "-h")
+    prog = readelf(files["staticc"], "-l")
+    dyn = readelf(files["staticc"], "-d")
+    if not re.search(r"Type:\s+EXEC", hdr) or "INTERP" in prog or \
+            "There is no dynamic section" not in dyn:
+        raise Fail("static C probe is not a fully static ET_EXEC")
+    checks.append("guest-built -static C binary has no interpreter or "
                   "dynamic section")
 
     listing = subprocess.run([HOSTFS, "--image", fs, "--ls", "/var/lib/pkg"],

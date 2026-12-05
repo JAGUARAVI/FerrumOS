@@ -748,6 +748,14 @@ volume therefore also carries every archive a `-static` link consumes:
 start/end object, which is distinct from `crtbeginS.o`).  `libgcc.a`,
 `libgcc_eh.a` and `crt1.o`/`crti.o`/`crtn.o` were already staged.
 
+One trap worth recording: on Ubuntu 24.04 `/usr/lib/x86_64-linux-gnu/libm.a`
+is a **GNU ld script** (`GROUP ( libm-2.39.a libmvec.a )`), and `libpthread.a`
+is an empty archive.  Staging only the script produced a guest `-static -lm`
+link that failed with `undefined reference to sqrt`.  The staged `libm.a` is
+now the real 2.6 MiB `libm-2.39.a`; `libpthread.a` stays empty because glibc
+merged pthreads into libc.  `tests/toolchain/staticc.c` is the C gate
+(`-lm`, pthreads, qsort/bsearch, snprintf); `staticprobe.cpp` is the C++ gate.
+
 `tests/toolchain/staticprobe.cpp` is the gate: templates (full and
 specialised), `std::map`, `std::vector`, `std::sort`, `std::accumulate`,
 `std::unique_ptr`, a virtual hierarchy with `dynamic_cast`/`typeid`, a thrown
