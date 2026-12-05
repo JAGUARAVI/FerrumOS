@@ -51,6 +51,7 @@ sys.path.insert(0, os.path.join(ROOT, "tests", "desktop"))
 os.environ["PATH"] = os.path.join(ROOT, "tools", "qemu-slots") + os.pathsep + os.environ.get("PATH", "")
 os.environ.setdefault("QEMU_SLOTS", "1")
 os.environ.setdefault("FERRUM_QEMU_TMP_PREFIX", "qemu-sddm-full-")
+os.environ.setdefault("FERRUM_QEMU_MEMORY", "2048")
 
 import wayland_test as w  # noqa: E402
 import de_packages as de_pkg  # noqa: E402
@@ -616,14 +617,17 @@ def run(work: str, image: str, keep: bool) -> tuple[bool, str, bytes]:
         transcript += lt
         out(f"  PASS loginctl shows the desktop2 session id={sid2}")
 
-        # End the second account's session through logind's own
-        # TerminateSession (the display manager must reap the leader, release
-        # the record and return to a fresh greeter).  This is independent of
-        # the nested client's keyboard focus.
+        # Log out with the session's own q binding (the same product path as
+        # the first account).  Retry: a freshly mapped nested client can lag
+        # keyboard focus on a loaded TCG host.
+        time.sleep(1.5)
         end_start = len(s.serial.all)
-        s.serial.send(f"run /bin/loginctl terminate-session {sid2}")
-        expect(s, b"LOGINCTL-", end_start, 240)
-        expect(s, b"SDDM-SESSION-END", end_start, 300)
+        for _ in range(8):
+            s.qmp.key("q")
+            time.sleep(1.0)
+            if b"DE-SESSION-KEY keyval=113" in bytes(s.serial.all)[end_start:]:
+                break
+        expect(s, b"SDDM-SESSION-END", end_start, 420)
         expect(s, b"SDDM-GREETER-RESTART", end_start, 300)
         wait_greeter(s, end_start)
         text = bytes(s.serial.all)[end_start:]
