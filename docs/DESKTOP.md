@@ -1622,7 +1622,12 @@ greeter`, returned-greeter pixels, `PASS returned greeter painted after
 logout`, `PASS logind session count is 0 after logout`, `PASS returned
 greeter Power off reached logind`, `PASS QEMU exited after logind PowerOff`,
 `PASS post-install FFS2 check`, `PASS post-poweroff FFS2 check`,
-`DM-HYPRLAND: PASS`.
+`DM-HYPRLAND: PASS`.  A later 2026-12-05 rerun (exit 0) also asserted the
+scoped runtime contract: `DM-SESSION-ENV ... runtime=/run/user/1000`,
+`DM-SESSION-PAM-ENV XDG_RUNTIME_DIR=/run/user/1000`,
+`SESSION-COMPOSITOR-READY socket=/run/hypr/wayland-1` and
+`SESSION-START id=hyprland ... display=/run/hypr/wayland-1`, with the
+session bus left at `/tmp/ferrum-dm-session/run-<pid>/bus`.
 
 The `make` run also exercises the prerequisite graph: `hyprland-stage`
 reuses the prefix only when the recorded port-patch hash matches, and the
