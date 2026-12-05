@@ -558,36 +558,31 @@ def pkg_command(s, line: str, timeout: float,
     """Run one guest `pkg` command and wait for its own reply.
 
     The kernel prints its prompt when it dispatches `run`, before the child
-    has finished, so the prompt is not a completion signal.  Under TCG a
-    command that hashes `index.json` or a 280 MiB package can also outlive a
-    fixed sleep; poll the serial for the reply and retry once on a timeout
-    (the command is idempotent: `repo add` reports added/updated, `install`
-    reports installed/already installed)."""
-    last = b""
-    for attempt in range(2):
-        # A retry must not interrupt the guest while it is still echoing the
-        # previous command (that produced `unknown command: rrun`).  Wait for
-        # the kernel prompt first; a command that finishes leaves it behind.
-        end = time.time() + 120
-        while time.time() < end:
-            if b"ferrum:/#" in all_text(s)[-4096:]:
-                break
-            time.sleep(0.5)
-        start = len(all_text(s))
-        s.serial.send(line)
-        end = time.time() + timeout
-        while time.time() < end:
-            text = all_text(s)[start:]
-            if any(m in text for m in want):
-                return text
-            if b"pkg: " in text and (b"error" in text or b"FAIL" in text):
-                last = text
-                break
-            time.sleep(0.5)
-        last = all_text(s)[start:]
-        if attempt == 0:
-            out("  pkg command still running; waiting for its reply")
-    return last
+    has finished, so the prompt is not a completion signal.  Under a loaded
+    TCG host a transaction that hashes a 280 MiB package takes many minutes;
+    never re-send the command while the guest is still executing it (that
+    produced `unknown command: rrun`).  Send once, then wait for the reply
+    until the deadline.  `timeout` is the soft budget; after it the gate keeps
+    polling with an explicit progress line because the transaction is real
+    work, not a hang."""
+    start = len(all_text(s))
+    s.serial.send(line)
+    end = time.time() + timeout
+    soft = time.time() + timeout
+    announced = False
+    while True:
+        text = all_text(s)[start:]
+        if any(m in text for m in want):
+            return text
+        if time.time() >= soft:
+            if not announced:
+                out("  pkg command is still executing; waiting for its reply "
+                    "(TCG hash/install work)")
+                announced = True
+            soft = time.time() + 1800
+        if time.time() >= end + 6 * 1800:
+            return text
+        time.sleep(0.5)
 
 
 def install_packages(s) -> None:
@@ -598,9 +593,9 @@ def install_packages(s) -> None:
         fail("pkg repo add did not register the local repository:\n"
              + r.decode(errors="replace")[-5000:])
     out("  PASS local .fpkg repository registered")
-    plan = [("ferrum-session", 1200),
-            ("ferrum-de-runtime-1", 5400),
-            ("ferrum-de-runtime-2", 5400)]
+    plan = [("ferrum-session", 1800),
+            ("ferrum-de-runtime-1", 7200),
+            ("ferrum-de-runtime-2", 7200)]
     for name, timeout in plan:
         out(f"== pkg install {name}")
         r = pkg_command(s, f"run /disk/bin/pkg install {name}", timeout,
@@ -880,6 +875,14 @@ def main() -> int:
         expect(s, b"SESSION-BUS-READY socket=/tmp/ferrum-dm-session/run-", submit, 600)
         expect(s, b"GNOME-LAUNCH-GPU mode=virtio-gpu renderer=virgl", submit, 900)
         expect(s, b"GNOME-LAUNCH session=gnome", submit, 300)
+        ext = expect(s, b"GNOME-LAUNCH-SETTINGS keyfile=", submit, 600)
+        m = re.search(rb"GNOME-LAUNCH-SETTINGS keyfile=\S+ bytes=\d+ "
+                      rb"extension=(\w+)", ext)
+        if not m or m.group(1) != b"present":
+            fail("the packaged GNOME session did not install the test "
+                 "extension: " + ext[-1500:].decode(errors="replace"))
+        report["test_extension"] = "present"
+        out("  PASS packaged GNOME test extension present in the session")
         expect(s, b"GNOME-SESSION-BUS path=/tmp/ferrum-dm-session/run-", submit, 300)
         expect(s, b"GNOME-SESSION-XWAYLAND", submit, 300)
         expect(s, b"GNOME-SESSION-WM-READY", submit, 2400)
