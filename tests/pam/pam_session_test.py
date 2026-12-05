@@ -282,7 +282,10 @@ def c_client_phase(s, tag: str, transcript: bytearray) -> None:
     transcript += out
     expect(out, b"PAMTEST-SESSION-OPEN rc=0", 0, 10)
     expect(out, b"PAMTEST-ENV PAM_MKHOMEDIR=1", 0, 10)
-    expect(out, b"PAMTEST-UMASK mode=770", 0, 10)
+    expect(out, b"PAMTEST-UMASK mode=640", 0, 10)
+    out = cmd(s, "run /bin/stat /home/newuser", b"ferrum:/# ", 120)
+    transcript += out
+    expect(out, b"mode=0o40770", 0, 10)
     out = cmd(s, "run /disk/bin/pamtest session-modules pamgroup ferrum",
               b"PAMTEST-RESULT", 600)
     transcript += out

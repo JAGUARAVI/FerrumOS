@@ -135,7 +135,12 @@ unsafe fn copy_skel(
     let n = (n as usize).min(entries.len());
     let mut copied = 0usize;
     for e in &entries[..n] {
-        if e.name[0] == 0 || e.name[0] == b'.' || e.kind == 2 {
+        // Skip the `.`/`..` entries only: an in-tree skeleton legitimately
+        // ships dot-files such as `.profile`.
+        if e.name[0] == 0 || e.kind == 2 {
+            continue;
+        }
+        if e.name[0] == b'.' && (e.name[1] == 0 || (e.name[1] == b'.' && e.name[2] == 0)) {
             continue;
         }
         let mut name_len = 0usize;
@@ -226,7 +231,17 @@ unsafe extern "C" fn open_session(
         return PAM_SESSION_ERR;
     }
     let skel = arg(args, b"skel").unwrap_or(b"/etc/skel");
-    let copied = copy_skel(skel, home, uid, gid, umask);
+    // The writable FFS2 seed is the system's real root when the initrd copy is
+    // not present, matching the rest of the auth stack (`/disk/etc` first).
+    let mut copied = 0usize;
+    if eq(skel, b"/etc/skel") {
+        copied = copy_skel(b"/disk/etc/skel", home, uid, gid, umask);
+        if copied == 0 {
+            copied = copy_skel(skel, home, uid, gid, umask);
+        }
+    } else {
+        copied = copy_skel(skel, home, uid, gid, umask);
+    }
     let mut env = [0u8; 96];
     let mut o = 0usize;
     for &c in b"PAM_MKHOMEDIR=" {

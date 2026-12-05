@@ -208,7 +208,10 @@ def run_one(mode: str, work: str, keep: bool) -> tuple[bool, str, bytes]:
         transcript += out
         expect(out, b"PAMTEST-SESSION-OPEN rc=0", 0, 10)
         expect(out, b"PAMTEST-ENV PAM_MKHOMEDIR=1", 0, 10)
-        expect(out, b"PAMTEST-UMASK mode=770", 0, 10)
+        expect(out, b"PAMTEST-UMASK mode=640", 0, 10)
+        out = cmd(s, "run /bin/stat /home/newuser", b"ferrum:/# ", 120)
+        transcript += out
+        expect(out, b"mode=0o40770", 0, 10)
         out = cmd(s, "run /bin/stat /home/newuser 2>/dev/null || ls /home", b"ferrum:/# ", 120)
         transcript += out
         if b"newuser" not in out and b"/home" not in out:

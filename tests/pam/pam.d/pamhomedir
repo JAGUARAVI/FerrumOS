@@ -1,3 +1,5 @@
-# pamhomedir: create the account home directory for a login.
+# pamhomedir: create the account home directory for a login, then install the
+# session umask so the probe file demonstrates both module effects.
 session required pam_mkhomedir.so skel=/etc/skel umask=0007 silent
+session required pam_umask.so umask=0027 silent
 session optional pam_permit.so

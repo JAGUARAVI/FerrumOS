@@ -334,7 +334,9 @@ def run(work: str, image: str, keep: bool) -> tuple[bool, str, bytes]:
                   b"PAMTEST-RESULT", 600)
         expect(out, b"PAMTEST-SESSION-OPEN rc=0", "pam_mkhomedir open")
         expect(out, b"PAMTEST-ENV PAM_MKHOMEDIR=1", "pam_mkhomedir marker")
-        expect(out, b"PAMTEST-UMASK mode=770", "pam_mkhomedir umask")
+        expect(out, b"PAMTEST-UMASK mode=640", "pam_umask 0027: 0666 & ~0027")
+        out = cmd("run /bin/stat /home/newuser", b"ferrum:/# ", 120)
+        expect(out, b"mode=0o40770", "pam_mkhomedir directory mode")
         out = cmd("cat /home/newuser/.profile", b"ferrum:/# ", 120)
         expect(out, b"FERRUM_SKEL=1", "pam_mkhomedir skel copy")
         out = cmd("run /disk/bin/pamtest session-modules pamgroup ferrum",

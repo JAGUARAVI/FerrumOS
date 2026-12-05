@@ -141,7 +141,7 @@ AUTH_ETC_FILES := $(AUTH_ETC)/etc/passwd $(AUTH_ETC)/etc/group \
                   $(AUTH_ETC)/etc/environment $(AUTH_ETC)/etc/motd \
                   $(AUTH_ETC)/etc/security/access.conf \
                   $(AUTH_ETC)/etc/security/time.conf \
-                  $(AUTH_ETC)/etc/security/group.conf \
+                  $(AUTH_ETC)/etc/security/group.conf $(AUTH_ETC)/etc/skel/.profile \
                   $(AUTH_ETC)/etc/pam.d/pamaccess $(AUTH_ETC)/etc/pam.d/pamtime \
                   $(AUTH_ETC)/etc/pam.d/pamgroup $(AUTH_ETC)/etc/pam.d/pamhomedir \
                   $(AUTH_ETC)/etc/pam.d/pamdelay $(AUTH_ETC)/etc/pam.d/pamknown \
