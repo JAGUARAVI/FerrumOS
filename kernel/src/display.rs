@@ -318,6 +318,61 @@ pub fn report() {
     );
 }
 
+/// Plain data for `/sys/kernel/platform/display`.
+pub struct HandoffSummary {
+    pub provenance: &'static str,
+    pub addr: u64,
+    pub width: u32,
+    pub height: u32,
+    pub pitch: u32,
+    pub bpp: u32,
+    pub console_same: bool,
+    pub kms_first_frame: bool,
+}
+
+pub fn handoff_summary() -> HandoffSummary {
+    let prov = HANDOFF.load(Ordering::Acquire);
+    let hi = HANDOFF_HI.load(Ordering::Acquire);
+    let present = (hi >> 56) & 1;
+    HandoffSummary {
+        provenance: if present == 0 { "none" } else { "live" },
+        addr: prov & 0xFFFF_FFFF,
+        width: ((prov >> 32) & 0xFFFF) as u32,
+        height: (hi & 0xFFFF) as u32,
+        pitch: ((hi >> 16) & 0xFFFF_FFFF) as u32,
+        bpp: ((hi >> 48) & 0xFF) as u32,
+        console_same: (hi >> 57) & 1 != 0,
+        kms_first_frame: KMS_FIRST_FRAME.load(Ordering::Acquire),
+    }
+}
+
+/// Plain data for `/sys/kernel/platform/display/edid`.
+pub struct EdidSummary {
+    pub present: bool,
+    pub source: u32,
+    pub bytes: u32,
+    pub mfg: u32,
+    pub product: u32,
+    pub serial: u64,
+    pub pclk_10khz: u32,
+    pub hactive: u32,
+    pub vactive: u32,
+}
+
+pub fn edid_summary() -> EdidSummary {
+    EdidSummary {
+        present: EDID_VALID.load(Ordering::Acquire),
+        source: EDID_SOURCE.load(Ordering::Acquire),
+        bytes: EDID_BYTES.load(Ordering::Acquire),
+        mfg: EDID_MFG.load(Ordering::Acquire),
+        product: EDID_PROD.load(Ordering::Acquire),
+        serial: EDID_SERIAL.load(Ordering::Acquire),
+        pclk_10khz: EDID_CLOCK.load(Ordering::Acquire),
+        hactive: EDID_H.load(Ordering::Acquire),
+        vactive: EDID_V.load(Ordering::Acquire),
+    }
+}
+
 /// Serial summary for the `display` shell command.
 pub fn print_info() {
     let prov = HANDOFF.load(Ordering::Acquire);

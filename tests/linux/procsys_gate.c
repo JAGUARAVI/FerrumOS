@@ -1588,6 +1588,33 @@ static int check_sysfs_misc(void) {
         return fail("sysfs: power/state should be empty, got '%s'", buf);
     if (!dir_has("/sys/class/tty", "console"))
         return fail("sysfs: class/tty/console missing");
+    /* Platform facts a real machine's bring-up needs (see
+     * kernel/src/sysfs.rs emit_platform): firmware handoff, PCIe/ECAM,
+     * IOMMU state and ACPI objects.  These must exist and be non-empty on
+     * every boot; the IOMMU state string is one of the four honest values. */
+    if (read_all("/sys/kernel/platform/iommu/state", buf, sizeof(buf)) <= 0)
+        return fail("platform: iommu/state errno=%d", errno);
+    /* sysfs attributes are newline-terminated; compare the first token. */
+    if (strncmp(buf, "absent", 6) != 0 && strncmp(buf, "unusable", 8) != 0 &&
+        strncmp(buf, "identity", 8) != 0 && strncmp(buf, "translating", 11) != 0)
+        return fail("platform: iommu/state '%s'", buf);
+    if (read_all("/sys/kernel/platform/pcie/ecam", buf, sizeof(buf)) <= 0)
+        return fail("platform: pcie/ecam errno=%d", errno);
+    if (strncmp(buf, "windows=", 8) != 0)
+        return fail("platform: pcie/ecam '%s'", buf);
+    if (read_all("/sys/kernel/platform/display", buf, sizeof(buf)) <= 0)
+        return fail("platform: display errno=%d", errno);
+    if (strstr(buf, "provenance=") == NULL)
+        return fail("platform: display '%s'", buf);
+    if (read_all("/sys/kernel/platform/acpi/sleep", buf, sizeof(buf)) <= 0)
+        return fail("platform: acpi/sleep errno=%d", errno);
+    if (strstr(buf, "s3=") == NULL)
+        return fail("platform: acpi/sleep '%s'", buf);
+    if (read_all("/sys/kernel/platform/display/edid", buf, sizeof(buf)) <= 0)
+        return fail("platform: display/edid errno=%d", errno);
+    if (strstr(buf, "present=") == NULL)
+        return fail("platform: display/edid '%s'", buf);
+    printf("PROCSYS-PLATFORM-OK\n");
     if (read_all("/sys/class/net/lo/addr_len", buf, sizeof(buf)) <= 0 ||
         atoi(buf) != 6)
         return fail("sysfs: lo addr_len='%s' errno=%d", buf, errno);
