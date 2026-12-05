@@ -1777,8 +1777,10 @@ interactivity, double pointer constraint, invalid decoration mode, activation
 token reuse, xdg-foreign on a non-toplevel) each produce a `wl_display.error`,
 disconnect only that client, and leave the compositor serving.
 
-The other wayland gates were re-run on this source: `test-wayland`,
-`test-libwayland`, `test-wayland-native` and `test-wayland-clipboard` pass.
+The other wayland gates were re-run on the final source: `test-wayland`,
+`test-libwayland`, `test-wayland-native` and `test-wayland-clipboard` pass
+(`test-wayland` needed one re-run: a single guest reset at the sub-sibling
+protocol probe under host load, passing cleanly the second time).
 `test-wayland-tiling` fails at the same `WL-TILE-COMMIT three` wait with the
 pre-change binary as with this one, twice each, under a host load average
 above 18 with up to ten concurrent guest builds from other lanes; it is a
