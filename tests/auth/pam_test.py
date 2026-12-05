@@ -322,7 +322,12 @@ def run(work: str, image: str, keep: bool) -> tuple[bool, str, bytes]:
         # supplementary groups and pam_mkhomedir creates the home.
         for command, rc, what in (
             ("acct-rhost pamaccess ferrum 192.168.5.9 console", 0, "cidr allow"),
-            ("acct-rhost pamaccess ferrum 10.9.9.7 console", 6, "cidr deny"),
+            # `ferrum` is in wheel, and access.conf deliberately allows
+            # `@wheel:tty` from any host, so the CIDR deny must be proven with
+            # an account that is not in wheel.  `expired` is such an account.
+            ("acct-rhost pamaccess expired 192.168.5.9 console", 0,
+             "cidr allow non-wheel"),
+            ("acct-rhost pamaccess expired 10.9.9.7 console", 6, "cidr deny"),
             ("acct-rhost pamaccess blocked 192.168.5.9 console", 6, "account deny"),
             ("acct-rhost pamtime ferrum 127.0.0.1 console", 0, "time allow"),
             ("acct-rhost pamtime blocked 127.0.0.1 console", 6, "time deny"),

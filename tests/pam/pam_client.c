@@ -106,6 +106,22 @@ static unsigned long c_len(const char *s) {
 
 static void out(const char *s) { sys_write(1, s, c_len(s)); }
 
+/* Emit one labelled conversation message in a single write.  Writing the
+ * "PAM-MSG-INFO " prefix and the text as two syscalls lets another process on
+ * the same console (dbusd logs DBUSD-DISCONNECT/ACCEPT during pam_systemd)
+ * interleave between them, which splits the prefix from the message and makes
+ * the harness miss it.  One write keeps the line atomic. */
+static void out_msg(const char *label, const char *m) {
+    char buf[1024];
+    unsigned long k = 0;
+    const char *p = label;
+    while (*p && k < sizeof(buf) - 1) buf[k++] = *p++;
+    p = m;
+    while (*p && k < sizeof(buf) - 1) buf[k++] = *p++;
+    if (k < sizeof(buf) - 1) buf[k++] = '\n';
+    sys_write(1, buf, k);
+}
+
 static void out_oct(unsigned long v) {
     char b[32];
     int i = 0;
@@ -157,15 +173,11 @@ static int conversation(int num_msg, const struct pam_message **msg,
         responses[i].resp = 0;
         responses[i].resp_retcode = 0;
         if (msg[i]->msg_style == PAM_ERROR_MSG) {
-            out("PAM-MSG-ERROR ");
-            out(m);
-            out("\n");
+            out_msg("PAM-MSG-ERROR ", m);
             continue;
         }
         if (msg[i]->msg_style == PAM_TEXT_INFO) {
-            out("PAM-MSG-INFO ");
-            out(m);
-            out("\n");
+            out_msg("PAM-MSG-INFO ", m);
             continue;
         }
         const char *v = g_pass;

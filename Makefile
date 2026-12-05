@@ -351,7 +351,11 @@ $(FFS2_TOOLS_STAMP): $(wildcard ffs2/core/src/*.rs) $(wildcard ffs2/mkfs/src/*.r
 	@cargo build --release --manifest-path ffs2/Cargo.toml
 	@touch $@
 
-$(AUTH_SEED_BIN): tests/auth/seed.rs $(wildcard user/auth/*.rs) \
+$(AUTH_SEED_BIN): tests/auth/seed.rs $(wildcard tests/pam/pam.d/*) \
+                   tests/pam/access.conf tests/pam/time.conf tests/pam/group.conf \
+                   tests/pam/limits.conf tests/pam/environment tests/pam/securetty \
+                   tests/pam/login.defs tests/pam/motd tests/pam/mail-ferrum \
+                   tests/pam/lastlog $(wildcard user/auth/*.rs) \
                   tests/pam/pam.d/login tests/pam/pam.d/su tests/pam/pam.d/passwd \
                   tests/pam/pam.d/sshd tests/pam/pam.d/ferrum-dm tests/pam/pam.d/pamtest \
                   tests/pam/pam.d/ferrum-auth tests/pam/pam.d/ferrum-account \
@@ -374,10 +378,15 @@ $(AUTH_SEED_BIN): tests/auth/seed.rs $(wildcard user/auth/*.rs) \
 # the service files into $(AUTH_ETC).  Without these prerequisites a new
 # pam.d service (e.g. ferrum-sddm from the greeter lane) never regenerated
 # the seed and mkffs2 failed with "missing host file".
+# tests/auth/seed.rs embeds these files with include_str!, so every one of
+# them is a real prerequisite: editing access.conf/time.conf/group.conf and
+# re-running `make` otherwise left the old content in build/auth-etc.
 $(AUTH_ETC_STAMP): $(AUTH_SEED_BIN) $(wildcard tests/pam/pam.d/*) \
-                   tests/pam/limits.conf tests/pam/environment \
-                   tests/pam/securetty tests/pam/login.defs tests/pam/motd \
-                   tests/pam/mail-ferrum tests/pam/lastlog \
+                   tests/pam/limits.conf tests/pam/limits.d-nofile.conf \
+                   tests/pam/environment tests/pam/securetty \
+                   tests/pam/login.defs tests/pam/motd tests/pam/mail-ferrum \
+                   tests/pam/lastlog tests/pam/access.conf tests/pam/time.conf \
+                   tests/pam/group.conf \
                    $(wildcard system/dbus-1/services/*)
 	@rm -rf $(AUTH_ETC)
 	@$(AUTH_SEED_BIN) --out $(AUTH_ETC)
