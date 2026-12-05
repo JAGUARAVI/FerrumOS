@@ -828,7 +828,7 @@ def main() -> int:
         # frame); under TCG it can take a minute after the helper's pid
         # marker.  Wait for it to appear instead of sampling once.
         r = probe(s, "clients")
-        for _ in range(24):
+        for _ in range(48):
             if b"class=foot" in r or b"class=foot " in r:
                 break
             time.sleep(5.0)
@@ -851,9 +851,11 @@ def main() -> int:
             # foot writes its own log; the serial console drops or interleaves
             # it, so read the captured file for the teardown reason.
             footlog = cmd(s, "run /bin/cat /tmp/foot.log", 120)
+            psout = cmd(s, "run /bin/ps", 120)
             fail("Hyprland does not list the terminal client (foot):\n"
                  + r.decode(errors="replace")[-4000:] + "\nfoot log:\n"
-                 + footlog.decode(errors="replace")[-4000:])
+                 + footlog.decode(errors="replace")[-4000:] + "\nps:\n"
+                 + psout.decode(errors="replace")[-4000:])
         if b"de-layer-bar" not in classes_joined:
             fail("Hyprland does not list the layer-shell bar:\n"
                  + r.decode(errors="replace")[-4000:])
