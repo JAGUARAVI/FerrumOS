@@ -315,6 +315,27 @@ def cmd(s, line: str, timeout: float = 300) -> bytes:
     return wait_prompt(s, timeout)
 
 
+def shell_ready(s, label: str, timeout: float = 900) -> None:
+    """Block until the fresh boot's shell actually runs a command.
+
+    A `ferrum:/#` in the stream is not proof of a usable shell: under a loaded
+    TCG host the prompt can precede /disk mounting and pkg answering, and the
+    first `pkg` then sees an empty /disk.  Round-trip a command and require
+    its own output before the gate starts work.
+    """
+    cmd(s, "run /bin/echo READY", 60)
+    end = time.time() + timeout
+    while time.time() < end:
+        wait_prompt(s, 120)
+        s.serial.send("run /bin/echo READY")
+        r = wait_prompt(s, 120)
+        if b"READY" in r:
+            out(f"  PASS {label} shell is responsive")
+            return
+        time.sleep(1.0)
+    fail(f"{label}: shell never answered a trivial command")
+
+
 def probe(s, command: str, timeout: float = 180) -> bytes:
     """Run hyprprobe and return its mirrored report as records.
 
@@ -572,6 +593,7 @@ def main() -> int:
             s = hypr.new_session(disk, args.keep, gpu)
             s.start()
             wait_prompt(s, 300)
+            shell_ready(s, "installer")
             out("  booted installer shell")
             install_packages(s)
             s.stop()
@@ -603,6 +625,7 @@ def main() -> int:
             fail("kernel booted but never reached a shell prompt:\n"
                  + boot.decode(errors="replace")[-4000:])
         out("  booted FerrumOS")
+        shell_ready(s, "display-manager boot")
         # The shell starts dm before printing its prompt, so the autostart
         # line can precede the prompt we just consumed.  Search the fresh
         # serial stream from zero.
