@@ -258,8 +258,28 @@ def run(image: str, keep: bool) -> tuple[bool, str, bytes]:
         for name, pat in (
             ("power", rb"GDM-GREETER-POWER-BUTTON x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)"),
             ("reboot", rb"GDM-GREETER-REBOOT-BUTTON x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)"),
+            ("lock", rb"GDM-GREETER-LOCK-BUTTON x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)"),
         ):
             geom[name] = full.rect(s, pat, name)
+        # The greeter's Lock tool is a root-dm request, not a greeter-side
+        # no-op: with no live user session logind's LockSessions still
+        # succeeds, so dm must ask ListSessions first and report NONE.
+        lock = geom["lock"]
+        kstart = len(s.serial.all)
+        for attempt in range(6):
+            s.qmp.abs(sw // 2 * 32767 // max(sw - 1, 1),
+                      sh // 2 * 32767 // max(sh - 1, 1))
+            time.sleep(0.3)
+            full.click(s, lock[0] + lock[2] // 2, lock[1] + lock[3] // 2, sw, sh)
+            if b"GDM-LOCK-NONE action=LockSessions sessions=0" in bytes(s.serial.all)[kstart:]:
+                break
+            time.sleep(1.0)
+        full.expect(s, b"GDM-GREETER-LOCK-REQUEST", kstart, 120)
+        full.expect(s, b"GDM-LOCK-NONE action=LockSessions sessions=0", kstart, 180)
+        full.expect(s, b"GDM-GREETER-LOCK-RESULT result=NONE", kstart, 120)
+        transcript += bytes(s.serial.all)[kstart:]
+        out("  PASS GDM greeter Lock button reached logind (no live session -> NONE)")
+
         power = geom["power"]
         pstart = len(s.serial.all)
         # A restarted greeter starts with no pointer focus; move through the
