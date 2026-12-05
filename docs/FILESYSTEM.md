@@ -1011,7 +1011,7 @@ reflink, immutable/append-only policy, casefold, compression and encryption are
 | `make test-ext4` | ext2/3/4 read-only + read-write (e2fsck/debugfs) |
 | `make test-exfat` | real mkfs.exfat fixtures: recursive read, UTF-16/case-insensitive lookup, contiguous/fragmented/VDL files, EROFS, read-write create/write/append/truncate/rename/unlink/mkdir/rmdir/directory growth, `fsck.exfat -n` + independent host reader, second-boot persistence, dirty and corrupt-boot controls; BIOS |
 | `make test-4kn` | 4Kn NVMe GPT/MBR, FAT32 4K BPB, FFS2 4K blocks, 512-byte FAT rejection, backup GPT |
-| `make test-ffs2-quota` | host tree-10 format/persistence/fsck + unwritten/punch (11 checks) and the guest `fsquota`/EDQUOT/`fallocate`/`statvfs`/sparse/`st_blocks`/truncate path (BIOS) |
+| `make test-ffs2-quota` | host tree-10 format/persistence/fsck + unwritten/punch (15 checks) and the guest `fsquota`/EDQUOT/`fallocate`/`statvfs`/sparse/`st_blocks`/truncate path plus a 5-case quota-set/remove crash matrix (12 checks, BIOS) |
 | `make test-ntfs` | NTFS read-only fixtures (main/frag/small/dirty) + a real 4Kn NVMe mount/read (boot 3) |
 | `make test-fat12-16` | read-only FAT12/FAT16 at 512-byte and 4K BPB, 8.3/LFN/nested/200+ entries, arbitrary-offset reads, EROFS (shell + probe), corrupt geometry, hand-crafted FAT-sector straddle, **bare-mount auto-detect of FAT12/16/FAT32/exFAT and of contradictory BPBs**, FAT32 control; BIOS + UEFI |
 | `make test-vfs-dynamic` | >1024 simultaneous live nodes (create/resolve/unlink), open-fd coherence across growth, and >8 simultaneous mounts |
