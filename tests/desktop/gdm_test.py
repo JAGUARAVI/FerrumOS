@@ -140,11 +140,10 @@ def make_image(work: str) -> str:
     files += full.package_files(work)
     # Derive the autostart flag from the package payload (see the SDDM gate:
     # a hand-written flag hid a real `/etc/ferrum` vs `/etc` mismatch).
-    packed = {guest: host for host, guest in got}
-    if "/etc/gdm.enabled" not in packed:
+    if "/etc/gdm.enabled" not in got:
         raise w.Fail("ferrum-gdm does not install /etc/gdm.enabled: "
-                     + repr(sorted(packed)))
-    files.append((packed["/etc/gdm.enabled"], "/etc/gdm.enabled"))
+                     + repr(sorted(got)))
+    files.append((got["/etc/gdm.enabled"], "/etc/gdm.enabled"))
 
     list_path = os.path.join(work, "puts.txt")
     with open(list_path, "w", encoding="utf-8") as f:
