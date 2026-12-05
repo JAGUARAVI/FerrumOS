@@ -285,7 +285,9 @@ fn flush_object(per: &str, keys: &[&str], fields: &[Option<&[u8]>; 8]) {
         put(fields[j].unwrap_or(b"-"));
     }
     put(b";\n");
-    write_all(1, &line[..n]);
+    // Records go only to the report file: the console is shared with the
+    // compositor and the clients, and a second writer would race the gate's
+    // read.  Only the final OK/FAIL summary is printed.
     report_line(&line[..n]);
 }
 
@@ -452,6 +454,18 @@ fn run(runtime: &str, argv: *const *const u8, argc: usize, first: usize) -> i32 
         Ok(()) => {
             put(b"HYPRPROBE-OK command=");
             put(cmd);
+            {
+                let mut digits = [0u8; 20];
+                let mut d = 0usize;
+                let mut v = unsafe { REPORT_LEN };
+                if v == 0 { digits[0] = b'0'; d = 1; }
+                while v > 0 { digits[d] = b'0' + (v % 10) as u8; v /= 10; d += 1; }
+                let mut tag = [0u8; 24];
+                let mut tn = 0usize;
+                for &b in b" report_bytes=" { tag[tn] = b; tn += 1; }
+                while d > 0 { d -= 1; tag[tn] = digits[d]; tn += 1; }
+                put(&tag[..tn]);
+            }
             put(b"\n");
             write_all(1, &line[..n]);
             report_line(&line[..n]);
