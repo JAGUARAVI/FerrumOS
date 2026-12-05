@@ -278,6 +278,8 @@ def make_image(work: str) -> str:
     verify_package_payload("ferrum-sddm", {
         "/bin/sddm": os.path.join(DISKBIN, "sddm"),
         "/bin/sddm-greeter": os.path.join(DISKBIN, "sddm-greeter"),
+        "/etc/pam.d/ferrum-sddm": os.path.join(ROOT, "tests", "pam", "pam.d",
+                                              "ferrum-sddm"),
     })
     fs = os.path.join(work, "ffs2.img")
     subprocess.run(["cp", "--sparse=always", FS_BASE, fs], check=True)

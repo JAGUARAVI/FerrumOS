@@ -102,6 +102,13 @@ def make_image(work: str) -> str:
         if packed != built:
             raise w.Fail(f"ferrum-gdm payload {guest} ({len(packed)} bytes) "
                          f"differs from the tested binary ({len(built)} bytes)")
+    pam = "/etc/pam.d/gdm-password"
+    src = os.path.join(ROOT, "tests", "pam", "pam.d", "gdm-password")
+    if pam not in got:
+        raise w.Fail(f"ferrum-gdm does not install {pam}")
+    with open(got[pam], "rb") as f:
+        if f.read() != open(src, "rb").read():
+            raise w.Fail(f"ferrum-gdm payload {pam} differs from {src}")
     out("  PASS ferrum-gdm payload matches the tested binaries")
     fs = os.path.join(work, "ffs2.img")
     subprocess.run(["cp", "--sparse=always", FS_BASE, fs], check=True)
