@@ -566,9 +566,41 @@ int main(int argc, char **argv) {
     memset(&flip, 0, sizeof(flip));
     flip.crtc_id = 0x10;
     flip.fb_id = dumb.handle;
-    flip.flags = 1; /* EVENT: unsupported, must be rejected */
-    expect_errno("PAGE_FLIP event", ioctl(fd, DRM_IOCTL_MODE_PAGE_FLIP, &flip),
-                 EINVAL);
+    /* DRM_MODE_PAGE_FLIP_EVENT commits and queues one struct
+       drm_event_vblank that read(2) drains -- the frame-clock contract a
+       compositor relies on.  This probe used to assert that the flag was
+       rejected; the kernel has queued the event since page-flip completion
+       was wired to the scanout transfer. */
+    flip.flags = 1;
+    if (ioctl(fd, DRM_IOCTL_MODE_PAGE_FLIP, &flip) != 0) {
+        fail("PAGE_FLIP event commit", -errno, 0);
+        failures++;
+    } else {
+        /* struct drm_event_vblank: type u32, length u32, user_data u64,
+           sequence u32, tv_sec u32, tv_usec u32, crtc_id u32. */
+        unsigned char ev[32];
+        ssize_t n = read(fd, ev, sizeof(ev));
+        uint32_t type = 0, length = 0, crtc = 0;
+        if (n == (ssize_t)sizeof(ev)) {
+            memcpy(&type, ev + 0, 4);
+            memcpy(&length, ev + 4, 4);
+            memcpy(&crtc, ev + 28, 4);
+        }
+        if (n != (ssize_t)sizeof(ev)) {
+            fail("PAGE_FLIP event read", n < 0 ? -(int)n : (int)n,
+                 -(int)sizeof(ev));
+            failures++;
+        } else if (type != 2 /* DRM_EVENT_FLIP_COMPLETE */) {
+            fail("PAGE_FLIP event type", (int)type, 2);
+            failures++;
+        } else if (length != sizeof(ev) || crtc != 0x10) {
+            fail("PAGE_FLIP event shape", (int)(length + crtc), 0);
+            failures++;
+        } else {
+            printf("DRM-FLIP-EVENT-OK type=%u length=%u\n", type, length);
+            fflush(stdout);
+        }
+    }
     flip.flags = 0;
     if (ioctl(fd, DRM_IOCTL_MODE_PAGE_FLIP, &flip) != 0) {
         fail("PAGE_FLIP synchronous commit",

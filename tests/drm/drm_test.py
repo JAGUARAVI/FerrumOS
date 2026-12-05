@@ -481,7 +481,7 @@ def main() -> int:
     print("  PASS CREATE_DUMB rejects flags/bpp/zero/oversized with EINVAL")
     print("  PASS MAP_DUMB offset, MAP_SHARED mmap, paint, SETCRTC + DIRTYFB")
     print("  PASS QMP screendump matches the four quadrants and centre marker")
-    print("  PASS PAGE_FLIP flags=EVENT rejected; synchronous flip accepted")
+    print("  PASS PAGE_FLIP flags=EVENT queues a readable flip-complete event; synchronous flip accepted")
     print("  PASS DESTROY_DUMB and second destroy ENOENT")
     print("  PASS no virtio-gpu: card0 ENOENT and VBE console still renders")
     print("  RESULT: PASS")
