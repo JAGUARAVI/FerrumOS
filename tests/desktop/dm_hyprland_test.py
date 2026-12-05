@@ -159,6 +159,8 @@ def packages_ready() -> bool:
         "bin/Hyprland",
         "bin/hyprprobe",
         "bin/foot",
+        "bin/weston-terminal",
+        "etc/xdg/foot/foot.ini",
         "bin/sh",
         "bin/de-layer-bar",
         "bin/hypr-session",
@@ -184,6 +186,8 @@ def packages_ready() -> bool:
          "etc/xdg/waybar/config.jsonc"),
         (os.path.join(ROOT, "system", "hyprland", "bar-style.css"),
          "etc/xdg/waybar/style.css"),
+        (os.path.join(ROOT, "system", "hyprland", "foot.ini"),
+         "etc/xdg/foot/foot.ini"),
     ]
     # The UTF-8 locale is a directory payload: require the packaged copy.
     if not any(rel.startswith("lib/locale/C.utf8/")

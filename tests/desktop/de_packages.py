@@ -278,6 +278,12 @@ def package_hyprland(out: str, stage_root: str) -> str:
     #   * hypr-session -- the session helper that starts the terminal and bar
     #     and then execs the GTK proof client.
     add_binary(stage, "/usr/bin/foot", "bin/foot")
+    copy_into(stage, os.path.join(ROOT, "system/hyprland/foot.ini"),
+              "etc/xdg/foot/foot.ini")
+    # weston-terminal is the second real terminal emulator: a Cairo/Pango
+    # client on xdg-shell.  It shares the GTK fontconfig path, so it is the
+    # fallback when foot's fcft startup is too slow under TCG.
+    add_binary(stage, "/usr/bin/weston-terminal", "bin/weston-terminal")
     busybox = "/bin/busybox"
     if os.path.exists(busybox):
         add_binary(stage, busybox, "bin/sh", libs=False)
