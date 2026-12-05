@@ -309,6 +309,17 @@ The local-page gate now claims a real e10s sandbox pass: the
 `tests/firefox/evidence-2026-11-28-mmapfix/` run paints the fixture from a
 `file:// Content` process with `Seccomp: 2` and `NoNewPrivs: 1`; the earlier
 single-process diagnostic is no longer the only green page render.
+
+The `window-input` stage (`make test-firefox-window-input`) builds on that
+same e10s path: `file:///disk/window-input.html` is a local page whose own
+script reports each control's CSS rect through `dump()` and whose listeners
+flip the toggle's scanout colour and mirror a typed value into the
+`xdg_toplevel` title.  The stage drives QMP pointer and key events and PASS
+requires the page's own reaction (pre/post-input pixel counts and the title),
+never a harness write, so it is a pointer/keyboard proof over the sandboxed
+content path.  Input delivery itself is independently proven against the
+shipped compositor (`make test-wayland` drives evdev pointer/`KEY_A` through
+QMP into a `wl_seat` client).
 Linux level 1 was removed upstream (it is clamped to 2), and level 4 needs
 user namespaces, id maps and the chroot helper, which this kernel does not
 implement; level 3 is the highest real level demonstrated.
