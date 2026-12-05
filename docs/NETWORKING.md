@@ -975,6 +975,28 @@ address from EEPROM, and makes no regulatory-domain claim.  This is a
 there is no 5 GHz, MIMO, Bluetooth coexistence or hardware-assisted scan
 claim.
 
+### Hardware status on this host (measured 2026-12-05)
+
+`lsusb` has no USB bus at all (the workspace has no `/dev/bus/usb` and no
+hot-pluggable controller), so there is no AR9271 and no USB device to claim.
+QEMU has no AR9271 model either. The M0 path therefore remains
+**hardware-blocked**: nothing past the parser/framing self-test can be
+executed here, and this milestone makes no scan/association/WPA2/RF claim.
+
+Manual test (the smallest next step) on a host with a real AR9271:
+
+1. `make` and write `build/ferrum-bios.img` to a USB stick or boot it under a
+   QEMU build with `-device usb-ehci` plus a USB host-controller passthrough
+   that exposes the AR9271 (QEMU cannot emulate the radio itself).
+2. `hostfs --image ffs2.img --put system/firmware/ath9k_htc/htc_9271-1.4.0.fw
+   /lib/firmware/ath9k_htc/htc_9271-1.4.0.fw`
+3. In the guest: `usb` (expect the `0cf3:9271` row and four endpoints),
+   `wifi load` (expect `WMI-ready` and the firmware version), then
+   `wifi selftest` (`WIFI-SELFTEST-RC failures=0`).
+   Anything past `WMI-ready` is unimplemented, not hardware-blocked; the RF
+   path needs the EEPROM/OTP calibration and regulatory programming listed
+   under "Next milestones".
+
 ### Next milestones
 
 1. **HTC/WMI scan:** read EEPROM/OTP calibration and the MAC address, program

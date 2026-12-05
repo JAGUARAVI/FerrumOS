@@ -279,6 +279,8 @@ def main() -> int:
     ap.add_argument("--large-kib", type=int, default=2048)
     ap.add_argument("--label", default="after")
     ap.add_argument("--tag", default="latest")
+    ap.add_argument("--runs", type=int, default=1,
+                    help="repeat the after measurement and report the median")
     args = ap.parse_args()
 
     workdir = tempfile.mkdtemp(prefix="ferrum-ab-", dir=os.environ.get("TEST_TMPDIR", "/tmp"))
@@ -290,16 +292,41 @@ def main() -> int:
 
         rows = {}
         if args.before_img:
-            before_disk = assemble(os.path.dirname(args.before_img), probe, workdir, "before")
-            # The caller may pass an already-assembled hybrid image instead of
-            # a tree; accept that too by falling back to the image itself.
-            if not os.path.exists(os.path.join(os.path.dirname(args.before_img), "ffs2.img")):
+            # Accept an artifact tree (kernel.bin/ffs2.img/...) or a ready
+            # hybrid image.  A tree is assembled with the probe injected; a
+            # finished image is used as-is only when a sibling tree is absent.
+            art = os.path.dirname(os.path.abspath(args.before_img))
+            if os.path.exists(os.path.join(art, "ffs2.img")):
+                before_disk = assemble(art, probe, workdir, "before")
+            else:
+                before_disk = os.path.join(workdir, "before.img")
                 shutil.copyfile(args.before_img, before_disk)
             rows["before"] = boot_and_measure(
                 before_disk, port, args.small_requests, args.large_kib, "before")
         after_disk = assemble(os.path.dirname(args.after_img), probe, workdir, "after")
-        rows["after"] = boot_and_measure(
-            after_disk, port, args.small_requests, args.large_kib, args.label)
+        runs = []
+        for r in range(max(1, args.runs)):
+            runs.append(boot_and_measure(
+                after_disk, port, args.small_requests, args.large_kib,
+                f"{args.label}-{r}"))
+        if len(runs) == 1:
+            rows["after"] = runs[0]
+        else:
+            # Median keeps one TCG-slow boot from being reported as a
+            # regression; every raw run is saved in the JSON.
+            import statistics
+            med = {}
+            for key in ("SMALL", "DOWN", "UP"):
+                fields = set()
+                for r in runs:
+                    fields |= set(r.get(key, {}))
+                med[key] = {}
+                for f in fields:
+                    vals = [r[key][f] for r in runs if key in r and f in r[key]]
+                    if vals:
+                        med[key][f] = statistics.median(vals)
+            rows["after"] = med
+            rows["after_runs"] = runs
         server.shutdown()
 
         print("== FerrumOS network A/B (e1000, QEMU TCG, slirp)")
