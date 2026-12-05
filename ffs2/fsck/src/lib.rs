@@ -744,12 +744,15 @@ fn check_device<D: BlockDevice>(
     }
 
     // ---- quota records ----------------------------------------------------
-    // Tree 10 records must decode, use a known type, and their usage must not
-    // exceed their own hard limits.  fsck does not demand that the stored
-    // `used_*` equals the current inode-tree usage: a crash between a data
-    // commit and the quota record update leaves the record stale-but-sane,
-    // and the mount heals it.  A stored usage above a hard limit is an
-    // accounting bug and is rejected.
+    // Tree 10 records must decode, use a known type and keep soft <= hard.
+    // fsck deliberately accepts two legitimate states:
+    //   * stored `used_*` different from the current inode-tree usage (a crash
+    //     between a data commit and the quota update leaves it stale; the
+    //     mount recomputes it), and
+    //   * stored usage above a hard limit: an administrator may lower a limit
+    //     below what a subject already holds, exactly as on Linux.  The
+    //     kernel then refuses further allocation (EDQUOT) but the record is
+    //     not corrupt.
     let mut quota_count = 0usize;
     if let Some(items) = tree_items.get(&TREE_QUOTA) {
         let mut seen: HashSet<(u8, u64)> = HashSet::new();
@@ -768,14 +771,8 @@ fn check_device<D: BlockDevice>(
             }
             let mut buf = [0u8; ffs2_core::quota::QUOTA_RECORD_SIZE];
             buf.copy_from_slice(value);
-            let rec = ffs2_core::quota::QuotaRecord::decode(&buf)
+            ffs2_core::quota::QuotaRecord::decode(&buf)
                 .map_err(|e| CheckError(format!("quota {quota_type}/{id}: {e}")))?;
-            if rec.over_hard() {
-                return err(format!(
-                    "quota {quota_type}/{id}: stored usage {}B/{}i exceeds a hard limit {}B/{}i",
-                    rec.used_bytes, rec.used_inodes, rec.hard_bytes, rec.hard_inodes
-                ));
-            }
         }
     }
 

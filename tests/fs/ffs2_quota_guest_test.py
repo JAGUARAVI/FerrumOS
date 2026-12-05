@@ -62,12 +62,12 @@ def run(cmd, **kw):
 
 
 class Qemu:
-    def __init__(self, image: str):
+    def __init__(self, boot: str, image: str):
         self.dir = tempfile.mkdtemp(prefix="ferrum-quota-qemu-")
         self.sock = os.path.join(self.dir, "serial.sock")
         self.cmd = [
             "qemu-system-x86_64", "-M", "pc", "-cpu", "max", "-m", "1024",
-            "-drive", f"file={BOOT},format=raw,if=ide,index=0",
+            "-drive", f"file={boot},format=raw,if=ide,index=0",
             "-drive", f"file={image},format=raw,if=ide,index=3",
             "-nic", "none", "-display", "none", "-no-reboot",
             "-serial", f"unix:{self.sock},server=on,wait=on",
@@ -276,11 +276,16 @@ def main() -> int:
         image = make_data_image(work)
         free0 = read_statfs(image)["free"]
 
-        q = Qemu(image)
+        q = Qemu(boot, image)
         q.start()
         out_all = []
         try:
-            boot_out = strip(q.read_until(PROMPT, 300))
+            # TCG on a contended host: the loader copies the ~11 MiB kernel
+            # through BIOS disk reads before the first prompt.  The default is
+            # 900 s; FERRUM_BOOT_TIMEOUT can extend it for a loaded developer
+            # machine without weakening CI.
+            boot_timeout = int(os.environ.get("FERRUM_BOOT_TIMEOUT", "900"))
+            boot_out = strip(q.read_until(PROMPT, boot_timeout))
             if not boot_out:
                 raise RuntimeError("boot did not reach the shell prompt")
             if PANIC.search(boot_out.encode("utf-8", "replace")):

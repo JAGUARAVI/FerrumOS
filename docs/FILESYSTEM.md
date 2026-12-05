@@ -909,7 +909,8 @@ Strict `--check` requires all eight slots valid and each primary byte-identical 
 validates tree CRCs/structure/cycles, inode CRCs and local invariants, extent ranges/overlaps, directory
 hashes/targets/link counts, free/refcount/checksum accounting and data CRCs.  Tree 4 xattrs and ACL payloads
 are validated; tree 8 snapshots are read for snapshot volumes; tree 10 quota records must decode, use a known
-type, keep `soft <= hard`, and hold a usage not above their own hard limit. `--recover` ignores CRC-invalid/torn slots,
+type and keep `soft <= hard`.  A stored usage above a hard limit is legitimate (an administrator may lower a
+limit below current usage) and the kernel then refuses further allocation; fsck does not report it as corrupt. `--recover` ignores CRC-invalid/torn slots,
 selects the highest valid generation and validates it.  Strict mode never falls back.
 
 `--repair` is bounded derived-metadata repair, not general fsck.  It rewrites non-mirrored/invalid

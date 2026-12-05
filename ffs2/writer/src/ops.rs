@@ -1030,28 +1030,37 @@ pub fn punch_hole<D: BlockDevice>(
     let mut first_whole = start_block;
     let mut last_whole = end_block;
     let mut edges: Vec<(u64, ffs2_core::Block, u32)> = Vec::new();
+    // An edge the file does not map is already a sparse hole; punching it must
+    // not allocate a zero block.
     if offset % BLOCK_SIZE as u64 != 0 {
-        let mut block = read_block_contents(state, dev, ino, start_block)?;
-        let from = (offset % BLOCK_SIZE as u64) as usize;
-        let to = if end < (start_block + 1) * BLOCK_SIZE as u64 {
-            (end % BLOCK_SIZE as u64) as usize
-        } else {
-            BLOCK_SIZE
-        };
-        block[from..to].fill(0);
-        let crc = ffs2_core::crc::crc32c_seeded(seed, &block);
-        edges.push((start_block, block, crc));
+        if state.extent_span_at(ino, start_block).is_some() {
+            let mut block = read_block_contents(state, dev, ino, start_block)?;
+            let from = (offset % BLOCK_SIZE as u64) as usize;
+            // A punch wholly inside this block must stop at `end`, not at the
+            // block boundary.
+            let to = if end <= (start_block + 1) * BLOCK_SIZE as u64 {
+                (end - start_block * BLOCK_SIZE as u64) as usize
+            } else {
+                BLOCK_SIZE
+            };
+            block[from..to].fill(0);
+            let crc = ffs2_core::crc::crc32c_seeded(seed, &block);
+            edges.push((start_block, block, crc));
+        }
         first_whole = start_block + 1;
     }
     if end % BLOCK_SIZE as u64 != 0 && end_block > first_whole {
         let last = end_block - 1;
-        let mut block = read_block_contents(state, dev, ino, last)?;
-        let to = (end % BLOCK_SIZE as u64) as usize;
-        block[..to].fill(0);
-        let crc = ffs2_core::crc::crc32c_seeded(seed, &block);
-        edges.push((last, block, crc));
+        if state.extent_span_at(ino, last).is_some() {
+            let mut block = read_block_contents(state, dev, ino, last)?;
+            let to = (end % BLOCK_SIZE as u64) as usize;
+            block[..to].fill(0);
+            let crc = ffs2_core::crc::crc32c_seeded(seed, &block);
+            edges.push((last, block, crc));
+        }
         last_whole = last;
     }
+    state.require_data_space(edges.len() as u64)?;
     for (logical, block, crc) in &edges {
         clear_range(state, ino, *logical, *logical + 1)?;
         let phys = state.alloc_data_run(1)?;

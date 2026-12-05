@@ -184,8 +184,10 @@ def main() -> int:
             raise AssertionError(f"strict fsck with 2 quota records failed: {r.stdout}{r.stderr}")
         pass_("two quota records (user+group) fsck clean")
 
-        # Corrupt the stored usage above the record's own hard limit; fsck
-        # must reject it (accounting invariant, not a stale-but-sane value).
+        # A stored usage above the hard limit is a legitimate state (an admin
+        # may lower a limit below current usage); fsck must accept it and the
+        # kernel refuses further allocation.  The guest test proves the
+        # EDQUOT half; here we prove fsck does not misreport it as corrupt.
         bad = work / "quota-bad.img"
         shutil.copyfile(img, bad)
         # Find the tree-10 block and patch used_bytes in the record.
@@ -230,9 +232,36 @@ def main() -> int:
             raise AssertionError(f"corruption did not land: {patched!r}")
         r = fsck(bad)
         combined = r.stdout + r.stderr
-        if r.returncode != 1 or "exceeds a hard limit" not in combined:
-            raise AssertionError(f"fsck did not reject over-hard usage: {combined!r}")
-        pass_("fsck rejects stored usage above its hard limit")
+        if r.returncode != 0 or "clean" not in r.stdout:
+            raise AssertionError(f"fsck rejected a lowered-limit record: {combined!r}")
+        pass_("fsck accepts a record whose usage exceeds a newly lowered hard limit")
+
+        # soft > hard is a genuine encoding error and must be rejected.
+        bad2 = work / "quota-soft.img"
+        shutil.copyfile(img, bad2)
+        data = bytearray(bad2.read_bytes())
+        sup = reader(bad2, "super").stdout
+        root_block = int(re.search(r"root_tree: (\d+)", sup).group(1))
+        _, root_items = node_items(bytes(data[root_block * BLOCK:(root_block + 1) * BLOCK]))
+        quota_root = None
+        for ko, kl, vo, vl in root_items:
+            key = bytes(data[root_block * BLOCK + ko: root_block * BLOCK + ko + kl])
+            if key[4] == 10:
+                quota_root = int.from_bytes(
+                    bytes(data[root_block * BLOCK + vo: root_block * BLOCK + vo + 8]), "little")
+        base = quota_root * BLOCK
+        _, qitems = node_items(bytes(data[base:(base + 1) * BLOCK]))
+        ko, kl, vo, vl = qitems[0]
+        import struct as st
+        st.pack_into("<Q", data, base + vo + 16, 8 * 1024 * 1024)  # soft > hard
+        seed = parse_slot(bytes(data[:BLOCK]))["checksum_seed"]
+        data[base:base + BLOCK] = fix_node_crc(bytes(data[base:base + BLOCK]), seed)
+        bad2.write_bytes(data)
+        r = fsck(bad2)
+        combined = r.stdout + r.stderr
+        if r.returncode != 1 or "soft byte limit exceeds hard limit" not in combined:
+            raise AssertionError(f"fsck did not reject soft > hard: {combined!r}")
+        pass_("fsck rejects soft > hard")
 
         # ---------------- fallocate --------------------------------------
         img = make_image(work, "falloc.img")
@@ -293,6 +322,41 @@ def main() -> int:
         if r.returncode != 0:
             raise AssertionError(f"fsck after punch failed: {r.stdout}{r.stderr}")
         pass_(f"punch releases blocks (free {free_pre}->{free_post}) and keeps size")
+
+        # Punch a range that is already sparse: no block is allocated for the
+        # hole and the free count must not fall (the old code would have
+        # rewritten the unmapped edge as a written zero block).
+        free_sparse_pre = statfs_free(img)
+        write(img, ["punch /a.txt 20480 4096"])
+        free_sparse_post = statfs_free(img)
+        if free_sparse_post < free_sparse_pre:
+            raise AssertionError(
+                f"punching a sparse range allocated blocks: free {free_sparse_pre}->{free_sparse_post}"
+            )
+        r = fsck(img)
+        if r.returncode != 0:
+            raise AssertionError(f"fsck after sparse punch failed: {r.stdout}{r.stderr}")
+        pass_(f"punch of an already-sparse range allocates nothing (free {free_sparse_pre}->{free_sparse_post})")
+
+        # A punch wholly inside one block must zero only the requested bytes,
+        # not the tail of the block.  Seed two full blocks of a pattern and
+        # punch a short mid-block range.
+        pat = work / "pat.bin"
+        pat.write_bytes(bytes(((i * 13 + 5) & 0xFF) for i in range(8192)))
+        img2 = work / "midblock.img"
+        mkfs(img2)
+        write(img2, ["create /m.bin 0o644", f"writefile /m.bin 0 {pat}"])
+        write(img2, ["punch /m.bin 5000 24"])
+        got = reader_bytes(img2, "cat", "/m.bin").stdout
+        want = bytearray(pat.read_bytes())
+        want[5000:5024] = b"\0" * 24
+        if got != bytes(want):
+            raise AssertionError(
+                f"mid-block punch touched the wrong bytes: {got[4990:5040]!r}")
+        r = fsck(img2)
+        if r.returncode != 0:
+            raise AssertionError(f"fsck after mid-block punch failed: {r.stdout}{r.stderr}")
+        pass_("punch wholly inside one block zeroes exactly the requested bytes")
 
         print()
         print(f"ALL FFS2 QUOTA/FALLOCATE TESTS PASSED ({len(PASSES)} checks)")

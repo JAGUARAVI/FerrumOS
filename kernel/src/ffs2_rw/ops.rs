@@ -973,34 +973,47 @@ impl Writer {
         let start_block = offset / BLOCK_SIZE as u64;
         let end_block = (end + BLOCK_SIZE as u64 - 1) / BLOCK_SIZE as u64;
         // A partial edge block must keep its surviving bytes: rewrite the two
-        // edges as fresh written blocks, then drop whole interior blocks.
+        // edges as fresh written blocks, then drop whole interior blocks.  An
+        // edge that the file does not map at all is already a sparse hole, so
+        // punching it must not allocate a zero block: skip it.
         let mut edges: Vec<(u64, Block, u32)> = Vec::new();
         let mut first_whole = start_block;
         let mut last_whole = end_block;
         if offset % BLOCK_SIZE as u64 != 0 {
-            let old = self.read_block_contents_from(_dev, ino, start_block)?;
-            let mut block = old;
-            let from = (offset % BLOCK_SIZE as u64) as usize;
-            let to = if end < (start_block + 1) * BLOCK_SIZE as u64 {
-                (end % BLOCK_SIZE as u64) as usize
-            } else {
-                BLOCK_SIZE
-            };
-            block[from..to].fill(0);
-            let crc = crc32c_seeded(self.seed(), &block);
-            edges.push((start_block, block, crc));
+            if self.extent_span_at(ino, start_block).is_some() {
+                let old = self.read_block_contents_from(_dev, ino, start_block)?;
+                let mut block = old;
+                let from = (offset % BLOCK_SIZE as u64) as usize;
+                // `end` is clamped to the file size.  When the punch ends in
+                // this same block, `to` must be the byte inside the block,
+                // not the block end (a punch wholly inside one block would
+                // otherwise zero the tail past the requested range).
+                let to = if end <= (start_block + 1) * BLOCK_SIZE as u64 {
+                    (end - start_block * BLOCK_SIZE as u64) as usize
+                } else {
+                    BLOCK_SIZE
+                };
+                block[from..to].fill(0);
+                let crc = crc32c_seeded(self.seed(), &block);
+                edges.push((start_block, block, crc));
+            }
             first_whole = start_block + 1;
         }
         if end % BLOCK_SIZE as u64 != 0 && end_block > first_whole {
             let last = end_block - 1;
-            let old = self.read_block_contents_from(_dev, ino, last)?;
-            let mut block = old;
-            let to = (end % BLOCK_SIZE as u64) as usize;
-            block[..to].fill(0);
-            let crc = crc32c_seeded(self.seed(), &block);
-            edges.push((last, block, crc));
+            if self.extent_span_at(ino, last).is_some() {
+                let old = self.read_block_contents_from(_dev, ino, last)?;
+                let mut block = old;
+                let to = (end % BLOCK_SIZE as u64) as usize;
+                block[..to].fill(0);
+                let crc = crc32c_seeded(self.seed(), &block);
+                edges.push((last, block, crc));
+            }
             last_whole = last;
         }
+        // Preflight the edge allocations so a partial punch cannot clear an
+        // extent and then fail to rewrite the surviving bytes.
+        self.require_data_space(edges.len() as u64)?;
         // Replace the edge blocks (allocating fresh written blocks) before the
         // interior range is cleared, so a partial punch is still COW-safe.
         for (logical, block, crc) in &edges {
