@@ -3631,6 +3631,41 @@ impl<'a> Interp<'a> {
                 "row"
             }),
             "gap" => format!("{}px", st.gap),
+            "opacity" => {
+                let pct = st.opacity.clamp(0, 100) as i32;
+                if pct >= 100 {
+                    String::from("1")
+                } else if pct % 10 == 0 {
+                    format!("0.{}", pct / 10)
+                } else {
+                    format!("0.{:02}", pct)
+                }
+            }
+            "white-space" => String::from(match st.white_space {
+                2 => "nowrap",
+                3 => "pre",
+                _ => "normal",
+            }),
+            "text-transform" => String::from(match st.text_case {
+                1 => "uppercase",
+                2 => "lowercase",
+                _ => "none",
+            }),
+            "letter-spacing" => {
+                let v = st.letter_spacing as i32;
+                if v == 0 || v == 1 {
+                    String::from("normal")
+                } else if v % 16 == 0 {
+                    format!("{}px", v / 16)
+                } else {
+                    format!("{}.{:02}px", v / 16, (v % 16).abs() * 100 / 16)
+                }
+            }
+            "box-sizing" => String::from(if st.border_box == 1 {
+                "border-box"
+            } else {
+                "content-box"
+            }),
             _ => String::new(),
         }
     }

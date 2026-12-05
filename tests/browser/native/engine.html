@@ -24,6 +24,15 @@ body .desc { color:#ffcc00; }
 #flexblue { background-color:#4060e0; }
 #paintbox { width:220px; height:48px; background-color:#1e90ff; padding:0; margin:8px 0; }
 .note { color:#8b98ad; }
+#wsnowrap { white-space:nowrap; width:60px; background-color:#202070; color:#ffffff; }
+#wsnormal { width:60px; background-color:#702020; color:#ffffff; }
+#upper { text-transform:uppercase; color:#30d0d0; }
+#lower { text-transform:lowercase; color:#d030d0; }
+#tracked { letter-spacing:2px; color:#e0e040; }
+#struck { text-decoration:line-through; color:#f0f0f0; }
+#faded { opacity:0.5; background-color:#ff0000; width:120px; height:24px; }
+#boxa { box-sizing:border-box; width:100px; height:40px; padding:10px; border:4px solid #ffffff; background-color:#208020; }
+#boxb { box-sizing:content-box; width:100px; height:40px; padding:10px; border:4px solid #ffffff; background-color:#802020; }
 </style>
 </head>
 <body>
@@ -36,6 +45,7 @@ body .desc { color:#ffcc00; }
 <div class="hidden" id="hidden">HIDDEN-TEXT</div>
 <div class="box" id="box">BOX</div>
 <div id="paintbox"></div>
+
 
 <div class="row" id="flexrow">
   <div class="fbox" id="flexred"></div>
@@ -57,6 +67,15 @@ body .desc { color:#ffcc00; }
 <p id="clickout" class="note">not clicked</p>
 <p id="progout" class="note">no program click</p>
 <p id="timerout" class="note">no timer</p>
+<div id="wsnormal">alpha beta gamma</div>
+<div id="wsnowrap">alpha beta gamma</div>
+<div id="upper">MiXeD Case</div>
+<div id="lower">MiXeD Case</div>
+<div id="tracked">TRACKED</div>
+<div id="struck">STRUCK</div>
+<div id="faded"></div>
+<div id="boxa"></div>
+<div id="boxb"></div>
 
 <div id="mal"><p id="p1">one<p id="p2">two</p><ul id="list"><li id="li1">a<li id="li2">b</ul>
 <table id="tbl"><tr><td id="cell">cell</td></tr></table>
@@ -91,6 +110,17 @@ check("flex-direction-row", getComputedStyle(document.getElementById("flexrow"))
 check("flex-direction-col", getComputedStyle(document.getElementById("flexcol")).flexDirection === "column");
 check("box-model", getComputedStyle(document.getElementById("box")).width === "120px");
 check("font-size", getComputedStyle(document.body).fontSize === "16px");
+
+// --- new CSS property subset ------------------------------------------------
+function css(el, prop) { return getComputedStyle(el).getPropertyValue(prop); }
+check("white-space-nowrap", css(document.getElementById("wsnowrap"), "white-space") === "nowrap");
+check("white-space-normal", css(document.getElementById("wsnormal"), "white-space") === "normal");
+check("text-transform-upper", css(document.getElementById("upper"), "text-transform") === "uppercase");
+check("text-transform-lower", css(document.getElementById("lower"), "text-transform") === "lowercase");
+check("letter-spacing", css(document.getElementById("tracked"), "letter-spacing") === "2px");
+check("opacity", css(document.getElementById("faded"), "opacity") === "0.5");
+check("box-sizing-border", css(document.getElementById("boxa"), "box-sizing") === "border-box");
+check("box-sizing-content", css(document.getElementById("boxb"), "box-sizing") === "content-box");
 
 // --- DOM core ---------------------------------------------------------------
 var doc = document;
@@ -180,6 +210,11 @@ check("comment-node", (function () {
   return false;
 })());
 check("unclosed-eof", doc.getElementById("span1").textContent === "s");
+
+// --- transformations touch painting, never the DOM text ---------------------
+check("text-transform-keeps-dom-text",
+      doc.getElementById("upper").textContent === "MiXeD Case" &&
+      doc.getElementById("lower").textContent === "MiXeD Case");
 
 // --- form controls ----------------------------------------------------------
 var inp = doc.getElementById("inp");

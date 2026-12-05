@@ -18,7 +18,7 @@ use alloc::vec::Vec;
 
 use boa_engine::{
     js_string, Context, JsNativeError, JsResult, JsValue, NativeFunction, Source,
-    object::builtins::JsArray,
+    object::{builtins::JsArray, ObjectInitializer},
     property::Attribute,
 };
 
@@ -272,10 +272,82 @@ fn computed_value(id: NodeId, name: &str) -> String {
             "row"
         }),
         "gap" => format!("{}px", st.gap.max(0)),
-        "opacity" => String::from("1"),
+        "opacity" => {
+            // `opacity` is stored as percent 0..=100 (inherited); render it
+            // as the CSS number a script expects.
+            let pct = st.opacity.clamp(0, 100) as i32;
+            if pct >= 100 {
+                String::from("1")
+            } else if pct % 10 == 0 {
+                format!("0.{}", pct / 10)
+            } else {
+                format!("0.{:02}", pct)
+            }
+        }
+        "white-space" => String::from(match st.white_space {
+            2 => "nowrap",
+            3 => "pre",
+            _ => "normal",
+        }),
+        "text-transform" => String::from(match st.text_case {
+            1 => "uppercase",
+            2 => "lowercase",
+            _ => "none",
+        }),
+        "letter-spacing" => {
+            if st.letter_spacing == 0 {
+                String::from("normal")
+            } else if st.letter_spacing == 1 {
+                String::from("normal")
+            } else {
+                let v = st.letter_spacing as i32;
+                if v % 16 == 0 {
+                    format!("{}px", v / 16)
+                } else {
+                    format!("{}.{:02}px", v / 16, (v % 16).abs() * 100 / 16)
+                }
+            }
+        }
+        "box-sizing" => String::from(if st.border_box == 1 {
+            "border-box"
+        } else {
+            "content-box"
+        }),
         "visibility" => String::from("visible"),
         _ => String::new(),
     }
+}
+
+/// The computed properties the style object exposes (camelCase, the form a
+/// script reads as a property).  `getPropertyValue("white-space")` maps the
+/// same names.
+const COMPUTED_PROPS: &[&str] = &[
+    "color", "backgroundColor", "display", "fontSize", "fontWeight",
+    "fontStyle", "textAlign", "lineHeight", "marginTop", "marginBottom",
+    "marginLeft", "marginRight", "paddingTop", "paddingBottom", "paddingLeft",
+    "paddingRight", "width", "height", "borderWidth", "borderRadius",
+    "flexDirection", "gap", "opacity", "whiteSpace", "textTransform",
+    "letterSpacing", "boxSizing",
+];
+
+/// camelCase -> `computed_value`'s kebab/lowercase key.
+fn camel_to_kebab(name: &str) -> String {
+    let mut out = String::new();
+    for (i, ch) in name.chars().enumerate() {
+        if ch.is_ascii_uppercase() {
+            if i != 0 {
+                out.push('-');
+            }
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn kebab_to_lower(name: &str) -> String {
+    name.to_ascii_lowercase()
 }
 
 fn install_globals(context: &mut Context) -> JsResult<()> {
@@ -495,6 +567,41 @@ fn install_globals(context: &mut Context) -> JsResult<()> {
         let name = arg_str(args, 1, ctx);
         Ok(str_value(computed_value(id, &name)))
     });
+    // `getComputedStyle(el)` returns a style object whose camelCase (and
+    // kebab-case / CSSStyleDeclaration `getPropertyValue`) reads map to the
+    // same computed values.  Built on the same `computed_value` primitive so
+    // the compact interpreter and Boa cannot disagree.
+    let computed_style = NativeFunction::from_fn_ptr(|_, args, ctx| {
+        let id = arg_id(args, 0).unwrap_or(0);
+        let mut obj = ObjectInitializer::new(ctx);
+        for name in COMPUTED_PROPS {
+            let v = computed_value(id, name);
+            obj.property(js_string!(*name), js_string!(v.clone()), Attribute::all());
+            // kebab-case alias: `white-space` is not a valid JS identifier,
+            // so scripts use getPropertyValue for it.
+            let kebab = camel_to_kebab(name);
+            if kebab != *name {
+                obj.property(js_string!(kebab), js_string!(v), Attribute::all());
+            }
+        }
+        let getter = NativeFunction::from_fn_ptr(|this, args, ctx| {
+            // The element id travels on the style object as `__ferrumId`, so
+            // the getter is a plain fn pointer (no captured state).
+            let id = this
+                .as_object()
+                .and_then(|o| o.get(js_string!("__ferrumId"), ctx).ok())
+                .and_then(|v| v.as_number())
+                .map(|n| n as NodeId)
+                .unwrap_or(NONE_ID);
+            let name = arg_str(args, 0, ctx);
+            let snake = kebab_to_lower(&name);
+            Ok(str_value(computed_value(id, &snake)))
+        });
+        obj.function(getter, js_string!("getPropertyValue"), 1)
+            .property(js_string!("__ferrumId"), JsValue::from(id as i32),
+                      Attribute::all());
+        Ok(obj.build().into())
+    });
     let note_write = NativeFunction::from_fn_ptr(|_, _, _| {
         unsafe { STATS.writes = STATS.writes.saturating_add(1) };
         Ok(JsValue::undefined())
@@ -537,6 +644,8 @@ fn install_globals(context: &mut Context) -> JsResult<()> {
     for (name, f, n) in funcs {
         let _ = context.register_global_builtin_callable(js_string!(name), n, f);
     }
+    let _ = context.register_global_builtin_callable(
+        js_string!("getComputedStyle"), 1, computed_style);
     for (name, f, n) in [
         ("__domBody", body, 0),
         ("__domDocumentElement", document_element, 0),
