@@ -25,7 +25,7 @@
 
 #define TERMINAL "/disk/bin/foot"
 #define TERM_TITLE "FERRUM TERMINAL"
-#define BAR "/disk/bin/waybar"
+#define BAR "/disk/bin/de-layer-bar"
 #define BAR_CONFIG "/disk/etc/xdg/waybar/config.jsonc"
 #define BAR_STYLE "/disk/etc/xdg/waybar/style.css"
 #define CLIENT "/disk/bin/de-session-client"
@@ -40,7 +40,11 @@ static pid_t spawn(char *const argv[], const char *what)
         _exit(127);
     }
     if (pid < 0) {
-        fprintf(stderr, "hypr-session: fork %s: %s\n", what, strerror(errno));
+        /* Keep the failure on stdout: the session launcher's stderr can be
+         * redirected by the compositor and a silent missing client would look
+         * like a gate bug rather than a resource limit. */
+        printf("HYPR-SESSION-FAIL what=%s fork=%s\n", what, strerror(errno));
+        fflush(stdout);
         return -1;
     }
     printf("HYPR-SESSION-%s pid=%d\n", what, (int)pid);

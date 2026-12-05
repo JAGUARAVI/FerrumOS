@@ -661,8 +661,11 @@ fn base_env(session: &Desktop) -> Vec<String> {
     push_env(&mut env, "XDG_SESSION_DESKTOP", &session.id);
     push_env(&mut env, "PATH", "/bin:/disk/bin:/usr/bin:/disk/usr/bin");
     push_env(&mut env, "HOME", "/tmp/home");
-    push_env(&mut env, "LANG", "C");
-    push_env(&mut env, "LC_ALL", "C");
+    // glibc 2.35+ provides C.UTF-8 without a locale archive.  Plain "C" is
+    // not a UTF-8 locale and foot refuses to start on it ("'C' is not a
+    // UTF-8 locale, and failed to find a fallback").
+    push_env(&mut env, "LANG", "C.UTF-8");
+    push_env(&mut env, "LC_ALL", "C.UTF-8");
     push_env(&mut env, "LD_LIBRARY_PATH", "/disk/lib:/lib:/disk/lib64:/lib64");
     push_env(&mut env, "XKB_CONFIG_ROOT", "/disk/share/X11/xkb");
     push_env(&mut env, "XKB_CONFIG_EXTRA_PATH", "/disk/share/X11/xkb");
@@ -1026,6 +1029,11 @@ fn start_session(session_in: &Desktop, dry_run: bool, no_parent: bool, no_compos
     }
     let _ = chmod(b"/tmp/xdg", 0o700);
     let mut env = base_env(session);
+    // `base_env` only fills unset keys, and a PAM `pam_env` stack commonly
+    // supplies `LANG=C`.  A GTK/foot client refuses a non-UTF-8 locale, so the
+    // launcher pins UTF-8 for the whole session instead of inheriting C.
+    set_env(&mut env, "LANG", "C.UTF-8");
+    set_env(&mut env, "LC_ALL", "C.UTF-8");
     for pair in extra_env {
         if let Some(eq) = pair.find('=') {
             let key = &pair[..eq];

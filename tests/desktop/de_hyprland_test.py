@@ -201,10 +201,11 @@ def build_components(skip_packages: bool) -> None:
          "-I" + BUILD, *wayland_cflags, *bar_srcs, "-o",
          os.path.join(BUILD, "de-layer-bar"), *wayland_libs])
     # Session helper: starts the terminal and bar, then execs the GTK client.
-    if not os.path.exists(os.path.join(BUILD, "hypr-session")):
-        run(["gcc", "-O2", "-Wall", "-Wextra", "-static", "-no-pie",
-             os.path.join(ROOT, "tests/desktop/hypr_session.c"),
-             "-o", os.path.join(BUILD, "hypr-session")])
+    # Rebuilt unconditionally: a stale helper silently omits a client class
+    # and the gate would then assert against the wrong session topology.
+    run(["gcc", "-O2", "-Wall", "-Wextra", "-static", "-no-pie",
+         os.path.join(ROOT, "tests/desktop/hypr_session.c"),
+         "-o", os.path.join(BUILD, "hypr-session")])
     if not skip_packages:
         out("  build .fpkg packages (including Hyprland)")
         run([sys.executable, os.path.join(ROOT, "tests/desktop/de_packages.py"),
