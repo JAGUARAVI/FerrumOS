@@ -260,6 +260,15 @@ def run_one(mode: str, work: str, keep: bool) -> tuple[bool, str, bytes]:
         out = cmd(s, "run /disk/bin/pamtest auth pamhist ferrum Other-Pass-99", b"PAMTEST-RESULT", 900)
         transcript += out
         expect(out, b"PAMTEST-AUTH-OK", 0, 10)
+        # Restore the shared fixture password for the remaining cases.
+        out = cmd(s, "run /disk/bin/pamtest chauthtok pamhist ferrum Other-Pass-99 Restore-Pass-01",
+                  b"PAMTEST-RESULT", 1800)
+        transcript += out
+        expect(out, b"PAMTEST-CHAUTHTOK-OK", 0, 10)
+        out = cmd(s, "run /disk/bin/pamtest chauthtok pamtest ferrum Restore-Pass-01 ferrum",
+                  b"PAMTEST-RESULT", 1800)
+        transcript += out
+        expect(out, b"PAMTEST-CHAUTHTOK-OK", 0, 10)
         print(f"  {tag}: PASS pam_unix remember history", flush=True)
 
         # ---- pam_pwquality difok/maxrepeat -----------------------------

@@ -378,6 +378,14 @@ def run(work: str, image: str, keep: bool) -> tuple[bool, str, bytes]:
         out = cmd("run /disk/bin/pamtest auth pamhist ferrum Other-Pass-99",
                   b"PAMTEST-RESULT", 900)
         expect(out, b"PAMTEST-AUTH-OK", "new history token works")
+        # Restore the shared fixture password: the history service shares the
+        # `ferrum` account with every later case in this boot.
+        out = cmd("run /disk/bin/pamtest chauthtok pamhist ferrum Other-Pass-99 Restore-Pass-01",
+                  b"PAMTEST-RESULT", 1800)
+        expect(out, b"PAMTEST-CHAUTHTOK-OK", "restore step")
+        out = cmd("run /disk/bin/pamtest chauthtok pamtest ferrum Restore-Pass-01 ferrum",
+                  b"PAMTEST-RESULT", 1800)
+        expect(out, b"PAMTEST-CHAUTHTOK-OK", "restore to ferrum")
         print("  PASS pam_unix remember history", flush=True)
 
         # A live session is visible through logind while it is open.
