@@ -63,8 +63,8 @@ pub struct Style {
     pub strike: u8,
     /// Extra pixels between glyphs; /16 (CSS sub-pixel precision), 0 = none.
     pub letter_spacing: i16,
-    /// 0 unset, 1..=204 (percent) / 255 when set; 255 is opaque.
-    pub opacity: u8,
+    /// -1 unset; 0..=100 percent when specified (opacity is inherited).
+    pub opacity: i16,
     /// The resolved `opacity` as a 0..=255 multiplier (255 = fully opaque).
     pub alpha: u8,
     /// 1 when `box-sizing: border-box` was set; layout subtracts the
@@ -125,7 +125,7 @@ impl Style {
             text_case: 0,
             strike: 0,
             letter_spacing: 0,
-            opacity: 0,
+            opacity: I_UNSET,
             alpha: 255,
             border_box: 0,
         }
@@ -272,7 +272,7 @@ impl Style {
         if o.letter_spacing != 0 {
             self.letter_spacing = o.letter_spacing;
         }
-        if o.opacity != 0 {
+        if o.opacity >= 0 {
             self.opacity = o.opacity;
         }
         if o.border_box != 0 {
@@ -378,19 +378,11 @@ impl Style {
         if self.white_space == 0 {
             self.white_space = 1;
         }
-        if self.opacity == 0 {
-            // 0 unset means opaque; an explicit `opacity: 0` stores 1 so it
-            // stays distinguishable from "not specified".
-            self.alpha = 255;
-        } else {
-            // Percent encoded 1..=204 (<=80%) or 255 for a plain 0..=1
-            // number already scaled by the parser.
-            self.alpha = if self.opacity >= 255 {
-                255
-            } else {
-                self.opacity.min(254)
-            };
+        if self.opacity < 0 {
+            self.opacity = 100;
         }
+        // Percent (0..=100) -> 0..=255 multiplier.
+        self.alpha = ((self.opacity.clamp(0, 100) as u32 * 255 + 50) / 100) as u8;
     }
 
     #[inline]

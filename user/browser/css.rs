@@ -769,20 +769,21 @@ fn apply_prop(s: &mut Style, prop: &[u8], value: &[u8]) -> bool {
         } else {
             (v, 16i32)
         };
-        if let Some(n) = parse_dec(trim(val)) {
-            s.letter_spacing = (n.saturating_mul(unit)).clamp(-4000, 4000) as i16;
+        if let Some(n) = parse_num_thousandths(val) {
+            // n is thousandths of the unit; unit is already x16 for px.
+            s.letter_spacing = ((n.saturating_mul(unit)) / 1000)
+                .clamp(-4000, 4000) as i16;
             return true;
         }
     } else if eq_ci(prop, b"opacity") {
+        // Store percent 0..=100; -1 stays "not specified" so an explicit
+        // `opacity: 0` is representable and inheritance works.
         if let Some(p) = parse_pct(value) {
-            // 0..=100 percent -> 1..=100 stored; 0 becomes the explicit
-            // "transparent but set" value 1.
-            s.opacity = (p.clamp(0, 100) as u8).max(1);
+            s.opacity = p.clamp(0, 100);
             return true;
         }
-        if let Some(dec) = crate::util::parse_dec(value) {
-            let pct = (dec.clamp(0, 1) * 100) as u8;
-            s.opacity = pct.max(1);
+        if let Some(dec) = parse_num_thousandths(value) {
+            s.opacity = (dec.clamp(0, 1000) / 10) as i16;
             return true;
         }
     } else if eq_ci(prop, b"box-sizing") {
@@ -864,6 +865,50 @@ fn parse_px(v: &[u8]) -> Option<i16> {
         v
     };
     parse_dec(trim(digits)).map(|n| n.clamp(0, 4000) as i16)
+}
+
+/// Parse a CSS number with an optional fraction (`0.5`, `.25`, `2`), returning
+/// thousandths.  `parse_dec` is integer-only, which silently turned a valid
+/// `opacity: 0.5` into a parse failure.
+fn parse_num_thousandths(v: &[u8]) -> Option<i32> {
+    let v = trim(v);
+    if v.is_empty() {
+        return None;
+    }
+    let mut i = 0;
+    let mut neg = false;
+    if v[0] == b'-' || v[0] == b'+' {
+        neg = v[0] == b'-';
+        i = 1;
+    }
+    let mut whole: i32 = 0;
+    let mut frac: i32 = 0;
+    let mut scale: i32 = 1;
+    let mut any = false;
+    while i < v.len() && v[i].is_ascii_digit() {
+        whole = whole.saturating_mul(10).saturating_add((v[i] - b'0') as i32);
+        any = true;
+        i += 1;
+    }
+    if i < v.len() && v[i] == b'.' {
+        i += 1;
+        while i < v.len() && v[i].is_ascii_digit() {
+            if scale < 1000 {
+                frac = frac * 10 + (v[i] - b'0') as i32;
+                scale *= 10;
+            }
+            any = true;
+            i += 1;
+        }
+    }
+    if !any || i != v.len() {
+        return None;
+    }
+    let mut out = whole.saturating_mul(1000).saturating_add(frac * 1000 / scale);
+    if neg {
+        out = -out;
+    }
+    Some(out)
 }
 
 fn parse_pct(v: &[u8]) -> Option<i16> {

@@ -41,7 +41,10 @@ import browser_test as bt  # noqa: E402
 import js_test as jt  # noqa: E402
 import memops_test as mo  # noqa: E402
 
-EXPECTED_PASS = 71
+# The engine page's counted NATIVE PASS checks.  Raised with every new
+# assertion block (CSS white-space/text-transform/letter-spacing/opacity/
+# box-sizing add 11: nine computed-style checks and two DOM-text checks).
+EXPECTED_PASS = 80
 COLOR_RED = (0xE0, 0x40, 0x40)
 COLOR_GREEN = (0x40, 0xD0, 0x60)
 COLOR_BLUE = (0x40, 0x60, 0xE0)
@@ -248,8 +251,20 @@ def main() -> int:
             geom = re.search(rb"\[browsergeom\] (\d+)x(\d+) viewport@(-?\d+),(-?\d+),(-?\d+),(-?\d+)",
                              bytes(sess.serial.transcript))
             vy = int(geom.group(4)) if geom else 72
-            target = (ix + iw // 2, vy + iy + ih // 2)
-            note(f"  clicking real-click anchor at {target[0]},{target[1]}")
+            vh = int(geom.group(6)) if geom else h - vy
+            # If a future page grows the anchor past the viewport, scroll it
+            # into view with real PageDown keys (the browser's own binding:
+            # 4/5 of the viewport per press) and click its post-scroll spot.
+            scroll = 0
+            guard = 0
+            while vy + iy + ih // 2 - scroll > vy + vh - 20 and guard < 12:
+                sess.monitor.key("pgdn")
+                time.sleep(1.0)
+                scroll += max(64, vh * 4 // 5)
+                guard += 1
+            target = (ix + iw // 2, vy + iy + ih // 2 - scroll)
+            note(f"  clicking real-click anchor at {target[0]},{target[1]} "
+                 f"(scroll={scroll})")
             d = bt.Driver(sess, note)
             d.w, d.h, d.px = w, h, px
             d.expect = (w // 2, h // 2)
