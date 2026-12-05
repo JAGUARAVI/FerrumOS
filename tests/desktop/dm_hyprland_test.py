@@ -863,13 +863,12 @@ def main() -> int:
                  + r.decode(errors="replace")[-4000:] + "\nterminal log:\n"
                  + termlog.decode(errors="replace")[-4000:] + "\nps:\n"
                  + psout.decode(errors="replace")[-4000:])
-        if b"de-layer-bar" not in classes_joined:
-            fail("Hyprland does not list the layer-shell bar:\n"
-                 + r.decode(errors="replace")[-4000:])
+        # A layer-shell surface is not an xdg client: it is proved by
+        # hyprprobe layers and the QMP palette below, not by `clients`.
         if b"de-session-client" not in classes_joined:
             fail("Hyprland does not list the GTK session shell:\n"
                  + r.decode(errors="replace")[-4000:])
-        out("  PASS Hyprland lists terminal, bar and GTK shell as clients")
+        out("  PASS Hyprland lists both terminals and the GTK shell as clients")
         layers = probe(s, "layers")
         if b"HYPRPROBE-LAYER namespace=de-layer-bar" not in layers:
             fail("Hyprland's layer list has no de-layer-bar surface:\n"
