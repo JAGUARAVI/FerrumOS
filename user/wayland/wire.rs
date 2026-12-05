@@ -344,6 +344,13 @@ impl<'a> Reader<'a> {
     pub fn done(&self) -> bool {
         self.off == self.data.len()
     }
+
+    /// Bytes left after the fields decoded so far.  A handler that rejects a
+    /// request should report these; "trailing data" without a length is
+    /// undiagnosable when the client is a third-party toolkit.
+    pub fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.off)
+    }
 }
 
 pub fn fixed_from_int(v: i32) -> i32 {

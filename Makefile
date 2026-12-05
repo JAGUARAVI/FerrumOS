@@ -1515,6 +1515,31 @@ test-dm-hyprland: $(BIOS_IMG) $(FFS2_IMG) $(KERNEL_BIN) $(HOSTFS_BIN) \
 	@echo "== DM -> installed ferrum-hyprland .fpkg -> PAM/logind -> Hyprland -> logout -> poweroff (BIOS, QMP)"
 	@set -eu; python3 tests/desktop/dm_hyprland_test.py
 
+# QuickShell + end-4 (dots-hyprland illogical-impulse) closure lane.
+#
+# quickshell-stage acquires/builds the pinned Qt 6.9.3 + QuickShell 0.3.2
+# host products (tests/desktop/quickshell/build.sh).  The gate packages the
+# closure with tools/mkpkg.py --format 2, installs it with the guest `pkg`
+# manager, and proves the layer-shell panels and QMP pixels on the real
+# native compositor.  The adapted end-4 tree is committed under
+# system/end4/ (tests/desktop/end4_adapt.py is the one-time generator), so
+# packaging needs no upstream checkout.
+#
+# This is the standalone-compositor proof.  The installed-session variant
+# would need the DM/Hyprland lane to boot into the packaged end4.desktop;
+# that gate does not exist yet and no `test-dm-quickshell` target is claimed.
+quickshell-stage:
+	@set -eu; tests/desktop/quickshell/build.sh
+
+quickshell-packages: quickshell-stage
+	@echo "[qs] package the Qt 6.9.3 + QuickShell + end-4 closure"
+	@set -eu; python3 tests/desktop/quickshell_pkg.py --out build/quickshell-packages
+
+test-quickshell: $(BIOS_IMG) $(FFS2_IMG) $(KERNEL_BIN) $(HOSTFS_BIN) \
+                 $(USER_STAMP) $(WAYLAND_NATIVE_ELF) quickshell-packages
+	@echo "== QuickShell layer-shell panels + end-4 on the native compositor (BIOS, QMP)"
+	@set -eu; python3 tests/desktop/quickshell_test.py
+
 # Installable Sway session gate: build the real ferrum-sway .fpkg closure
 # (Sway 1.9/wlroots, swaybg wallpaper, GTK session shell, runtime), install
 # it with the guest pkg manager into a fresh FFS2 image, reboot, and drive
@@ -2638,6 +2663,7 @@ help:
 	@echo "  make test-pam-session  PAM ABI + C client + real DM + logind (BIOS + UEFI)"
 	@echo "  make test-dm       graphical display manager greeter/session/logout (BIOS, QMP)"
 	@echo "  make test-dm-hyprland  DM -> installed Hyprland .fpkg -> logout -> poweroff (BIOS, QMP)"
+	@echo "  make test-quickshell   QuickShell + end-4 layer-shell panels on the native compositor"
 	@echo "  make test-dm-sway  DM -> installed Sway/GTK .fpkg -> logout -> poweroff (BIOS, QMP)"
 	@echo "  make test-dm-gnome DM -> installed GNOME 46 .fpkg -> virgl login -> desktop use -> poweroff (BIOS, QMP)"
 	@echo "  make test-dm-sddm  SDDM-class typed login -> Sway/GTK session -> logout (BIOS, QMP)"
