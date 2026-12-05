@@ -231,9 +231,15 @@ def run(image: str, keep: bool) -> tuple[bool, str, bytes]:
             fail("loginctl has no uid=1000 session")
         transcript += lt
 
+        time.sleep(1.5)
         end = len(s.serial.all)
-        s.qmp.key("q")
-        full.expect(s, b"GDM-GREETER-RESTART", end, 120)
+        for _ in range(8):
+            s.qmp.key("q")
+            time.sleep(1.0)
+            if b"DE-SESSION-KEY keyval=113" in bytes(s.serial.all)[end:]:
+                break
+        full.expect(s, b"GDM-SESSION-END", end, 420)
+        full.expect(s, b"GDM-GREETER-RESTART", end, 300)
         full.expect(s, b"GDM-GREETER-READY", end, 900)
         text = bytes(s.serial.all)[end:]
         if b"GDM-GREETER-RESTORE-USER user=ferrum" not in text:
