@@ -761,9 +761,12 @@ def main() -> int:
 
         out("== start the packaged endpoint panel")
         start = len(all_text(s))
+        # The QML markers can print before QuickShell finishes the load and
+        # logs `Configuration Loaded`; wait for the load result, then require
+        # both surface markers in the captured range.
         text = run_until_marker(s, "linux-spawn /disk/bin/qs-session "
                                    "/disk/share/quickshell/endpoint",
-                                b"FERRUM-QS-DOCK mapped", 1800, start)
+                                b"Configuration Loaded", 1800, start)
         staged = text[start:]
         if b"Configuration Loaded" not in staged:
             raise Fail("endpoint configuration did not load:\n"
@@ -771,7 +774,24 @@ def main() -> int:
         if b"caused by" in staged:
             raise Fail("endpoint QML errors:\n"
                        + staged.decode(errors="replace")[-8000:])
-        out("  PASS endpoint QML loaded")
+        for marker in (b"FERRUM-QS-PANEL mapped", b"FERRUM-QS-DOCK mapped",
+                       b"FERRUM-QS-ROOT ready", b"FERRUM-QS-UPOWER"):
+            if marker not in staged:
+                raise Fail("endpoint never reported %r:\n" % marker
+                           + staged.decode(errors="replace")[-8000:])
+        out("  PASS endpoint QML loaded (panel/dock/root/UPower markers)")
+
+        # The compositor logs a map only on the commit that first attaches a
+        # buffer, which follows the QML load.  Wait for the second layer map
+        # (bar + dock) instead of assuming both happened with the load line.
+        end = time.time() + 300
+        while time.time() < end:
+            staged = all_text(s)[start:]
+            if len(re.findall(rb"WAYLAND-MAP ", staged)) >= 2:
+                break
+            time.sleep(0.5)
+        time.sleep(2)
+        staged = all_text(s)[start:]
 
         # Protocol-side proof: the compositor logged the layer surface maps.
         # The endpoint has a top bar (40 px) and a bottom dock (24 px); both
