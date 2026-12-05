@@ -453,18 +453,19 @@ fn parse_rule(raw: &str) -> Result<Rule, &'static str> {
 
 /// String-like body arguments for the `argN`/`arg0namespace` match rules.
 /// The wire layer validated the signature and body already, so a decode
-/// failure simply means no positional rule can match.
-fn signal_args(msg: &Message) -> Vec<String> {
+/// failure simply means no positional rule can match.  `None` marks a
+/// non-string argument; an empty string is a real value and matches `argN=''`.
+fn signal_args(msg: &Message) -> Vec<Option<String>> {
     let mut out = Vec::new();
     let Ok(vals) = msg.values() else {
         return out;
     };
     for v in vals.iter().take(MAX_ARG_RULES) {
-        // Positional matching is defined for string-like values.  Numeric and
-        // container arguments never satisfy an argN rule.
         match v {
-            Value::String(s) | Value::ObjectPath(s) | Value::Signature(s) => out.push(s.clone()),
-            _ => out.push(String::new()),
+            Value::String(s) | Value::ObjectPath(s) | Value::Signature(s) => {
+                out.push(Some(s.clone()))
+            }
+            _ => out.push(None),
         }
     }
     out
@@ -1043,7 +1044,7 @@ impl Server {
                 BUS_IFACE,
                 "NameOwnerChanged",
                 "signal",
-                &[name.to_string()],
+                &[Some(name.to_string())],
                 None,
             ) {
                 continue;
@@ -1081,7 +1082,7 @@ impl Server {
         iface: &str,
         member: &str,
         kind: &str,
-        args: &[String],
+        args: &[Option<String>],
         destination: Option<&str>,
     ) -> bool {
         let Some(c) = self.clients.get(id).and_then(|c| c.as_ref()) else {
@@ -1117,7 +1118,7 @@ impl Server {
                 let mut ok = true;
                 for (idx, want) in &r.args {
                     match args.get(*idx as usize) {
-                        Some(got) if got == want && !got.is_empty() => {}
+                        Some(Some(got)) if got == want => {}
                         _ => {
                             ok = false;
                             break;
@@ -1134,7 +1135,7 @@ impl Server {
                 // rules, so this covers both `arg0namespace='org.foo'` and a
                 // rule written against a unique prefix.
                 match args.first() {
-                    Some(a) if name_in_namespace(a, ns) => {}
+                    Some(Some(a)) if name_in_namespace(a, ns) => {}
                     _ => continue,
                 }
             }
@@ -1202,6 +1203,19 @@ impl Server {
         for id in monitors {
             if exclude == Some(id) {
                 continue;
+            }
+            if msg.fd_count > 0 {
+                // A monitor that did not negotiate UNIX_FD cannot receive a
+                // descriptor; skip it rather than forward a broken body.
+                let negotiated = self
+                    .clients
+                    .get(id)
+                    .and_then(|c| c.as_ref())
+                    .map(|c| c.unix_fd)
+                    .unwrap_or(false);
+                if !negotiated {
+                    continue;
+                }
             }
             if !self.rule_matches(
                 id,
@@ -2036,6 +2050,30 @@ impl Server {
                         return;
                     }
                 };
+                if rule.eavesdrop {
+                    // Post-D-Bus-1.5 behaviour: eavesdropping match rules are
+                    // only accepted when bus policy allows eavesdropping.
+                    // Monitor mode is the supported alternative and applies
+                    // the same policy check in BecomeMonitor.
+                    let (uid, _gid, groups) = match self.client_ident(id) {
+                        Some(v) => v,
+                        None => return,
+                    };
+                    if !self.policy.allow_eavesdrop(uid, &groups) {
+                        self.policy_log_deny(
+                            "eavesdrop",
+                            id,
+                            core::format_args!("rule={}", rule_text),
+                        );
+                        self.error_for(
+                            id,
+                            &msg,
+                            ERR_ACCESS_DENIED,
+                            "connection is not allowed to eavesdrop",
+                        );
+                        return;
+                    }
+                }
                 let count = self
                     .clients
                     .get(id)
@@ -3151,6 +3189,35 @@ impl Server {
         }
     }
 
+    /// Fail activation-pending calls whose target never took the name.  The
+    /// per-call `since` is otherwise only informational; a pending call must
+    /// not be able to occupy a queue slot forever.
+    fn check_pending(&mut self, now: u64) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let pending = core::mem::take(&mut self.pending);
+        let mut keep: Vec<PendingCall> = Vec::new();
+        for p in pending {
+            if now.saturating_sub(p.since) > ACTIVATION_TIMEOUT_MS {
+                self.activation_failed_total = self.activation_failed_total.saturating_add(1);
+                self.log(core::format_args!(
+                    "DBUSD-PENDING-TIMEOUT dest={} since={}",
+                    p.dest, p.since
+                ));
+                self.error_for(
+                    p.src,
+                    &p.msg,
+                    ERR_TIMED_OUT,
+                    "the activation did not complete in time",
+                );
+            } else {
+                keep.push(p);
+            }
+        }
+        self.pending = keep;
+    }
+
     fn check_timeouts(&mut self, now: u64) {
         for id in 0..self.clients.len() {
             let Some(c) = self.clients.get(id).and_then(|c| c.as_ref()) else {
@@ -3177,6 +3244,7 @@ impl Server {
             let now = os::now_ms();
             self.check_timeouts(now);
             self.check_activations(now);
+            self.check_pending(now);
 
             let mut pfds: Vec<crate::PollFd> =
                 Vec::with_capacity(self.clients.len() + 1);
