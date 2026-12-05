@@ -43,6 +43,12 @@ static pid_t spawn(char *const argv[], const char *what, const char *shell)
          * needs the packaged /disk/bin/sh (BusyBox). */
         if (shell)
             setenv("SHELL", shell, 1);
+        /* A Linux-ABI client's locale data lives under /disk/lib/locale (the
+         * guest's /usr is the read-only initrd), and foot aborts when
+         * setlocale(LC_ALL, "") cannot find a UTF-8 locale. */
+        setenv("LANG", "C.UTF-8", 1);
+        setenv("LC_ALL", "C.UTF-8", 1);
+        setenv("LOCPATH", "/disk/lib/locale", 1);
         execv(argv[0], argv);
         fprintf(stderr, "hypr-session: exec %s: %s\n", what, strerror(errno));
         _exit(127);
@@ -75,8 +81,7 @@ int main(void)
         (char *)"-a", (char *)"foot",
         (char *)"-w", (char *)"600x360",
         (char *)"-H",
-        (char *)"-e", (char *)"/disk/bin/sh", (char *)"-c",
-        (char *)"sleep 3600",
+        (char *)"/disk/bin/sh", (char *)"-c", (char *)"sleep 3600; true",
         NULL,
     };
     spawn(term1, "TERMINAL", TERM_SHELL);
@@ -86,8 +91,7 @@ int main(void)
         (char *)"-a", (char *)"foot",
         (char *)"-w", (char *)"600x360",
         (char *)"-H",
-        (char *)"-e", (char *)"/disk/bin/sh", (char *)"-c",
-        (char *)"sleep 3600",
+        (char *)"/disk/bin/sh", (char *)"-c", (char *)"sleep 3600; true",
         NULL,
     };
     spawn(term2, "TERMINAL2", TERM_SHELL);

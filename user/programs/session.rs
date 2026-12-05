@@ -666,6 +666,10 @@ fn base_env(session: &Desktop) -> Vec<String> {
     // "C" is not a UTF-8 locale and foot refuses to start on it.
     push_env(&mut env, "LANG", "C.UTF-8");
     push_env(&mut env, "LC_ALL", "C.UTF-8");
+    // The session packages install the C.utf8 locale under /disk/lib/locale
+    // (the guest's /usr is the read-only initrd).  glibc looks in
+    // /usr/lib/locale unless LOCPATH says otherwise.
+    push_env(&mut env, "LOCPATH", "/disk/lib/locale");
     push_env(&mut env, "LD_LIBRARY_PATH", "/disk/lib:/lib:/disk/lib64:/lib64");
     push_env(&mut env, "XKB_CONFIG_ROOT", "/disk/share/X11/xkb");
     push_env(&mut env, "XKB_CONFIG_EXTRA_PATH", "/disk/share/X11/xkb");
