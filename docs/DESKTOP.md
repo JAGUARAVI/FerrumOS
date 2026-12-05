@@ -1378,7 +1378,18 @@ On shell exit it kills both helpers and returns the shell status, so the
 session launcher observes a normal client exit and logout.  The updated
 descriptor carries `X-Ferrum-Usr-Links`: `/disk`-backed compatibility
 links under `/usr` that the display manager publishes as root before it
-switches to the account uid (see the DM login gate below).  The greeter
+switches to the account uid (see the DM login gate below).
+
+`X-Ferrum-Per-User-Runtime=true` is an opt-in descriptor key for sessions
+whose clients derive their own sockets from `XDG_RUNTIME_DIR`.  Hyprland sets
+it: its IPC socket is
+`$XDG_RUNTIME_DIR/hypr/<65-byte instance signature>/.socket.sock` and the
+historical `/tmp/ferrum-dm-session/run-<pid>` directory overflows the
+AF_UNIX `sun_path` limit, so the display manager gives that session
+`/run/user/<uid>` (created as root before the credential switch) and the
+launcher gives the nested compositor the short `/run/hypr`.  Descriptors
+without the key keep `/tmp/ferrum-dm-session`, which the Sway and GNOME
+gates assert.  The greeter
 enumerates the same installed descriptor from the FFS2 data partition.
 
 ### Gate and evidence

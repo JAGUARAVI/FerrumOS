@@ -118,6 +118,12 @@ struct Desktop {
     /// separate from `runtime_dir` (XDG_RUNTIME_DIR) because the AF_UNIX
     /// sun_path limit makes the two contracts different.
     socket_dir: String,
+    /// `X-Ferrum-Per-User-Runtime=true`: the descriptor's clients derive
+    /// private sockets from XDG_RUNTIME_DIR, so the launcher keeps the
+    /// inherited per-user directory for clients and gives the nested
+    /// compositor a short socket directory.  Must match the display
+    /// manager's reading of the same key.
+    per_user_runtime: bool,
     display: String,
     x11: bool,
     x11_server: String,
@@ -284,6 +290,9 @@ fn parse_desktop(path: &str, data: &[u8]) -> Desktop {
             "X-Ferrum-Session-Bus" => d.bus = value,
             "X-Ferrum-Session-Bus-Socket" => d.bus_socket = value,
             "X-Ferrum-Runtime-Dir" => d.runtime_dir = value,
+            "X-Ferrum-Per-User-Runtime" => {
+                d.per_user_runtime = value.eq_ignore_ascii_case("true")
+            }
             "X-Ferrum-Wayland-Display" => d.display = value,
             "X-Ferrum-X11" => d.x11 = value.eq_ignore_ascii_case("true") || value == "1",
             "X-Ferrum-X11-Server" => d.x11_server = value,
@@ -661,19 +670,23 @@ fn base_env(session: &Desktop) -> Vec<String> {
     push_env(&mut env, "XDG_SESSION_DESKTOP", &session.id);
     push_env(&mut env, "PATH", "/bin:/disk/bin:/usr/bin:/disk/usr/bin");
     push_env(&mut env, "HOME", "/tmp/home");
-    // The C.utf8 locale is shipped by the session package (the base image
-    // has no locale archive); glibc 2.39 resolves "C.UTF-8" to it.  A plain
-    // "C" is not a UTF-8 locale and foot refuses to start on it.
-    push_env(&mut env, "LANG", "C.UTF-8");
-    push_env(&mut env, "LC_ALL", "C.UTF-8");
-    // The session packages install the C.utf8 locale under /disk/lib/locale
-    // (the guest's /usr is the read-only initrd).  glibc looks in
-    // /usr/lib/locale unless LOCPATH says otherwise.
-    push_env(&mut env, "LOCPATH", "/disk/lib/locale");
-    // The terminal/bar clients load an XCursor theme at startup; the base
-    // image ships none, so the session package installs a minimal one.
-    push_env(&mut env, "XCURSOR_PATH", "/disk/share/icons");
-    push_env(&mut env, "XCURSOR_THEME", "ferrum");
+    // The C.utf8 locale and the XCursor theme are shipped by the
+    // ferrum-hyprland payload (the base image has neither).  Glibc 2.39
+    // resolves "C.UTF-8" to that locale and foot refuses a non-UTF-8 one,
+    // while the raw Wayland clients use the cursor theme.  Other session
+    // closures do not carry these payloads and keep the historical C locale.
+    if session.per_user_runtime {
+        push_env(&mut env, "LANG", "C.UTF-8");
+        push_env(&mut env, "LC_ALL", "C.UTF-8");
+        // The payload installs C.utf8 under /disk/lib/locale (the guest's
+        // /usr is the read-only initrd), so point glibc at it.
+        push_env(&mut env, "LOCPATH", "/disk/lib/locale");
+        push_env(&mut env, "XCURSOR_PATH", "/disk/share/icons");
+        push_env(&mut env, "XCURSOR_THEME", "ferrum");
+    } else {
+        push_env(&mut env, "LANG", "C");
+        push_env(&mut env, "LC_ALL", "C");
+    }
     push_env(&mut env, "LD_LIBRARY_PATH", "/disk/lib:/lib:/disk/lib64:/lib64");
     push_env(&mut env, "XKB_CONFIG_ROOT", "/disk/share/X11/xkb");
     push_env(&mut env, "XKB_CONFIG_EXTRA_PATH", "/disk/share/X11/xkb");
@@ -1002,18 +1015,26 @@ fn start_session(session_in: &Desktop, dry_run: bool, no_parent: bool, no_compos
                  inherit_display: bool, parent_display: &str, runtime_dir: &str,
                  extra_env: &[String]) -> i32 {
     let mut owned = session_in.clone();
+    // Only Hyprland derives a second socket from XDG_RUNTIME_DIR whose path
+    // is close to the AF_UNIX sun_path limit (its IPC socket is
+    // $XDG_RUNTIME_DIR/hypr/<65-byte signature>/.socket.sock).  It therefore
+    // gets the split this block documents; every other session keeps the
+    // historical single `--runtime-dir` contract that its gate asserts.
+    let hyprland = owned.per_user_runtime;
     // `--runtime-dir` names the per-login directory the nested compositor
     // puts its Wayland socket in.  It is deliberately short because an AF_UNIX
     // sun_path is 108 bytes.  XDG_RUNTIME_DIR is a different contract: the
     // display manager supplies the per-user directory (`/run/user/<uid>`) and
-    // clients derive their own files from it (Hyprland's IPC socket is
-    // $XDG_RUNTIME_DIR/hypr/<sig>/.socket.sock, which overflows sun_path when
-    // the 26-char socket dir is reused).  Keep an inherited per-user
-    // XDG_RUNTIME_DIR; only fall back to the socket directory when the caller
-    // did not supply one.
-    let inherited_runtime = env_value("XDG_RUNTIME_DIR")
-        .filter(|v| v.starts_with("/run/user/"))
-        .unwrap_or_else(|| runtime_dir.to_string());
+    // clients derive their own files from it.  Keep an inherited per-user
+    // XDG_RUNTIME_DIR for Hyprland; only fall back to the socket directory
+    // when the caller did not supply one.
+    let inherited_runtime = if hyprland {
+        env_value("XDG_RUNTIME_DIR")
+            .filter(|v| v.starts_with("/run/user/"))
+            .unwrap_or_else(|| runtime_dir.to_string())
+    } else {
+        runtime_dir.to_string()
+    };
     if !runtime_dir.is_empty() {
         owned.runtime_dir = inherited_runtime.clone();
         owned.socket_dir = runtime_dir.to_string();
@@ -1035,7 +1056,7 @@ fn start_session(session_in: &Desktop, dry_run: bool, no_parent: bool, no_compos
     // path and the clients' WAYLAND_DISPLAY at the socket it will create.
     let mut compositor_runtime = String::new();
     if !owned.socket_dir.is_empty() {
-        compositor_runtime = if owned.socket_dir.len() <= 24 {
+        compositor_runtime = if !hyprland || owned.socket_dir.len() <= 24 {
             owned.socket_dir.clone()
         } else {
             "/run/hypr".to_string()
@@ -1067,10 +1088,13 @@ fn start_session(session_in: &Desktop, dry_run: bool, no_parent: bool, no_compos
     let _ = chmod(b"/tmp/xdg", 0o700);
     let mut env = base_env(session);
     // `base_env` only fills unset keys, and a PAM `pam_env` stack commonly
-    // supplies `LANG=C`.  A GTK/foot client refuses a non-UTF-8 locale, so the
-    // launcher pins UTF-8 for the whole session instead of inheriting C.
-    set_env(&mut env, "LANG", "C.UTF-8");
-    set_env(&mut env, "LC_ALL", "C.UTF-8");
+    // supplies `LANG=C`.  foot refuses a non-UTF-8 locale, so the Hyprland
+    // session pins UTF-8 instead of inheriting C; other sessions keep the
+    // historical C locale.
+    if session.per_user_runtime {
+        set_env(&mut env, "LANG", "C.UTF-8");
+        set_env(&mut env, "LC_ALL", "C.UTF-8");
+    }
     for pair in extra_env {
         if let Some(eq) = pair.find('=') {
             let key = &pair[..eq];
@@ -1290,15 +1314,17 @@ fn start_session(session_in: &Desktop, dry_run: bool, no_parent: bool, no_compos
         // freedesktop per-user directory for the clients.
         // "<dir>/hypr/<65-byte signature>/.socket.sock" must fit 108 bytes,
         // so the compositor directory is at most 24 characters.
-        let compositor_runtime = if session.socket_dir.len() <= 24 {
-            session.socket_dir.clone()
+        let compositor_runtime = if !hyprland || session.socket_dir.len() <= 24 {
+            session.runtime_dir.clone()
         } else {
             "/run/hypr".to_string()
         };
-        let _ = mkdir(compositor_runtime.as_bytes());
-        let _ = chmod(compositor_runtime.as_bytes(), 0o700);
+        if !compositor_runtime.is_empty() {
+            let _ = mkdir(compositor_runtime.as_bytes());
+            let _ = chmod(compositor_runtime.as_bytes(), 0o700);
+        }
         for e in cenv.iter_mut() {
-            if e.starts_with("XDG_RUNTIME_DIR=") {
+            if !compositor_runtime.is_empty() && e.starts_with("XDG_RUNTIME_DIR=") {
                 *e = {
                     let mut s = String::new();
                     s.push_str("XDG_RUNTIME_DIR=");

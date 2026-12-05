@@ -730,7 +730,7 @@ def main() -> int:
         # is not a pass condition; the DM line and the client map are.
         m = re.search(
             r"DM-SESSION-ENV id=hyprland session_id=\S+ type=wayland "
-            r"desktop=Hyprland runtime=/tmp/ferrum-dm-session wayland=\S+",
+            r"desktop=Hyprland runtime=/run/user/1000 wayland=\S+",
             text)
         if not m:
             fail("DM-SESSION-ENV did not carry the Wayland/Hyprland "
