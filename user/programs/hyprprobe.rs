@@ -121,6 +121,7 @@ fn field<'a>(line: &'a [u8], key: &str) -> Option<&'a [u8]> {
     let mut i = 0usize;
     while i + pat.len() + 2 <= line.len() {
         if &line[i..i + pat.len()] == pat
+            && (i == 0 || line[i - 1] == b'"' || line[i - 1] == b' ' || line[i - 1] == b'\t')
             && line[i + pat.len()] == b'"'
             && line[i + pat.len() + 1] == b':'
         {
@@ -181,42 +182,94 @@ impl<'a> Iterator for Lines<'a> {
     }
 }
 
-fn json_objects(runtime: &str, request: &str, per: &str, keys: &[&str], out: &mut [u8]) -> Result<(), &'static str> {
+/// Parse Hyprland's plain (non-JSON) reply.  Each object starts with a
+/// header line and continues with indented `key: value` lines; clients are
+/// separated by a blank line.  This format is much more stable than the JSON
+/// for a tiny no-allocator probe: there is no nesting to track.
+fn plain_objects(runtime: &str, request: &str, per: &str, keys: &[&str], out: &mut [u8]) -> Result<(), &'static str> {
     let n = ipc(runtime, request, out)?;
-    // Hyprland formats each JSON element as a multi-line object.  Collect a
-    // whole element (until its closing brace) and print one marker per
-    // element with every requested field, instead of one marker per line.
+    let buf = &out[..n];
     let mut fields: [Option<&[u8]>; 8] = [None; 8];
     let mut any = false;
-    for line in (Lines { buf: &out[..n], pos: 0 }) {
-        let mut saw_key = false;
-        for (i, k) in keys.iter().enumerate().take(fields.len()) {
-            if let Some(v) = field(line, k) {
-                fields[i] = Some(v);
-                saw_key = true;
+    let mut line_start = 0usize;
+    while line_start <= buf.len() {
+        let mut line_end = line_start;
+        while line_end < buf.len() && buf[line_end] != b'\n' {
+            line_end += 1;
+        }
+        let raw = &buf[line_start..line_end];
+        let line = trim(raw);
+        if line.is_empty() {
+            // A blank line terminates an object (Hyprland prints one between
+            // clients; the last one may end at EOF).
+            if any {
+                flush_object(per, keys, &fields);
+                any = false;
+                fields = [None; 8];
+            }
+            line_start = line_end + 1;
+            continue;
+        }
+        for (j, k) in keys.iter().enumerate().take(fields.len()) {
+            if fields[j].is_none() {
+                if let Some(v) = plain_field(line, k) {
+                    fields[j] = Some(v);
+                    any = true;
+                }
             }
         }
-        if saw_key {
-            any = true;
-        }
-        // The object's closing brace ends the element.  `j/activewindow`
-        // returns "{}" for no window, which is handled by `any` staying
-        // false.
-        // Hyprland separates elements with a trailing comma: the closing
-        // line is "}}," (client/workspace) or "}" (a single active window).
-        let trimmed = line.trim_ascii_end();
-        let closes = trimmed.ends_with(b"}") || trimmed.ends_with(b"},");
-        if closes && any {
-            emit(per);
-            for (i, k) in keys.iter().enumerate().take(fields.len()) {
-                kv(k, fields[i]);
-            }
-            print_byte(b'\n');
-            any = false;
-            fields = [None; 8];
-        }
+        // A `Window <addr> -> ...` header starts a new object for clients.
+        line_start = line_end + 1;
+    }
+    if any {
+        flush_object(per, keys, &fields);
     }
     Ok(())
+}
+
+fn trim(s: &[u8]) -> &[u8] {
+    let mut a = 0usize;
+    let mut b = s.len();
+    while a < b && (s[a] == b' ' || s[a] == b'\t' || s[a] == b'\r') {
+        a += 1;
+    }
+    while b > a && (s[b - 1] == b' ' || s[b - 1] == b'\t' || s[b - 1] == b'\r') {
+        b -= 1;
+    }
+    &s[a..b]
+}
+
+/// `key: value` at the start of a trimmed line.  The colon must follow the
+/// exact key, so `initialClass` cannot satisfy `class`.
+fn plain_field<'a>(line: &'a [u8], key: &str) -> Option<&'a [u8]> {
+    // Hyprland's plain workspace header is "workspace ID <n> (<name>) on
+    // monitor <m>:"; `id` is the numeric run after "workspace ID ".
+    if key == "id" {
+        let head = b"workspace ID ";
+        if line.len() > head.len() && &line[..head.len()] == head {
+            let mut end = head.len();
+            while end < line.len() && line[end].is_ascii_digit() {
+                end += 1;
+            }
+            if end > head.len() {
+                return Some(&line[head.len()..end]);
+            }
+        }
+        return None;
+    }
+    let pat = key.as_bytes();
+    if line.len() <= pat.len() + 1 || &line[..pat.len()] != pat || line[pat.len()] != b':' {
+        return None;
+    }
+    Some(trim(&line[pat.len() + 1..]))
+}
+
+fn flush_object(per: &str, keys: &[&str], fields: &[Option<&[u8]>; 8]) {
+    emit(per);
+    for (j, k) in keys.iter().enumerate().take(fields.len()) {
+        kv(k, fields[j]);
+    }
+    print_byte(b'\n');
 }
 
 fn print_byte(b: u8) {
@@ -246,60 +299,45 @@ fn run(runtime: &str, argv: *const *const u8, argc: usize, first: usize) -> i32 
         return 2;
     };
     let result: Result<(), &'static str> = match cmd {
-        b"monitors" => json_objects(runtime, "j/monitors", "MONITOR",
-                                    &["name", "width", "height", "scale"], &mut buf),
-        b"clients" => json_objects(runtime, "j/clients", "CLIENT",
-                                   &["class", "title", "floating", "mapped",
-                                     "focusHistoryID"], &mut buf),
-        b"workspaces" => json_objects(runtime, "j/workspaces", "WORKSPACE",
-                                      &["id", "name", "windows", "lastwindow"], &mut buf),
-        b"activeworkspace" => json_objects(runtime, "j/activeworkspace", "ACTIVEWS",
-                                           &["id", "name", "windows", "lastwindow"], &mut buf),
-        b"activewindow" => json_objects(runtime, "j/activewindow", "ACTIVEWINDOW",
-                                        &["class", "title", "floating", "mapped"], &mut buf),
+        b"monitors" => plain_objects(runtime, "monitors", "MONITOR",
+                                     &["Monitor", "width", "height", "scale"], &mut buf),
+        b"clients" => plain_objects(runtime, "clients", "CLIENT",
+                                    &["Window", "mapped", "at", "size", "workspace",
+                                      "floating", "class", "title", "focusHistoryID"], &mut buf),
+        b"workspaces" => plain_objects(runtime, "workspaces", "WORKSPACE",
+                                       &["id", "windows", "lastwindow"], &mut buf),
+        b"activeworkspace" => plain_objects(runtime, "activeworkspace", "ACTIVEWS",
+                                            &["id", "windows", "lastwindow"], &mut buf),
+        b"activewindow" => plain_objects(runtime, "activewindow", "ACTIVEWINDOW",
+                                         &["Window", "class", "title", "floating", "mapped"], &mut buf),
         b"layers" => {
-            match ipc(runtime, "j/layers", &mut buf) {
+            // Plain layers reply, one line per surface:
+            //   "\t\tLayer <addr>: xywh: x y w h, namespace: <ns>"
+            match ipc(runtime, "layers", &mut buf) {
                 Ok(n) => {
-                    // layers JSON is one object per surface spread over
-                    // several lines:
-                    //   "address": ..., "x": N, "y": N, "w": N, "h": N,
-                    //   "namespace": "..."
-                    // so carry the geometry forward until the namespace line
-                    // and print exactly one HYPRPROBE-LAYER per surface.
-                    let mut x: Option<&[u8]> = None;
-                    let mut y: Option<&[u8]> = None;
-                    let mut w: Option<&[u8]> = None;
-                    let mut h: Option<&[u8]> = None;
-                    let mut seen = 0usize;
                     for line in (Lines { buf: &buf[..n], pos: 0 }) {
-                        if let Some(v) = field(line, "x") {
-                            x = Some(v);
+                        let l = trim(line);
+                        let head = b"Layer ";
+                        if !l.starts_with(head) {
+                            continue;
                         }
-                        if let Some(v) = field(line, "y") {
-                            y = Some(v);
+                        // Geometry follows "xywh: ".
+                        let Some(geom_at) = l.windows(5).position(|w| w == b"xywh:") else {
+                            continue;
+                        };
+                        let rest = &l[geom_at + 5..];
+                        let Some(ns_at) = rest.windows(11).position(|w| w == b"namespace: ") else {
+                            continue;
+                        };
+                        let nums = trim(&rest[..ns_at]);
+                        let ns = trim(&rest[ns_at + 11..]);
+                        emit("LAYER");
+                        let mut it = nums.split(|&b| b == b' ').filter(|p| !p.is_empty());
+                        for k in ["x", "y", "w", "h"] {
+                            kv(k, it.next());
                         }
-                        if let Some(v) = field(line, "w") {
-                            w = Some(v);
-                        }
-                        if let Some(v) = field(line, "h") {
-                            h = Some(v);
-                        }
-                        if let Some(ns) = field(line, "namespace") {
-                            emit("LAYER");
-                            let level = [b'0' + (seen.min(9) as u8)];
-                            kv("level", Some(&level));
-                            kv("namespace", Some(ns));
-                            kv("x", x);
-                            kv("y", y);
-                            kv("w", w);
-                            kv("h", h);
-                            print_byte(b'\n');
-                            x = None;
-                            y = None;
-                            w = None;
-                            h = None;
-                            seen += 1;
-                        }
+                        kv("namespace", Some(ns));
+                        print_byte(b'\n');
                     }
                     Ok(())
                 }
