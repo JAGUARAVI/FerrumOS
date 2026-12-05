@@ -185,6 +185,19 @@ struct Live {
     nvidia: Option<gpu_core::nvidia::NvDevice>,
 }
 
+impl Live {
+    /// Convert a VRAM GPU address to the physical arena offset that backs it.
+    /// The VRAM arena is programmed at GPU address 0 but its bytes live at
+    /// the vendor's `VRAM_BASE` so driver state below it stays intact.
+    fn backing(&self, gpu_addr: u64) -> Option<usize> {
+        if self.amd.is_some() {
+            gpu_core::amd::vram_backing_offset(gpu_addr)
+        } else {
+            gpu_core::nvidia::vram_backing_offset(gpu_addr)
+        }
+    }
+}
+
 static LOCK: IrqSpinLock = IrqSpinLock::new();
 static PRESENT: AtomicBool = AtomicBool::new(false);
 /// Set once per MSI-X interrupt; the fence wait polls this counter instead of
@@ -456,13 +469,19 @@ fn bring_up_amd(dev: &PciDevice, id: &gpu_core::pci::AmdId) -> Result<Live, i32>
     // physically contiguous, so one identity-mapped aperture is correct.
     let gtt_base = arena_base;
     let gtt_span = (ARENA_BYTES / 2) as u64;
+    // The driver's allocator may advertise all reported VRAM, but every
+    // buffer it hands to the CPU or the scanout must be backed by the
+    // physically contiguous arena this kernel allocated.  Cap the usable
+    // portion at the arena size so a large GEM request fails cleanly instead
+    // of programming a GPU address with no RAM behind it.
+    let vram_usable = (ARENA_BYTES as u64).min(256 << 20);
     let (amdev, summary) = match gpu_core::amd::bring_up(
         &mut bus,
         &vbios,
         &refs,
         gtt_base,
         gtt_span,
-        None,
+        Some(vram_usable),
     ) {
         Ok(v) => v,
         Err(e) => {
@@ -583,7 +602,7 @@ fn bring_up_nvidia(dev: &PciDevice, id: &gpu_core::pci::NvId) -> Result<Live, i3
         id.family,
         gtt_base,
         gtt_span,
-        ARENA_BYTES as u64 / 2,
+        (ARENA_BYTES as u64 / 2).min(256 << 20),
         fw_refs,
         wpr2,
     ) {
@@ -2579,7 +2598,11 @@ pub unsafe fn dmabuf_read(id: u16, off: u64, out: &mut [u8]) -> i64 {
     let Some(live) = dev.take() else {
         return -19;
     };
-    let pa = live.arena_base + g.gpu_addr + off;
+    let Some(backing) = live.backing(g.gpu_addr) else {
+        *core::ptr::addr_of_mut!(LIVE) = Some(live);
+        return -22;
+    };
+    let pa = live.arena_base + backing as u64 + off;
     core::ptr::copy_nonoverlapping(pa as *const u8, out.as_mut_ptr(), out.len());
     *core::ptr::addr_of_mut!(LIVE) = Some(live);
     out.len() as i64
@@ -2597,7 +2620,11 @@ pub unsafe fn dmabuf_write(id: u16, off: u64, src: &[u8]) -> i64 {
     let Some(live) = dev.take() else {
         return -19;
     };
-    let pa = live.arena_base + g.gpu_addr + off;
+    let Some(backing) = live.backing(g.gpu_addr) else {
+        *core::ptr::addr_of_mut!(LIVE) = Some(live);
+        return -22;
+    };
+    let pa = live.arena_base + backing as u64 + off;
     core::ptr::copy_nonoverlapping(src.as_ptr(), pa as *mut u8, src.len());
     *core::ptr::addr_of_mut!(LIVE) = Some(live);
     src.len() as i64
@@ -2616,7 +2643,11 @@ pub unsafe fn mmap_dmabuf(pml4: u64, id: u16, va: u64, len: u64, off: u64, _writ
     let Some(live) = dev.take() else {
         return -19;
     };
-    let base = live.arena_base + g.gpu_addr + off;
+    let Some(backing) = live.backing(g.gpu_addr) else {
+        *core::ptr::addr_of_mut!(LIVE) = Some(live);
+        return -22;
+    };
+    let base = live.arena_base + backing as u64 + off;
     let pages = ((len + 0xfff) / 0x1000) as usize;
     let mut n = 0;
     while n < pages {
@@ -2825,7 +2856,13 @@ pub unsafe fn mmap(pml4: u64, va: u64, len: u64, off: u64, _writable: bool) -> i
         let Some(live) = dev.take() else {
             return -19;
         };
-        let base = live.arena_base + g.gpu_addr;
+        let Some(backing) = live.backing(g.gpu_addr) else {
+            unsafe {
+                *core::ptr::addr_of_mut!(LIVE) = Some(live);
+            }
+            return -22;
+        };
+        let base = live.arena_base + backing as u64;
         let pages = ((len + 4095) / 4096) as usize;
         for n in 0..pages {
             if !crate::vmm::map_page(
@@ -2862,7 +2899,13 @@ pub unsafe fn mmap(pml4: u64, va: u64, len: u64, off: u64, _writable: bool) -> i
     let Some(live) = dev.take() else {
         return -19;
     };
-    let base = live.arena_base + d.off as u64;
+    let Some(backing) = live.backing(d.off as u64) else {
+        unsafe {
+            *core::ptr::addr_of_mut!(LIVE) = Some(live);
+        }
+        return -22;
+    };
+    let base = live.arena_base + backing as u64;
     let pages = ((len + 4095) / 4096) as usize;
     let mut mapped = 0usize;
     while mapped < pages {

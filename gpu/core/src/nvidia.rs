@@ -37,21 +37,36 @@ use crate::vram::MemoryManager;
 use crate::{GpuError, GpuResult, PAGE};
 
 /// System-memory offsets inside the NVIDIA DMA arena.
+///
+/// The arena is partitioned, low to high:
+///
+/// | range | owner |
+/// | --- | --- |
+/// | `0x0000_0000..0x0008_0000` | GPFIFO, pushbuffer, channel instance, semaphore |
+/// | `0x0030_0000..0x0042_0000` | WPR2 image/parameter/queue windows |
+/// | `0x0042_0000..` | VRAM allocations (the driver's arena starts here) |
+///
+/// VRAM is addressed through its own allocator, but its backing bytes live
+/// in the same physical arena, so the two ranges must not overlap.  The
+/// constants below make that split explicit; `VRAM_BASE` is the arena
+/// offset the driver programs as GPU address 0.
 pub mod arena {
     pub const GPFIFO: usize = 0x0000_0000;
     pub const GPFIFO_BYTES: usize = 64 * 1024;
     pub const PUSHBUF: usize = 0x0001_0000;
     pub const PUSHBUF_BYTES: usize = 256 * 1024;
     pub const CHAN_INST: usize = 0x0005_0000;
+    pub const SEMAPHORE: usize = 0x0007_0000;
     /// WPR2 image area and parameter block inside the DMA arena.  The
     /// region the caller reserves is modelled by these arena windows; the
     /// real booter sees the physical addresses from `Wpr2Layout`.
     pub const WPR2_IMAGE: usize = 0x0030_0000;
     pub const WPR2_PARAMS: usize = 0x0040_0000;
     pub const WPR2_QUEUE: usize = 0x0041_0000;
-    pub const SEMAPHORE: usize = 0x0007_0000;
-    pub const SCANOUT: usize = 0x0040_0000;
+    /// First byte of the arena the VRAM allocator may back.
+    pub const VRAM_BASE: usize = 0x0042_0000;
     pub const ARENA_BYTES: usize = 0x0120_0000;
+    pub const VRAM_BYTES: usize = ARENA_BYTES - VRAM_BASE;
 }
 
 /// GSP boot outcome.  `Ready` means the GSP signalled ready through the
@@ -586,6 +601,18 @@ pub fn bring_up(
         wpr2,
     };
     Ok((dev, summary))
+}
+
+/// Physical arena offset backing a VRAM allocation at `gpu_addr`; see the
+/// AMD helper of the same name.  The NVIDIA arena partitions WPR2 above the
+/// FIFO state, so VRAM starts at `arena::VRAM_BASE`.
+pub fn vram_backing_offset(gpu_addr: u64) -> Option<usize> {
+    let off = (arena::VRAM_BASE as u64).checked_add(gpu_addr)?;
+    if off < arena::ARENA_BYTES as u64 {
+        Some(off as usize)
+    } else {
+        None
+    }
 }
 
 /// Submit a GPFIFO batch: write a pushbuffer with one method that releases

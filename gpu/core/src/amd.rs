@@ -219,9 +219,13 @@ pub mod arena {
     pub const SMU_SCRATCH: usize = 0x0023_4000;
     /// EDID scratch.
     pub const EDID_BUF: usize = 0x0023_5000;
-    /// Display/scanout source pages start here.
-    pub const SCANOUT: usize = 0x0040_0000;
+    /// First byte the VRAM allocator may hand out.  Everything below is the
+    /// driver's own fixed state (PSP directory, rings, fences, page tables,
+    /// SMU/EDID scratch), so the VRAM arena's backing must start here or a
+    /// scanout surface would overwrite a ring.
+    pub const VRAM_BASE: usize = 0x0040_0000;
     pub const ARENA_BYTES: usize = 0x0120_0000; // 18 MiB
+    pub const VRAM_BYTES: usize = ARENA_BYTES - VRAM_BASE;
 }
 
 /// Result of a full bring-up, used by the kernel to describe the device.
@@ -988,6 +992,20 @@ pub fn bring_up(
         modes,
     };
     Ok((dev, summary))
+}
+
+/// Physical arena offset backing a VRAM allocation at `gpu_addr`.
+///
+/// The driver programs GPU address 0 at the start of the VRAM arena, and the
+/// kernel places that arena at `arena::VRAM_BASE` inside its contiguous DMA
+/// memory so the fixed driver state below it is not overwritten.
+pub fn vram_backing_offset(gpu_addr: u64) -> Option<usize> {
+    let off = (arena::VRAM_BASE as u64).checked_add(gpu_addr)?;
+    if off < arena::ARENA_BYTES as u64 {
+        Some(off as usize)
+    } else {
+        None
+    }
 }
 
 /// Submit a fence batch through the live GFX ring and wait for completion.

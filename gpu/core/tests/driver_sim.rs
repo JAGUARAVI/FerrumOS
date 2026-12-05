@@ -106,13 +106,15 @@ fn amd_sdma_copy_moves_bytes_and_fences() {
     let parts = amd_fw_parts();
     let refs: Vec<(u32, &[u8])> = parts.iter().map(|(t, b)| (*t, b.as_slice())).collect();
     let (mut dev, _) = amd::bring_up(bus.as_mut(), &vbios, &refs, 0x2_0000_0000, 0x4000_0000, None).unwrap();
-    let src = aarena::SCANOUT as u64;
-    let dst = aarena::SCANOUT as u64 + 0x10000;
+    // Use the arena's real VRAM region, which sits above the driver's fixed
+    // rings/page tables.
+    let src = aarena::VRAM_BASE as u64;
+    let dst = aarena::VRAM_BASE as u64 + 0x10000;
     let mut seed = vec![0u8; 4096];
     for (i, b) in seed.iter_mut().enumerate() {
         *b = (i & 0xff) as u8;
     }
-    bus.mem_mut().unwrap().write(aarena::SCANOUT, &seed);
+    bus.mem_mut().unwrap().write(aarena::VRAM_BASE, &seed);
     let s = amd::submit_sdma(&mut dev, bus.as_mut(), src, dst, 4096).expect("sdma fence retires");
     assert_eq!(s, 1);
     assert!(bus.has_event("sdma:copy"));
@@ -412,4 +414,55 @@ fn kms_atomic_rejects_plane_on_wrong_crtc() {
     };
     let conn = gpu_core::kms::ConnectorState { connector: 3, crtc: 1 };
     assert!(gpu_core::kms::validate(&t, &[crtc], &[plane], &[conn]).is_err());
+}
+
+// ---- Arena partition invariants ------------------------------------------
+//
+// The driver's fixed state (rings, PSP directory, page tables, WPR2) and the
+// VRAM allocator share one contiguous DMA arena.  If their ranges overlap, a
+// scanout buffer silently overwrites a ring.  These assertions pin the split.
+
+#[test]
+fn amd_arena_state_precedes_vram() {
+    let a = gpu_core::amd::arena::ARENA_BYTES;
+    let v = gpu_core::amd::arena::VRAM_BASE;
+    assert!(v < a);
+    // Every fixed structure must end before VRAM starts.
+    for (name, end) in [
+        // The firmware staging window is PSP_DIR..PSP_CLOBBER; the loader
+        // rejects a blob that would cross it.
+        ("PSP dir", gpu_core::amd::arena::PSP_CLOBBER),
+        ("GFX ring", gpu_core::amd::arena::GFX_RING + gpu_core::amd::arena::GFX_RING_BYTES),
+        ("SDMA ring", gpu_core::amd::arena::SDMA_RING + gpu_core::amd::arena::SDMA_RING_BYTES),
+        ("fence slots", gpu_core::amd::arena::FENCE_BASE + 0x1000),
+        ("page table", gpu_core::amd::arena::PAGE_TABLE + 0x1000),
+        ("EDID", gpu_core::amd::arena::EDID_BUF + 0x1000),
+    ] {
+        assert!(end <= v, "{name} ends at {end:#x}, past VRAM base {v:#x}");
+    }
+    assert_eq!(
+        gpu_core::amd::vram_backing_offset(0),
+        Some(gpu_core::amd::arena::VRAM_BASE)
+    );
+    assert_eq!(gpu_core::amd::vram_backing_offset(u64::MAX), None);
+}
+
+#[test]
+fn nvidia_arena_state_precedes_vram() {
+    use gpu_core::nvidia::arena;
+    assert!(arena::VRAM_BASE < arena::ARENA_BYTES);
+    for (name, end) in [
+        ("GPFIFO", arena::GPFIFO + arena::GPFIFO_BYTES),
+        ("pushbuffer", arena::PUSHBUF + arena::PUSHBUF_BYTES),
+        ("channel instance", arena::CHAN_INST + 0x1000),
+        ("semaphore", arena::SEMAPHORE + 0x1000),
+        ("WPR2 queue", arena::WPR2_QUEUE + 0x1000),
+    ] {
+        assert!(end <= arena::VRAM_BASE, "{name} ends at {end:#x}");
+    }
+    assert_eq!(
+        gpu_core::nvidia::vram_backing_offset(0),
+        Some(arena::VRAM_BASE)
+    );
+    assert_eq!(gpu_core::nvidia::vram_backing_offset(u64::MAX), None);
 }

@@ -33,7 +33,7 @@ use crate::regs_nv as n;
 /// buffers, the fence slots, the WPR2 window and the first scanout pages, so
 /// 4 MiB is enough and keeps an in-kernel selftest affordable on a small
 /// heap.  `mem.len()` still bounds every access the simulator honours.
-pub const SIM_MEM_BYTES: usize = 0x0050_0000;
+pub const SIM_MEM_BYTES: usize = 0x0060_0000;
 
 /// Backing system memory for the simulator: a flat byte arena.
 pub struct FlatMem {
