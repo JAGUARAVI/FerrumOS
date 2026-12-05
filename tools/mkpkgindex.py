@@ -389,6 +389,9 @@ def build(args) -> int:
         bad = [p["filename"] for p in packages if p["arch"] != args.arch]
         if bad:
             raise IndexError_(f"packages do not match --arch {args.arch}: {', '.join(bad)}")
+    if args.no_files:
+        for p in packages:
+            p.pop("files", None)
     index = {
         "index_version": INDEX_VERSION,
         "signed": False,
@@ -437,6 +440,11 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--generated", help="index timestamp (default $SOURCE_DATE_EPOCH or epoch)")
     ap.add_argument("--strict", action="store_true", help="fail on missing deps/cross-package conflicts")
     ap.add_argument("--require-canonical", action="store_true")
+    ap.add_argument("--no-files", action="store_true",
+                    help="omit the per-file 'files' records from index.json; "
+                         "the guest pkg reader skips that field and reads the "
+                         ".fpkg/sidecar directly, so a large package keeps the "
+                         "index inside the reader's 1 MiB bound")
     ap.add_argument("--sign-key", help="not implemented; always rejected")
     ap.add_argument("--self-check", action="store_true")
     args = ap.parse_args(argv)

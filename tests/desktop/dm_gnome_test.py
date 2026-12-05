@@ -164,6 +164,36 @@ def index_package_names() -> set[str]:
             if isinstance(p, dict) and p.get("name")}
 
 
+# The guest pkg reader accepts index.json up to 1 MiB (MAX_INDEX_BYTES in
+# user/programs/pkg_impl/repo.rs) and skips its per-file records.  A large
+# package (the GNOME closure has 3500+ files) makes a per-file index exceed
+# that bound, so the repository index must be metadata-only.
+GUEST_INDEX_MAX = 1024 * 1024
+
+
+def index_is_usable() -> bool:
+    path = os.path.join(PACKAGES, "index.json")
+    try:
+        if os.path.getsize(path) > GUEST_INDEX_MAX:
+            return False
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return False
+    return "ferrum-gnome" in {p.get("name") for p in data.get("packages", [])
+                              if isinstance(p, dict)}
+
+
+def reindex_packages() -> None:
+    out("  reindex the .fpkg repository (metadata-only, guest 1 MiB bound)")
+    run([sys.executable, os.path.join(ROOT, "tools/mkpkgindex.py"),
+         "--no-files", "--dir", PACKAGES,
+         "--out", os.path.join(PACKAGES, "index.json"),
+         "--repo-name", "ferrum-de", "--channel", "alpha",
+         "--base", "ferrum-0.1.1", "--generated", "2026-11-28T00:00:00Z",
+         "--strict", "--require-canonical"], timeout=3600)
+
+
 def packages_ready() -> bool:
     required = [
         "ferrum-session-0.1.1-x86_64.fpkg",
@@ -173,23 +203,43 @@ def packages_ready() -> bool:
     ]
     if not all(os.path.exists(os.path.join(PACKAGES, n)) for n in required):
         return False
-    if "ferrum-gnome" not in index_package_names():
-        return False
-    # The GNOME package must carry the current descriptor and launcher.  A
-    # stale package would silently test yesterday's payload.
-    sources = [
+    if not index_is_usable():
+        out("  repository index is missing, oversized for the guest reader, "
+            "or does not advertise ferrum-gnome")
+        reindex_packages()
+        if not index_is_usable():
+            return False
+    # The GNOME payload is the file whose content the GNOME stage defines; the
+    # `ferrum-session`/`ferrum-de-runtime-*` packages carry different payloads
+    # (session binaries, the flat libc/GTK/Mesa closure) and only need to exist
+    # for the repository to be installable.  Gating them on every GNOME source
+    # edit would rebuild ~280 MiB of packages for no byte change, so compare
+    # each payload against only the sources that produce it.
+    gnome_sources = [
         os.path.join(ROOT, "tests/desktop/gnome_launch.c"),
+        os.path.join(ROOT, "tests/desktop/gnome_app.c"),
+        os.path.join(ROOT, "tests/desktop/gnome_desktop.js"),
         os.path.join(ROOT, "tests/desktop/gnome_pkg.py"),
         os.path.join(ROOT, "tests/desktop/gnome_stage.py"),
         os.path.join(ROOT, "system/sessions/wayland-sessions/gnome.desktop"),
-        os.path.join(ROOT, "tests/desktop/de_packages.py"),
-        SESSION,
     ]
-    src_mtime = max(os.path.getmtime(p) for p in sources if os.path.exists(p))
-    for name in required:
-        if os.path.getmtime(os.path.join(PACKAGES, name)) < src_mtime:
-            out(f"  package {name} is older than the session sources")
-            return False
+    src_mtime = max(os.path.getmtime(p) for p in gnome_sources
+                    if os.path.exists(p))
+    name = "ferrum-gnome-46.2-x86_64.fpkg"
+    if os.path.getmtime(os.path.join(PACKAGES, name)) < src_mtime:
+        out(f"  package {name} is older than the GNOME stage sources")
+        return False
+    # The session payload changes when its own Rust source or the launcher
+    # changes, not when the GNOME stage does.
+    session_sources = [SESSION,
+                       os.path.join(ROOT, "tests/desktop/de_packages.py")]
+    session_mtime = max(os.path.getmtime(p) for p in session_sources
+                        if os.path.exists(p))
+    if os.path.getmtime(
+            os.path.join(PACKAGES, "ferrum-session-0.1.1-x86_64.fpkg")
+    ) < session_mtime:
+        out("  ferrum-session package is older than the session launcher")
+        return False
     return True
 
 
@@ -502,9 +552,39 @@ def wait_diff(s, before, sw: int, sh: int,
     return last
 
 
+def pkg_command(s, line: str, timeout: float,
+                want: tuple[bytes, ...]) -> bytes:
+    """Run one guest `pkg` command and wait for its own reply.
+
+    The kernel prints its prompt when it dispatches `run`, before the child
+    has finished, so the prompt is not a completion signal.  Under TCG a
+    command that hashes `index.json` or a 280 MiB package can also outlive a
+    fixed sleep; poll the serial for the reply and retry once on a timeout
+    (the command is idempotent: `repo add` reports added/updated, `install`
+    reports installed/already installed)."""
+    last = b""
+    for attempt in range(2):
+        start = len(all_text(s))
+        s.serial.send(line)
+        end = time.time() + timeout
+        while time.time() < end:
+            text = all_text(s)[start:]
+            if any(m in text for m in want):
+                return text
+            if b"pkg: " in text and (b"error" in text or b"FAIL" in text):
+                last = text
+                break
+            time.sleep(0.5)
+        last = all_text(s)[start:]
+        if attempt == 0:
+            out("  pkg command still running; waiting for its reply")
+    return last
+
+
 def install_packages(s) -> None:
     out("== pkg repo add ferrum-de /disk/var/lib/pkg/repo")
-    r = cmd(s, "run /disk/bin/pkg repo add ferrum-de /disk/var/lib/pkg/repo", 300)
+    r = pkg_command(s, "run /disk/bin/pkg repo add ferrum-de /disk/var/lib/pkg/repo",
+                    900, (b"pkg: repo added", b"pkg: repo updated"))
     if b"pkg: repo added" not in r and b"pkg: repo updated" not in r:
         fail("pkg repo add did not register the local repository:\n"
              + r.decode(errors="replace")[-5000:])
@@ -514,9 +594,12 @@ def install_packages(s) -> None:
             ("ferrum-de-runtime-2", 5400)]
     for name, timeout in plan:
         out(f"== pkg install {name}")
-        r = cmd(s, f"run /disk/bin/pkg install {name}", timeout)
+        r = pkg_command(s, f"run /disk/bin/pkg install {name}", timeout,
+                        (f"pkg: installed {name}".encode(),
+                         f"pkg: {name} is already installed".encode()))
         text = r.decode(errors="replace")
-        if f"pkg: installed {name}" not in text:
+        if f"pkg: installed {name}" not in text and \
+                f"is already installed" not in text:
             fail(f"in-guest install of {name} did not complete:\n"
                  + text[-12000:])
         out(f"  PASS {name} installed in the guest")
@@ -553,9 +636,12 @@ def install_packages(s) -> None:
         f"fnv={want_fnv:016x})")
 
     out("== pkg install ferrum-gnome")
-    r = cmd(s, "run /disk/bin/pkg install ferrum-gnome", 10800)
+    r = pkg_command(s, "run /disk/bin/pkg install ferrum-gnome", 12000,
+                    (b"pkg: installed ferrum-gnome",
+                     b"ferrum-gnome is already installed"))
     text = r.decode(errors="replace")
-    if "pkg: installed ferrum-gnome" not in text:
+    if "pkg: installed ferrum-gnome" not in text and \
+            "already installed" not in text:
         fail("in-guest install of ferrum-gnome did not complete:\n"
              + text[-12000:])
     out("  PASS ferrum-gnome installed in the guest")
