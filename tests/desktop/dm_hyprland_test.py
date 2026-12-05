@@ -1311,6 +1311,10 @@ def main() -> int:
         return 0
     except Exception as exc:  # noqa: BLE001
         out(f"DM-HYPRLAND: FAIL {exc}")
+        # A bare OSError here is usually a socket race during a QEMU restart;
+        # keep the traceback so it is not mistaken for a session defect.
+        import traceback
+        out(traceback.format_exc().rstrip())
         if s is not None:
             try:
                 tail = bytes(s.serial.all).decode("utf-8", "replace")
