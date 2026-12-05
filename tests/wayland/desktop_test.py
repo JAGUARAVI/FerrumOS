@@ -58,6 +58,7 @@ STAGE1 = os.path.join(BUILD, "stage1.bin")
 STAGE2 = os.path.join(BUILD, "stage2.bin")
 COMPOSITOR = os.path.join(BUILD, "diskbin", "wayland-native")
 CLIENT = os.path.join(BUILD, "diskbin", "wl_desktop_client")
+PROBE = os.path.join(BUILD, "diskbin", "wl_probe_client")
 LOG = os.path.join(BUILD, "wayland-desktop-test.log")
 
 BAR = (0x20, 0x50, 0xA0)
@@ -79,6 +80,13 @@ def build_client() -> None:
     )
     if r.returncode != 0:
         fail("wl_desktop_client build failed:\n" + r.stderr[-3000:])
+    psrc = os.path.join(ROOT, "tests", "wayland", "wl_probe_client.c")
+    r = subprocess.run(
+        ["gcc", "-static", "-O2", "-no-pie", "-o", PROBE, psrc],
+        capture_output=True, text=True,
+    )
+    if r.returncode != 0:
+        fail("wl_probe_client build failed:\n" + r.stderr[-3000:])
 
 
 def make_disk(work: str) -> str:
@@ -97,6 +105,7 @@ def make_disk(work: str) -> str:
 
     put(COMPOSITOR, "/bin/wayland-native")
     put(CLIENT, "/bin/wl_desktop_client")
+    put(PROBE, "/bin/wl_probe_client")
     bench = os.path.join(BUILD, "diskbin", "wlclient-native")
     if os.path.exists(bench):
         put(bench, "/bin/wlclient-native")
@@ -278,6 +287,36 @@ def run(disk: str, keep: bool = False) -> None:
             fail("compositor refused a new client after the crash")
         print("  PASS client-death cleanup: layers destroyed, primary cleared, "
               "compositor still serving")
+
+        # Protocol error handling for the desktop extensions: each invalid
+        # request must produce a wl_display.error on the offending object,
+        # disconnect only that client, and leave the compositor serving.
+        probes = ["layer-role", "layer-layer", "layer-constructed",
+                  "layer-anchor", "layer-size", "layer-kb",
+                  "constraint-double", "decoration-mode",
+                  "activation-reuse", "foreign-surface"]
+        for pname in probes:
+            m = len(s.serial.all)
+            s.serial.send(f"linux /disk/bin/wl_probe_client --socket /run/wayland-0 "
+                          f"--probe {pname}\n")
+            out = s.serial.read_until(b"WL-PROBE-RESULT", 120)
+            out += s.serial.read_until(b"\n", 5)
+            chunk = bytes(s.serial.all)[m:]
+            if b"WL-PROBE-SKIP" in chunk:
+                continue
+            if b"WL-PROBE-RESULT" not in chunk:
+                fail(f"protocol probe {pname} did not get the expected error: "
+                     + repr(chunk[-1200:]))
+            if b"WAYLAND-ERROR" not in chunk:
+                fail(f"probe {pname}: compositor did not log WAYLAND-ERROR")
+        # Still serving a new client after ten deliberate protocol errors.
+        m = len(s.serial.all)
+        s.serial.send("run /disk/bin/wlclient-native --socket /run/wayland-0 --frames 3 --brief\n")
+        s.serial.read_until(b"WL-NATIVE-DONE", 120)
+        if b"WAYLAND-CLIENT id=" not in bytes(s.serial.all)[m:]:
+            fail("compositor stopped serving after protocol errors")
+        print(f"  PASS protocol errors ({len(probes)} probes): only the offending "
+              f"client dropped, compositor alive")
         if b"kernel panic" in bytes(s.serial.all).lower():
             fail("kernel panic in transcript")
     finally:

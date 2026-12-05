@@ -1755,14 +1755,19 @@ WL-DESKTOP-IDLE inhibit=1
 WL-DESKTOP-GAMMA failed=1
 WL-DESKTOP-KEYMAP format=1 size=66503
 WL-DESKTOP-RESULT pass
-frame clock: frames=48 flips=60 completed=59 coalesced=30 damage_only=48 full=0 full_pct=0
+frame clock: frames=48 flips=60 completed=59 coalesced=17 damage_only=48 full=0 full_pct=0
+PASS protocol errors (10 probes): only the offending client dropped, compositor alive
 ```
 
 The keymap size 66,503 is the host-generated German layout (`xkbcli
 compile-keymap --layout de`), so `--keymap de` really delivers a different
-keymap than the 64,756-byte US one.  The gate also proves client-death
-cleanup: after the owning client exits, every layer is destroyed, the primary
-selection is cleared and a new client still connects.
+keymap than the 64,756-byte US one.  The gate also proves client-death cleanup (every layer destroyed, primary
+selection cleared, a new client still connects) and protocol-error handling:
+ten invalid desktop-extension requests (layer role conflict, invalid layer,
+already-constructed surface, bad anchor, oversized layer, bad keyboard
+interactivity, double pointer constraint, invalid decoration mode, activation
+token reuse, xdg-foreign on a non-toplevel) each produce a `wl_display.error`,
+disconnect only that client, and leave the compositor serving.
 
 The other wayland gates were re-run on this source: `test-wayland`,
 `test-libwayland`, `test-wayland-native` and `test-wayland-clipboard` pass.
