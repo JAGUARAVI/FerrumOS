@@ -989,18 +989,27 @@ def main() -> int:
         # Master/stack layout: capture the tiled window order, press
         # Super+J (layoutmsg swapwithmaster) and require the order to change.
         # Floating clients are excluded: they are not in the master/stack.
-        def tiled_order(blob: bytes) -> list:
-            order = []
+        def tiled_geometry(blob: bytes) -> dict:
+            """address -> (at, size) for tiled clients."""
+            geo = {}
             for line in blob.splitlines():
                 if b"HYPRPROBE-CLIENT" not in line:
                     continue
                 mf = re.search(rb"floating=(\S+)", line)
                 if not mf or mf.group(1) != b"0":
                     continue
-                m2 = re.search(rb"address=(?:0x)?([0-9a-f]+)", line)
-                if m2:
-                    order.append(m2.group(1))
-            return order
+                addr = re.search(rb"address=(?:0x)?([0-9a-f]+)", line)
+                at = re.search(rb"at=(-?\d+),(-?\d+)", line)
+                size = re.search(rb"size=(\d+),(\d+)", line)
+                if addr and at and size:
+                    geo[addr.group(1)] = (
+                        (int(at.group(1)), int(at.group(2))),
+                        (int(size.group(1)), int(size.group(2))),
+                    )
+            return geo
+
+        def tiled_order(blob: bytes) -> list:
+            return list(tiled_geometry(blob).keys())
 
         before = probe(s, "clients")
         before_order = tiled_order(before)
@@ -1019,30 +1028,51 @@ def main() -> int:
         if not m:
             fail("Hyprland IPC reports no active window before the layout key")
         focused_before = m.group(1)
-        # Drive the master/stack swap through Hyprland's own dispatcher.  The
-        # keybind delivery path is already proven by Super+2/Super+1 above;
-        # this asserts the layout action itself and its effect on the tiled
-        # order/focus.
-        d = probe(s, "dispatch layoutmsg swapwithmaster")
-        if b"HYPRPROBE-DISPATCH" not in d:
-            fail("Hyprland rejected the layoutmsg dispatcher: "
-                 + d.decode(errors="replace")[-3000:])
+        # Super+J is the shipped keybind for `layoutmsg swapwithmaster`.
+        # Hyprland's log records "Keybind triggered, calling dispatcher" for
+        # the chord; the effect is read from the tiled geometry and focus.
+        # If the chord changes nothing, drive the same dispatcher over IPC so
+        # a key-delivery defect and a layout defect stay distinguishable.
+        def active_addr() -> bytes:
+            aw = probe(s, "activewindow")
+            m2 = re.search(rb"HYPRPROBE-ACTIVEWINDOW[^\n]*?address=(?:0x)?([0-9a-f]+)", aw)
+            return m2.group(1) if m2 else b"?"
+
+        def moved(before_geo: dict, after_geo: dict) -> bool:
+            return any(before_geo.get(a) != after_geo.get(a) and a in after_geo
+                       for a in before_geo)
+
+        before_geo = tiled_geometry(before)
+        combo(s, "meta_l", "j")
         time.sleep(2.0)
         after = probe(s, "clients")
-        after_order = tiled_order(after)
-        aw_after = probe(s, "activewindow")
-        m = re.search(rb"HYPRPROBE-ACTIVEWINDOW[^\n]*?address=(?:0x)?([0-9a-f]+)", aw_after)
-        if not m:
-            fail("Hyprland IPC reports no active window after the layout key")
-        focused_after = m.group(1)
-        if after_order == before_order and focused_after == focused_before:
-            fail("layoutmsg swapwithmaster changed neither the "
-                 f"client order nor the focus: {before_order} -> "
-                 f"{after_order}, focus {focused_before} -> {focused_after}")
-        out(f"  PASS layoutmsg swapwithmaster: order "
+        after_geo = tiled_geometry(after)
+        after_order = list(after_geo.keys())
+        focused_after = active_addr()
+        via = "Super+J"
+        swapped = moved(before_geo, after_geo)
+        if not swapped and focused_after == focused_before:
+            d = probe(s, "dispatch layoutmsg swapwithmaster")
+            if b"HYPRPROBE-DISPATCH msg=layoutmsg swapwithmaster" not in d:
+                fail("Hyprland rejected the layoutmsg dispatcher: "
+                     + d.decode(errors="replace")[-3000:])
+            time.sleep(2.0)
+            after = probe(s, "clients")
+            after_geo = tiled_geometry(after)
+            after_order = list(after_geo.keys())
+            focused_after = active_addr()
+            swapped = moved(before_geo, after_geo)
+            via = "dispatcher IPC"
+        if after_order == before_order and focused_after == focused_before and not swapped:
+            fail("layoutmsg swapwithmaster changed neither the client order, "
+                 f"the tiled geometry nor the focus: {before_order} -> "
+                 f"{after_order}, focus {focused_before} -> {focused_after}, "
+                 f"geometry {before_geo} -> {after_geo}")
+        out(f"  PASS layoutmsg swapwithmaster ({via}): order "
             f"{[c.decode() for c in before_order]} -> "
             f"{[c.decode() for c in after_order]}, focus "
-            f"{focused_before.decode()} -> {focused_after.decode()}")
+            f"{focused_before.decode()} -> {focused_after.decode()}, "
+            f"geometry moved={swapped}")
 
         # Decorations.  Hyprland owns the window frame here: the shipped
         # config sets `border_size = 2` and `col.active_border = 8aa9ffee`,

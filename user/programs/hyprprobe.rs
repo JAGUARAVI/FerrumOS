@@ -439,11 +439,27 @@ fn run(runtime: &str, argv: *const *const u8, argc: usize, first: usize) -> i32 
             }
         }
         b"dispatch" => {
-            let Some(msg) = (unsafe { argv_get(argc, argv, first + 1) }) else {
+            // The shell splits the message into words; join every remaining
+            // argument so "dispatch layoutmsg swapwithmaster" reaches
+            // Hyprland as one dispatcher line.
+            let mut msg = [0u8; 256];
+            let mut mn = 0usize;
+            let mut i = first + 1;
+            while let Some(part) = (unsafe { argv_get(argc, argv, i) }) {
+                if mn > 0 && mn < msg.len() {
+                    msg[mn] = b' ';
+                    mn += 1;
+                }
+                let n = part.len().min(msg.len() - mn);
+                msg[mn..mn + n].copy_from_slice(&part[..n]);
+                mn += n;
+                i += 1;
+            }
+            if mn == 0 {
                 write_all(1, b"HYPRPROBE-FAIL reason=usage\n");
                 return 2;
-            };
-            dispatch(runtime, text(msg), &mut buf)
+            }
+            dispatch(runtime, text(&msg[..mn]), &mut buf)
         }
         b"raw" => {
             let Some(req) = (unsafe { argv_get(argc, argv, first + 1) }) else {
