@@ -430,18 +430,21 @@ index bd8fb5b..f8e8549 100644
      }
  
      return true;
-@@ -328,6 +402,16 @@ void Aquamarine::CWaylandBackend::initShell() {
+@@ -328,6 +402,19 @@ void Aquamarine::CWaylandBackend::initShell() {
  }
  
  bool Aquamarine::CWaylandBackend::initDmabuf() {
-+    // A v3 server has no dmabuf_feedback object: get_default_feedback is a
-+    // v4 request and a v3 compositor must reject it as a protocol error.
-+    // The FerrumOS native compositor advertises v3 (format/modifier events),
-+    // so a v4 feedback request would abort the nested session at start.
-+    // Only ask for feedback when the bound interface really is v4.
++    // This client path discovers dma-buf formats only through the v4
++    // dmabuf_feedback object.  A v3 server exposes the same information as
++    // plain format/modifier events, which this Aquamarine version does not
++    // listen for, and a v4 get_default_feedback request against a v3 server
++    // is a protocol error (the compositor kills the connection and Hyprland
++    // aborts in CBackend::create()).  The FerrumOS native compositor
++    // advertises v3, so report the interface as unusable and let start()
++    // select the wl_shm allocator.
 +    if (waylandState.dmabuf->version() < 4) {
-+        backend->log(AQ_LOG_DEBUG, std::format("zwp_linux_dmabuf_v1: server is v{}, no dmabuf_feedback", waylandState.dmabuf->version()));
-+        return true;
++        backend->log(AQ_LOG_WARNING, std::format("zwp_linux_dmabuf_v1: server is v{}, dmabuf_feedback unavailable; using wl_shm", waylandState.dmabuf->version()));
++        return false;
 +    }
 +
      waylandState.dmabufFeedback = makeShared<CCZwpLinuxDmabufFeedbackV1>(waylandState.dmabuf->sendGetDefaultFeedback());

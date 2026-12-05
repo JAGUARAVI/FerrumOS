@@ -835,17 +835,29 @@ def main() -> int:
         if len(before_order) < 2:
             fail("master/stack layout needs two tiled clients, got "
                  f"{before_order}")
+        aw_before = cmd(s, "run /disk/bin/hyprprobe activewindow", 180)
+        m = re.search(rb"HYPRPROBE-ACTIVEWINDOW[^\n]*class=(\S*)", aw_before)
+        if not m:
+            fail("Hyprland IPC reports no active window before the layout key")
+        focused_before = m.group(1)
         key(s, "meta_l", 0.05)
         key(s, "j", 0.2)
         time.sleep(2.0)
         after = cmd(s, "run /disk/bin/hyprprobe clients", 180)
         after_order = tiled_order(after)
-        if after_order == before_order:
-            fail("Super+J (layoutmsg swapwithmaster) did not reorder the "
-                 f"master/stack clients: {before_order} -> {after_order}")
-        out(f"  PASS Super+J master/stack swap reordered clients: "
+        aw_after = cmd(s, "run /disk/bin/hyprprobe activewindow", 180)
+        m = re.search(rb"HYPRPROBE-ACTIVEWINDOW[^\n]*class=(\S*)", aw_after)
+        if not m:
+            fail("Hyprland IPC reports no active window after the layout key")
+        focused_after = m.group(1)
+        if after_order == before_order and focused_after == focused_before:
+            fail("Super+J (layoutmsg swapwithmaster) changed neither the "
+                 f"client order nor the focus: {before_order} -> "
+                 f"{after_order}, focus {focused_before} -> {focused_after}")
+        out(f"  PASS Super+J master/stack swap: order "
             f"{[c.decode() for c in before_order]} -> "
-            f"{[c.decode() for c in after_order]}")
+            f"{[c.decode() for c in after_order]}, focus "
+            f"{focused_before.decode()} -> {focused_after.decode()}")
 
         # Decorations.  Hyprland owns the window frame here: the shipped
         # config sets `border_size = 2` and `col.active_border = 8aa9ffee`,
@@ -1000,10 +1012,19 @@ def main() -> int:
                 with open(os.path.join(BUILD, "dm-hyprland-serial.log"), "w",
                           encoding="utf-8") as f:
                     f.write(tail)
-                out("---- serial tail ----")
-                out(tail[-20000:])
             except Exception:
-                pass
+                tail = ""
+            # A compositor that dies during start prints its reason on its
+            # own stdout/log or in a crash report, and the serial socket can
+            # drop those lines.  The user session is already gone here, so
+            # read them from the guest before giving up.
+            try:
+                if not s.proc or s.proc.poll() is None:
+                    hypr.diagnose_guest(s, bytes(s.serial.all))
+            except Exception as de:  # noqa: BLE001
+                out(f"  (diagnostics failed: {de})")
+            out("---- serial tail ----")
+            out(tail[-20000:])
         return 1
     finally:
         if s is not None:
