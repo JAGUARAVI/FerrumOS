@@ -548,6 +548,53 @@ def test_v2_builder(report: Report):
         report.expect(formats.get("v2demo") == "fpkg-v2"
                       and formats.get("mixv1") == "fpkg-v1",
                       "index preserves per-package formats", str(formats))
+        # v2's payload total must carry the whole in-guest toolchain
+        # (1,175,632,108 payload bytes) while v1 keeps its documented 2 GiB
+        # total.  The builder rejects a tree whose declared size exceeds the
+        # cap *before* reading payload bytes, so a sparse tree proves the
+        # bound without a multi-GiB write.
+        root3 = os.path.join(work, "v2-total-root")
+        os.makedirs(os.path.join(root3, "lib"), exist_ok=True)
+        for i in range(9):
+            with open(os.path.join(root3, "lib", f"part{i}.bin"), "wb") as f:
+                f.truncate(240 * 1024 * 1024)  # 2.1 GiB declared total
+        manifest3 = os.path.join(work, "v2-total.json")
+        write_manifest(manifest3, base_meta(name="v2total"))
+        out3 = os.path.join(work, "v2total-1.0.0-x86_64.fpkg")
+        text = run([MKPKG, "--root", root3, "--manifest", manifest3,
+                    "--out", out3, "--format", "2"], expect=1)
+        report.contains(text, "v2 total limit",
+                        "v2 rejects a payload over its 2 GiB total")
+        # A real 300 MiB entry exceeds the v1 256 MiB per-entry cap and is
+        # accepted by v2 (the Rust LLVM DSO is 199 MiB); this is the size
+        # differentiator the desktop/GPU bound cannot show.
+        root4 = os.path.join(work, "v2-entry-root")
+        os.makedirs(os.path.join(root4, "lib"), exist_ok=True)
+        with open(os.path.join(root4, "lib", "huge.bin"), "wb") as f:
+            f.truncate(300 * 1024 * 1024)
+        manifest4 = os.path.join(work, "v2-entry.json")
+        write_manifest(manifest4, base_meta(name="v2entry"))
+        text = run([MKPKG, "--root", root4, "--manifest", manifest4,
+                    "--out", os.path.join(work, "v1huge.fpkg")], expect=1)
+        report.contains(text, "v1 per-entry limit",
+                        "v1 rejects a 300 MiB entry")
+        # `--format auto` selects v2 exactly when the tree exceeds a v1 cap.
+        auto = os.path.join(work, "auto.fpkg")
+        run([MKPKG, "--root", root2, "--manifest", manifest2,
+             "--out", auto, "--format", "auto"])
+        with open(auto, "rb") as f:
+            report.expect(f.read(8) == b"FERRPKG2",
+                          "mkpkg --format auto selects v2 above the v1 caps")
+        # A corrupted v2 payload is rejected by the streaming verifier.
+        with open(out, "rb") as f:
+            raw2 = bytearray(f.read())
+        raw2[len(raw2) // 2] ^= 0x01
+        bad = os.path.join(work, "bad.fpkg")
+        with open(bad, "wb") as f:
+            f.write(raw2)
+        rejected = run([MKPKG, "--verify", bad], expect=1)
+        report.contains(rejected, "CRC32C mismatch",
+                        "mkpkg rejects a corrupted v2 payload")
     finally:
         shutil.rmtree(work, ignore_errors=True)
 

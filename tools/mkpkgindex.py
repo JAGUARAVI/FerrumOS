@@ -119,11 +119,14 @@ def relation_list(side: dict, field: str, name: str, provides: list[str]) -> lis
 def validate_sidecar(side: dict, path: str, parsed: dict) -> dict:
     if side.get("metadata_version") != mkpkg.METADATA_VERSION:
         raise IndexError_(f"{path}: metadata_version is not {mkpkg.METADATA_VERSION}")
-    package_format = side.get("package_format")
-    if package_format not in ("fpkg-v1", "fpkg-v2"):
+    side_format = side.get("package_format")
+    if side_format not in ("fpkg-v1", "fpkg-v2"):
         raise IndexError_(f"{path}: package_format is not fpkg-v1/fpkg-v2")
-    if (package_format == "fpkg-v2") != (parsed.get("format") == 2):
-        raise IndexError_(f"{path}: package_format does not match the payload magic")
+    # The sidecar and the wire must agree: a v2 package is indexed as v2.
+    wire_format = "fpkg-v2" if parsed.get("format", 1) == 2 else "fpkg-v1"
+    if side_format != wire_format:
+        raise IndexError_(
+            f"{path}: sidecar says {side_format} but the payload is {wire_format}")
     name = string_field(side, "name")
     if not mkpkg.valid_name(name) or name != parsed["name"]:
         raise IndexError_(f"{path}: sidecar name does not match the package")
@@ -181,7 +184,7 @@ def validate_sidecar(side: dict, path: str, parsed: dict) -> dict:
         if not isinstance(f, dict):
             raise IndexError_(f"{path}: file entry is not an object")
         p = f.get("path")
-        if not isinstance(p, str) or not mkpkg.valid_rel_path(p, mkpkg.MAX_COMPONENT2):
+        if not isinstance(p, str) or not mkpkg.valid_rel_path(p):
             raise IndexError_(f"{path}: invalid file path")
         if p in by_path:
             raise IndexError_(f"{path}: duplicate file {p}")
@@ -216,7 +219,7 @@ def validate_sidecar(side: dict, path: str, parsed: dict) -> dict:
 
     return {
         "metadata_version": 2,
-        "package_format": package_format,
+        "package_format": "fpkg-v2" if parsed.get("format", 1) == 2 else "fpkg-v1",
         "name": name,
         "version": version,
         "arch": arch,
@@ -304,7 +307,7 @@ def scan(directory: str, strict: bool, require_canonical: bool) -> tuple[list[di
             raise IndexError_(f"{filename}: missing metadata sidecar {os.path.basename(side_path)}")
         try:
             with open(path, "rb") as f:
-                raw = f.read(mkpkg.FORMATS[2]["package_file"] + 1)
+                raw = f.read(mkpkg.MAX_PACKAGE_FILE + 1)
         except OSError as exc:
             raise IndexError_(f"cannot read {path}: {exc}") from exc
         parsed = mkpkg.parse_package_bytes(raw)
@@ -389,9 +392,6 @@ def build(args) -> int:
         bad = [p["filename"] for p in packages if p["arch"] != args.arch]
         if bad:
             raise IndexError_(f"packages do not match --arch {args.arch}: {', '.join(bad)}")
-    if args.no_files:
-        for p in packages:
-            p.pop("files", None)
     index = {
         "index_version": INDEX_VERSION,
         "signed": False,
@@ -440,11 +440,6 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--generated", help="index timestamp (default $SOURCE_DATE_EPOCH or epoch)")
     ap.add_argument("--strict", action="store_true", help="fail on missing deps/cross-package conflicts")
     ap.add_argument("--require-canonical", action="store_true")
-    ap.add_argument("--no-files", action="store_true",
-                    help="omit the per-file 'files' records from index.json; "
-                         "the guest pkg reader skips that field and reads the "
-                         ".fpkg/sidecar directly, so a large package keeps the "
-                         "index inside the reader's 1 MiB bound")
     ap.add_argument("--sign-key", help="not implemented; always rejected")
     ap.add_argument("--self-check", action="store_true")
     args = ap.parse_args(argv)

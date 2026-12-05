@@ -1,0 +1,325 @@
+== toolchain gate: BIOS ==
+>>> toolchain volume already mounted at /disk
+>>> node-support mount: ahci2:0 -> /usr/share/nodejs (ro)
+>>> clang-version: linux /disk/bin/dash /disk/tc/wrap/clang --version
+    23.8s
+>>> c-compile: linux /disk/bin/dash /disk/tc/wrap/clang -O2 -o /disk/tc/out/hello /disk/tc/src/hello.c
+    22.7s
+>>> c-run: linux /disk/tc/out/hello
+    0.1s
+>>> cxx-compile: linux /disk/bin/dash /disk/tc/wrap/clang++ -std=c++17 -O2 -o /disk/tc/out/cxx17 /disk/tc/src/cxx17.cpp
+    21.4s
+>>> cxx-run: linux /disk/tc/out/cxx17
+    0.4s
+>>> llvm-emit: linux /disk/bin/dash /disk/tc/wrap/clang -O1 -emit-llvm -c -o /disk/tc/out/llvm.bc /disk/tc/src/llvm.c
+    4.1s
+>>> llvm-opt: linux /disk/tc/bin/opt -O2 /disk/tc/out/llvm.bc -o /disk/tc/out/llvm.opt.bc
+    2.4s
+>>> llvm-llc: linux /disk/tc/bin/llc -relocation-model=pic -filetype=obj /disk/tc/out/llvm.opt.bc -o /disk/tc/out/llvm.o
+    2.3s
+>>> llvm-link: linux /disk/bin/dash /disk/tc/wrap/clang -o /disk/tc/out/llvm /disk/tc/out/llvm.o
+    4.9s
+>>> llvm-run: linux /disk/tc/out/llvm
+    0.1s
+>>> cprobe-compile: linux /disk/bin/dash /disk/tc/wrap/clang -O2 -pthread -o /disk/tc/out/cprobe /disk/tc/src/cprobe.c
+    12.1s
+>>> cprobe-run: linux /disk/tc/out/cprobe
+    0.4s
+>>> cxx-threads-compile: linux /disk/bin/dash /disk/tc/wrap/clang++ -std=c++17 -O2 -pthread -o /disk/tc/out/cxxthreads /disk/tc/src/cxx_threads.cpp
+    14.1s
+>>> cxx-threads-run: linux /disk/tc/out/cxxthreads
+    0.2s
+>>> binutils-as: linux /disk/tc/binutils/bin/as --version
+    0.5s
+>>> binutils-ld: linux /disk/tc/binutils/bin/ld.bfd --version
+    0.7s
+>>> binutils-ar: linux /disk/tc/binutils/bin/ar --version
+    0.2s
+>>> binutils-objcopy: linux /disk/tc/binutils/bin/objcopy --version
+    0.2s
+>>> gnu-compile: linux /disk/bin/dash /disk/tc/wrap/clang-gnu -O2 -o /disk/tc/out/gnuhello /disk/tc/src/hello.c
+    10.7s
+>>> gnu-run: linux /disk/tc/out/gnuhello
+    0.1s
+>>> binutils-readelf: linux /disk/tc/binutils/bin/readelf -h /disk/tc/out/gnuhello
+    0.3s
+>>> binutils-objdump: linux /disk/tc/binutils/bin/objdump -f /disk/tc/out/gnuhello
+    0.4s
+>>> gcc-cc1-pie: linux /disk/tc/binutils/bin/readelf -h /disk/tc/gcc/libexec/gcc/x86_64-pc-linux-gnu/13.3.0/cc1
+    0.2s
+>>> gcc-cc1plus-pie: linux /disk/tc/binutils/bin/readelf -h /disk/tc/gcc/libexec/gcc/x86_64-pc-linux-gnu/13.3.0/cc1plus
+    0.2s
+>>> gcc-version: linux /disk/bin/dash /disk/tc/wrap/gcc --version
+    0.3s
+>>> gcc-compile: linux /disk/bin/dash /disk/tc/wrap/gcc -v -O2 -o /disk/tc/out/gcchello /disk/tc/src/hello.c
+    12.0s
+>>> gcc-run: linux /disk/tc/out/gcchello
+    0.1s
+>>> gcc-cxx-compile: linux /disk/bin/dash /disk/tc/wrap/g++ -std=c++17 -O2 -pthread -o /disk/tc/out/gcccxx /disk/tc/src/cxx_threads.cpp
+    21.1s
+>>> gcc-cxx-run: linux /disk/tc/out/gcccxx
+    0.2s
+>>> python: linux /disk/bin/dash /disk/tc/wrap/python3 /disk/tc/src/hello.py
+    4.9s
+>>> pyprobe: linux /disk/bin/dash /disk/tc/wrap/python3 /disk/tc/src/pyprobe.py
+    51.6s
+>>> node: linux /disk/bin/dash /disk/tc/wrap/node /disk/tc/src/hello.js
+    7.5s
+>>> nodeprobe: linux /disk/bin/dash /disk/tc/wrap/node /disk/tc/src/nodeprobe.js
+    19.6s
+>>> rust-compile: linux /disk/bin/dash /disk/tc/wrap/rustc --edition=2021 -O -o /disk/tc/out/rusthello /disk/tc/src/hello.rs
+    62.4s
+>>> rust-run: linux /disk/tc/out/rusthello
+    0.2s
+>>> rust-std-compile: linux /disk/bin/dash /disk/tc/wrap/rustc --edition=2021 -O -o /disk/tc/out/ruststd /disk/tc/src/rust_std.rs
+    30.9s
+>>> rust-std-run: linux /disk/tc/out/ruststd
+    0.3s
+>>> native-c-build: linux /disk/bin/dash /disk/tc/wrap/ferrum-cc -O2 -o /disk/tc/out/native-hello /disk/tc/native/src/native_hello.c
+    19.3s
+>>> native-c-run: run /disk/tc/out/native-hello
+    0.0s
+>>> native-cxx-build: linux /disk/bin/dash /disk/tc/wrap/ferrum-c++ -std=c++17 -O2 -o /disk/tc/out/native-cxx /disk/tc/native/src/cxx_full.cpp
+    70.1s
+>>> native-cxx-run: run /disk/tc/out/native-cxx
+    0.0s
+>>> native-threads-build: linux /disk/bin/dash /disk/tc/wrap/ferrum-cc -O2 -o /disk/tc/out/native-threads /disk/tc/native/src/threads.c
+    7.7s
+>>> native-threads-run: run /disk/tc/out/native-threads
+    0.0s
+>>> native-tls-build: linux /disk/bin/dash /disk/tc/wrap/ferrum-cc -O2 -o /disk/tc/out/native-tls /disk/tc/native/src/native_tls.c
+    7.7s
+>>> native-tls-run: run /disk/tc/out/native-tls
+    0.0s
+>>> native-from-py-run: run /disk/tc/out/native_from_py
+    0.1s
+>>> native-from-node-run: run /disk/tc/out/native_from_node
+    0.1s
+toolchain: transcript /tmp/ferrum-tc-run/build/toolchain-bios.log
+toolchain: guest wall-clock timings (QEMU TCG, serial included):
+  clang-version      23.8 s
+  c-compile          22.7 s
+  c-run               0.1 s
+  cxx-compile        21.4 s
+  cxx-run             0.4 s
+  llvm-emit           4.1 s
+  llvm-opt            2.4 s
+  llvm-llc            2.3 s
+  llvm-link           4.9 s
+  llvm-run            0.1 s
+  cprobe-compile     12.1 s
+  cprobe-run          0.4 s
+  cxx-threads-compile     14.1 s
+  cxx-threads-run      0.2 s
+  binutils-as         0.5 s
+  binutils-ld         0.7 s
+  binutils-ar         0.2 s
+  binutils-objcopy      0.2 s
+  gnu-compile        10.7 s
+  gnu-run             0.1 s
+  binutils-readelf      0.3 s
+  binutils-objdump      0.4 s
+  gcc-cc1-pie         0.2 s
+  gcc-cc1plus-pie      0.2 s
+  gcc-version         0.3 s
+  gcc-compile        12.0 s
+  gcc-run             0.1 s
+  gcc-cxx-compile     21.1 s
+  gcc-cxx-run         0.2 s
+  python              4.9 s
+  pyprobe            51.6 s
+  node                7.5 s
+  nodeprobe          19.6 s
+  rust-compile       62.4 s
+  rust-run            0.2 s
+  rust-std-compile     30.9 s
+  rust-std-run        0.3 s
+  native-c-build     19.3 s
+  native-c-run        0.0 s
+  native-cxx-build     70.1 s
+  native-cxx-run      0.0 s
+  native-threads-build      7.7 s
+  native-threads-run      0.0 s
+  native-tls-build      7.7 s
+  native-tls-run      0.0 s
+  native-from-py-run      0.1 s
+  native-from-node-run      0.1 s
+toolchain: host artifact check: llvm.bc parses with host llvm-dis
+toolchain: host artifact check: cxx17 is a dynamic ELF with the FerrumOS loader path
+toolchain: host artifact check: rusthello is a dynamic ELF with the FerrumOS loader path
+toolchain: host artifact check: cprobe is a dynamic ELF with the FerrumOS loader path
+toolchain: host artifact check: cxxthreads is a dynamic ELF with the FerrumOS loader path
+toolchain: host artifact check: gnuhello is a dynamic ELF with the FerrumOS loader path
+toolchain: host artifact check: gcchello is a dynamic ELF with the FerrumOS loader path
+toolchain: host artifact check: gcccxx is a dynamic ELF with the FerrumOS loader path
+toolchain: host artifact check: native-hello is a static native ET_EXEC with no interpreter
+toolchain: host artifact check: native-cxx is a static native ET_EXEC with no interpreter
+toolchain: host artifact check: native-threads is a static native ET_EXEC with no interpreter
+toolchain: host artifact check: native-tls is a static native ET_EXEC with no interpreter
+toolchain: host artifact check: native_from_py is a static native ET_EXEC with no interpreter
+toolchain: host artifact check: native_from_node is a static native ET_EXEC with no interpreter
+toolchain: host artifact check: pyext.so is a shared object built by the in-guest Clang
+toolchain: host artifact check: nodeaddon.node is a shared object built by the in-guest Clang
+== toolchain gate: UEFI ==
+>>> toolchain volume already mounted at /disk
+>>> node-support mount: ahci2:0 -> /usr/share/nodejs (ro)
+>>> clang-version: linux /disk/bin/dash /disk/tc/wrap/clang --version
+    34.5s
+>>> c-compile: linux /disk/bin/dash /disk/tc/wrap/clang -O2 -o /disk/tc/out/hello /disk/tc/src/hello.c
+    30.2s
+>>> c-run: linux /disk/tc/out/hello
+    0.2s
+>>> cxx-compile: linux /disk/bin/dash /disk/tc/wrap/clang++ -std=c++17 -O2 -o /disk/tc/out/cxx17 /disk/tc/src/cxx17.cpp
+    34.1s
+>>> cxx-run: linux /disk/tc/out/cxx17
+    0.4s
+>>> llvm-emit: linux /disk/bin/dash /disk/tc/wrap/clang -O1 -emit-llvm -c -o /disk/tc/out/llvm.bc /disk/tc/src/llvm.c
+    4.3s
+>>> llvm-opt: linux /disk/tc/bin/opt -O2 /disk/tc/out/llvm.bc -o /disk/tc/out/llvm.opt.bc
+    2.5s
+>>> llvm-llc: linux /disk/tc/bin/llc -relocation-model=pic -filetype=obj /disk/tc/out/llvm.opt.bc -o /disk/tc/out/llvm.o
+    2.4s
+>>> llvm-link: linux /disk/bin/dash /disk/tc/wrap/clang -o /disk/tc/out/llvm /disk/tc/out/llvm.o
+    4.9s
+>>> llvm-run: linux /disk/tc/out/llvm
+    0.1s
+>>> cprobe-compile: linux /disk/bin/dash /disk/tc/wrap/clang -O2 -pthread -o /disk/tc/out/cprobe /disk/tc/src/cprobe.c
+    12.7s
+>>> cprobe-run: linux /disk/tc/out/cprobe
+    0.5s
+>>> cxx-threads-compile: linux /disk/bin/dash /disk/tc/wrap/clang++ -std=c++17 -O2 -pthread -o /disk/tc/out/cxxthreads /disk/tc/src/cxx_threads.cpp
+    15.2s
+>>> cxx-threads-run: linux /disk/tc/out/cxxthreads
+    0.3s
+>>> binutils-as: linux /disk/tc/binutils/bin/as --version
+    0.6s
+>>> binutils-ld: linux /disk/tc/binutils/bin/ld.bfd --version
+    0.8s
+>>> binutils-ar: linux /disk/tc/binutils/bin/ar --version
+    0.2s
+>>> binutils-objcopy: linux /disk/tc/binutils/bin/objcopy --version
+    0.3s
+>>> gnu-compile: linux /disk/bin/dash /disk/tc/wrap/clang-gnu -O2 -o /disk/tc/out/gnuhello /disk/tc/src/hello.c
+    12.2s
+>>> gnu-run: linux /disk/tc/out/gnuhello
+    0.1s
+>>> binutils-readelf: linux /disk/tc/binutils/bin/readelf -h /disk/tc/out/gnuhello
+    0.3s
+>>> binutils-objdump: linux /disk/tc/binutils/bin/objdump -f /disk/tc/out/gnuhello
+    0.3s
+>>> gcc-cc1-pie: linux /disk/tc/binutils/bin/readelf -h /disk/tc/gcc/libexec/gcc/x86_64-pc-linux-gnu/13.3.0/cc1
+    0.2s
+>>> gcc-cc1plus-pie: linux /disk/tc/binutils/bin/readelf -h /disk/tc/gcc/libexec/gcc/x86_64-pc-linux-gnu/13.3.0/cc1plus
+    0.2s
+>>> gcc-version: linux /disk/bin/dash /disk/tc/wrap/gcc --version
+    0.4s
+>>> gcc-compile: linux /disk/bin/dash /disk/tc/wrap/gcc -v -O2 -o /disk/tc/out/gcchello /disk/tc/src/hello.c
+    13.3s
+>>> gcc-run: linux /disk/tc/out/gcchello
+    0.1s
+>>> gcc-cxx-compile: linux /disk/bin/dash /disk/tc/wrap/g++ -std=c++17 -O2 -pthread -o /disk/tc/out/gcccxx /disk/tc/src/cxx_threads.cpp
+    23.1s
+>>> gcc-cxx-run: linux /disk/tc/out/gcccxx
+    0.2s
+>>> python: linux /disk/bin/dash /disk/tc/wrap/python3 /disk/tc/src/hello.py
+    2.9s
+>>> pyprobe: linux /disk/bin/dash /disk/tc/wrap/python3 /disk/tc/src/pyprobe.py
+    37.7s
+>>> node: linux /disk/bin/dash /disk/tc/wrap/node /disk/tc/src/hello.js
+    8.3s
+>>> nodeprobe: linux /disk/bin/dash /disk/tc/wrap/node /disk/tc/src/nodeprobe.js
+    21.7s
+>>> rust-compile: linux /disk/bin/dash /disk/tc/wrap/rustc --edition=2021 -O -o /disk/tc/out/rusthello /disk/tc/src/hello.rs
+    62.8s
+>>> rust-run: linux /disk/tc/out/rusthello
+    0.2s
+>>> rust-std-compile: linux /disk/bin/dash /disk/tc/wrap/rustc --edition=2021 -O -o /disk/tc/out/ruststd /disk/tc/src/rust_std.rs
+    33.7s
+>>> rust-std-run: linux /disk/tc/out/ruststd
+    0.3s
+>>> native-c-build: linux /disk/bin/dash /disk/tc/wrap/ferrum-cc -O2 -o /disk/tc/out/native-hello /disk/tc/native/src/native_hello.c
+    20.5s
+>>> native-c-run: run /disk/tc/out/native-hello
+    0.0s
+>>> native-cxx-build: linux /disk/bin/dash /disk/tc/wrap/ferrum-c++ -std=c++17 -O2 -o /disk/tc/out/native-cxx /disk/tc/native/src/cxx_full.cpp
+    73.9s
+>>> native-cxx-run: run /disk/tc/out/native-cxx
+    0.0s
+>>> native-threads-build: linux /disk/bin/dash /disk/tc/wrap/ferrum-cc -O2 -o /disk/tc/out/native-threads /disk/tc/native/src/threads.c
+    8.5s
+>>> native-threads-run: run /disk/tc/out/native-threads
+    0.0s
+>>> native-tls-build: linux /disk/bin/dash /disk/tc/wrap/ferrum-cc -O2 -o /disk/tc/out/native-tls /disk/tc/native/src/native_tls.c
+    8.1s
+>>> native-tls-run: run /disk/tc/out/native-tls
+    0.0s
+>>> native-from-py-run: run /disk/tc/out/native_from_py
+    0.1s
+>>> native-from-node-run: run /disk/tc/out/native_from_node
+    0.1s
+toolchain: transcript /tmp/ferrum-tc-run/build/toolchain-uefi.log
+toolchain: guest wall-clock timings (QEMU TCG, serial included):
+  clang-version      34.5 s
+  c-compile          30.2 s
+  c-run               0.2 s
+  cxx-compile        34.1 s
+  cxx-run             0.4 s
+  llvm-emit           4.3 s
+  llvm-opt            2.5 s
+  llvm-llc            2.4 s
+  llvm-link           4.9 s
+  llvm-run            0.1 s
+  cprobe-compile     12.7 s
+  cprobe-run          0.5 s
+  cxx-threads-compile     15.2 s
+  cxx-threads-run      0.3 s
+  binutils-as         0.6 s
+  binutils-ld         0.8 s
+  binutils-ar         0.2 s
+  binutils-objcopy      0.3 s
+  gnu-compile        12.2 s
+  gnu-run             0.1 s
+  binutils-readelf      0.3 s
+  binutils-objdump      0.3 s
+  gcc-cc1-pie         0.2 s
+  gcc-cc1plus-pie      0.2 s
+  gcc-version         0.4 s
+  gcc-compile        13.3 s
+  gcc-run             0.1 s
+  gcc-cxx-compile     23.1 s
+  gcc-cxx-run         0.2 s
+  python              2.9 s
+  pyprobe            37.7 s
+  node                8.3 s
+  nodeprobe          21.7 s
+  rust-compile       62.8 s
+  rust-run            0.2 s
+  rust-std-compile     33.7 s
+  rust-std-run        0.3 s
+  native-c-build     20.5 s
+  native-c-run        0.0 s
+  native-cxx-build     73.9 s
+  native-cxx-run      0.0 s
+  native-threads-build      8.5 s
+  native-threads-run      0.0 s
+  native-tls-build      8.1 s
+  native-tls-run      0.0 s
+  native-from-py-run      0.1 s
+  native-from-node-run      0.1 s
+toolchain: host artifact check: llvm.bc parses with host llvm-dis
+toolchain: host artifact check: cxx17 is a dynamic ELF with the FerrumOS loader path
+toolchain: host artifact check: rusthello is a dynamic ELF with the FerrumOS loader path
+toolchain: host artifact check: cprobe is a dynamic ELF with the FerrumOS loader path
+toolchain: host artifact check: cxxthreads is a dynamic ELF with the FerrumOS loader path
+toolchain: host artifact check: gnuhello is a dynamic ELF with the FerrumOS loader path
+toolchain: host artifact check: gcchello is a dynamic ELF with the FerrumOS loader path
+toolchain: host artifact check: gcccxx is a dynamic ELF with the FerrumOS loader path
+toolchain: host artifact check: native-hello is a static native ET_EXEC with no interpreter
+toolchain: host artifact check: native-cxx is a static native ET_EXEC with no interpreter
+toolchain: host artifact check: native-threads is a static native ET_EXEC with no interpreter
+toolchain: host artifact check: native-tls is a static native ET_EXEC with no interpreter
+toolchain: host artifact check: native_from_py is a static native ET_EXEC with no interpreter
+toolchain: host artifact check: native_from_node is a static native ET_EXEC with no interpreter
+toolchain: host artifact check: pyext.so is a shared object built by the in-guest Clang
+toolchain: host artifact check: nodeaddon.node is a shared object built by the in-guest Clang
+TOOLCHAIN: PASS (BIOS + UEFI: GCC C/C++, Clang C/C++17, LLVM IR, GNU binutils, Python, Node and Rust compiled and run inside FerrumOS; native-ABI C/C++/TLS/pthread images built and run on the OS itself)

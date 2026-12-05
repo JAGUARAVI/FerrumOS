@@ -31,7 +31,7 @@ const MAX_RELS: usize = 32;
 /// Storage capacity for the largest wire format this build understands.
 /// v1 packages are held to their declared limits by the parser; the arrays
 /// are sized for `FERRPKG2` so one `Pkg` shape serves both.
-const MAX_ENTRIES: usize = 4096;
+const MAX_ENTRIES: usize = 8192;
 const MAX_DIRS: usize = 1024;
 const MAX_PATH: usize = 200;
 /// One path component.  The VFS/FFS2 limit is 255; v1 packages are held to
@@ -48,18 +48,28 @@ const V1_MAX_PACKAGE_FILE: u64 = V1_MAX_TOTAL_SIZE + 64 * 1024 * 1024;
 const V1_MANIFEST_MAX: usize = 192 * 1024;
 // `.fpkg` v2 wire bounds (`FERRPKG2`, format version 2).  The entry encoding
 // is identical; v2 raises only the counts and sizes so a real desktop
-// runtime (GNOME Shell + mutter + mozjs + Mesa) can be one package.
+// runtime (GNOME Shell + mutter + mozjs + Mesa) and the whole in-guest
+// compiler toolchain can be carried as one local package.
 //
 // Per-entry is 256 MiB, the same as v1, not the 128 MiB the first v2 draft
 // used.  128 MiB cannot carry a real shared library: Ubuntu's
 // libLLVM.so.20.1 is 137 MiB, and Mesa's radeonsi/nouveau/llvmpipe drivers
-// link it by DT_NEEDED.  The package-level total (512 MiB) is the bound that
-// actually protects the installer's free-space precheck, and an entry larger
-// than the total is already rejected there, so a smaller per-entry cap only
-// made GPU packages impossible to represent.
+// link it by DT_NEEDED.  The package-level total is the bound that actually
+// protects the installer's free-space precheck, and an entry larger than the
+// total is already rejected there, so a smaller per-entry cap only made GPU
+// packages impossible to represent.
+//
+// v2 entry/dir/total caps are the union of the desktop and toolchain needs:
+// GNOME's shell closure is ~2,665 entries and ~250 MiB, while the staged
+// in-guest GCC/Clang/Rust/Python/Node toolchain is 5,624 entries and
+// 1,175,632,108 payload bytes (the Rust LLVM DSO alone is 199 MiB), so 8192
+// entries and 2 GiB of payload cover both.  FFS2 bounds a file at 2 GiB of
+// allocated blocks; the package file carries that plus its table.
+const V2_MAX_ENTRIES: usize = 8192;
+const V2_MAX_DIRS: usize = 1024;
 const V2_MAX_ENTRY_SIZE: u64 = 256 * 1024 * 1024;
-const V2_MAX_TOTAL_SIZE: u64 = 512 * 1024 * 1024;
-const V2_MAX_PACKAGE_FILE: u64 = 512 * 1024 * 1024;
+const V2_MAX_TOTAL_SIZE: u64 = 2 * 1024 * 1024 * 1024;
+const V2_MAX_PACKAGE_FILE: u64 = 2304 * 1024 * 1024;
 const V2_MANIFEST_MAX: usize = 2 * 1024 * 1024;
 /// Parser/storage ceiling shared by both formats.  The `V1_*`/`V2_*` checks
 /// are applied after the magic/format is known.
@@ -77,12 +87,17 @@ const MAX_PACKAGES: usize = 256;
 /// manifests).
 const MANIFEST_ENTRIES: usize = 256;
 const MAX_FILES_IN_MANIFEST: usize = MAX_ENTRIES;
+/// Payload/backup I/O chunk.  4 KiB made FFS2 commit a COW transaction per
+/// chunk; a 256 KiB request keeps the same copy in a few hundred metadata
+/// updates instead of six hundred thousand.
+const PAYLOAD_CHUNK: usize = 256 * 1024;
 /// Transaction scratch arena for the large `Pkg` records and manifest text.
-/// The 4096-entry `Pkg` is ~1.2 MiB; keeping it on the 2 MiB user stack next
-/// to the second (installed) record is not safe.  The arena is demand-zero,
-/// one mapping per process, and reset by an [`ArenaMark`] at the end of each
+/// An 8192-entry `Pkg` is ~2.1 MiB, and an install holds two of them (the
+/// candidate and the installed record) plus manifest text, so keeping them on
+/// the 2 MiB user stack is not possible.  The arena is demand-zero, one
+/// mapping per process, and reset by an [`ArenaMark`] at the end of each
 /// command.
-const PKG_ARENA_SIZE: usize = 16 * 1024 * 1024;
+const PKG_ARENA_SIZE: usize = 32 * 1024 * 1024;
 
 /// Relation operators.  `REL_ANY` is the unconstrained v1 name form; the
 /// index/sidecar v3 object form carries one of the five explicit operators.
@@ -1004,7 +1019,7 @@ fn parse_package(
             }
             (
                 2u32,
-                MAX_ENTRIES,
+                V2_MAX_ENTRIES,
                 MAX_COMPONENT,
                 V2_MAX_ENTRY_SIZE,
                 V2_MAX_TOTAL_SIZE,
@@ -1669,17 +1684,17 @@ fn read_manifest(path: &[u8], pkg: &mut Pkg) -> Result<(), &'static str> {
     // parser storage is sized for v2.  A v2 manifest raises them explicitly.
     if pkg.format == 1 {
         if pkg.entry_count > V1_MAX_ENTRIES {
-            return Err("too many manifest files (v1 limit 128)");
+            return Err("too many manifest files (v1 limit 512)");
         }
         if pkg.dir_count > V1_MAX_DIRS {
-            return Err("too many manifest dirs (v1 limit 128)");
+            return Err("too many manifest dirs (v1 limit 384)");
         }
         if pkg.total_size > V1_MAX_TOTAL_SIZE {
-            return Err("manifest total too large (v1 limit 32 MiB)");
+            return Err("manifest total too large (v1 limit 2 GiB)");
         }
         for i in 0..pkg.entry_count {
             if pkg.entries[i].size > V1_MAX_ENTRY_SIZE {
-                return Err("manifest entry too large (v1 limit 8 MiB)");
+                return Err("manifest entry too large (v1 limit 256 MiB)");
             }
             if !valid_rel_path_limit(pkg.entry_path(i), V1_MAX_COMPONENT) {
                 return Err("manifest entry path exceeds the v1 component limit");
@@ -1972,7 +1987,10 @@ fn copy_file(src: &[u8], dst: &[u8]) -> Result<(), &'static str> {
         return Err("cannot create backup");
     }
     let d = d as usize;
-    let mut buf = [0u8; 4096];
+    // FFS2 commits one COW metadata transaction per write, so the backup copy
+    // uses the same 256 KiB chunk as the payload path: a 199 MiB shared
+    // library becomes ~800 bounded writes instead of ~50k 4 KiB ones.
+    let mut buf = [0u8; PAYLOAD_CHUNK];
     loop {
         let r = read(s, &mut buf);
         if r == EINTR {

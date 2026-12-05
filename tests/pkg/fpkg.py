@@ -224,7 +224,7 @@ def parse_package(raw: bytes) -> dict:
     over-limit fields, unsafe/duplicate paths, bad modes, bad sizes/CRC,
     missing trailer and trailing bytes.
     """
-    if len(raw) < 32 or len(raw) > 640 * 1024 * 1024:
+    if len(raw) < 32 or len(raw) > 40 * 1024 * 1024:
         raise ValueError("package size out of bounds")
     off = 0
 
@@ -273,6 +273,9 @@ def parse_package(raw: bytes) -> dict:
     if any(not valid_name(d) for d in deps):
         raise ValueError("invalid dependency name")
     entry_count = u32read()
+    # Alpha.2 toolchain bounds (docs/PACKAGING.md section 2): the v1 grammar
+    # is unchanged, the v1 resource caps are 512 entries / 256 MiB per entry /
+    # 2 GiB payload.  FERRPKG2 (a separate magic) is parsed by tools/mkpkg.py.
     if entry_count > 512:
         raise ValueError("too many entries")
     files = []

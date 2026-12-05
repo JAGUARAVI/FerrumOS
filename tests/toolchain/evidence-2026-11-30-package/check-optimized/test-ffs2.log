@@ -1,0 +1,576 @@
+  wayland-native.elf 384336 bytes (shipped in initrd)
+  ferrum-desktop.elf 393336 bytes (shipped in initrd)
+mkinitrd: build/initrd.img (3533681 bytes, archive 10584352, saved 7050671, crc32c 0xc5845b2a, 118 entries, sha256 4574c80588e6e0c3ef146e2c0f080388ac721ff6ced6c6b22a104555bc2eda35)
+[3/7] kernel
+   Compiling ferrum-kernel v0.1.0 (/tmp/ferrum-gcc-ddcb/kernel)
+warning: avoid using `.intel_syntax`, Intel syntax is the default
+   --> src/main.rs:109:25
+    |
+109 | core::arch::global_asm!(include_str!("entry.s"));
+    |                         ^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: `#[warn(bad_asm_style)]` on by default
+
+warning: unused `#[macro_use]` import
+  --> src/main.rs:16:1
+   |
+16 | #[macro_use]
+   | ^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `AtomicU32`
+  --> src/apic.rs:12:38
+   |
+12 | use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+   |                                      ^^^^^^^^^
+
+warning: avoid using `.intel_syntax`, Intel syntax is the default
+  --> src/gdt.rs:82:5
+   |
+82 |     include_str!("gdt_load.s")
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: avoid using `.intel_syntax`, Intel syntax is the default
+   --> src/idt.rs:104:25
+    |
+104 | core::arch::global_asm!(include_str!("isr.s"));
+    |                         ^^^^^^^^^^^^^^^^^^^^^
+
+warning: avoid using `.intel_syntax`, Intel syntax is the default
+   --> src/idt.rs:110:1
+    |
+110 | .intel_syntax noprefix
+    | ^^^^^^^^^^^^^^^^^^^^^^
+
+warning: avoid using `.intel_syntax`, Intel syntax is the default
+   --> src/msi.rs:352:1
+    |
+352 | .intel_syntax noprefix
+    | ^^^^^^^^^^^^^^^^^^^^^^
+
+warning: avoid using `.intel_syntax`, Intel syntax is the default
+    --> src/linux.rs:2368:1
+     |
+2368 | .intel_syntax noprefix
+     | ^^^^^^^^^^^^^^^^^^^^^^
+
+warning: avoid using `.intel_syntax`, Intel syntax is the default
+   --> src/sched.rs:833:25
+    |
+833 | core::arch::global_asm!(include_str!("sched_asm.s"));
+    |                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: avoid using `.intel_syntax`, Intel syntax is the default
+   --> src/sched.rs:837:1
+    |
+837 | .intel_syntax noprefix
+    | ^^^^^^^^^^^^^^^^^^^^^^
+
+warning: avoid using `.intel_syntax`, Intel syntax is the default
+   --> src/smp.rs:138:25
+    |
+138 | core::arch::global_asm!(include_str!("trampoline.s"));
+    |                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unnecessary parentheses around block return value
+    --> src/syscall.rs:6082:5
+     |
+6082 |     (((token << 8) | (slot as u32 + 1)) as i64)
+     |     ^                                         ^
+     |
+     = note: `#[warn(unused_parens)]` (part of `#[warn(unused)]`) on by default
+help: remove these parentheses
+     |
+6082 -     (((token << 8) | (slot as u32 + 1)) as i64)
+6082 +     ((token << 8) | (slot as u32 + 1)) as i64
+     |
+
+warning: formatting may not be suitable for sub-register argument
+   --> src/cpu.rs:105:18
+    |
+105 |         "invpcid {kind}, [{desc}]",
+    |                  ^^^^^^
+106 |         kind = in(reg) kind,
+    |                        ---- for this argument
+    |
+    = help: use `{0:e}` to have the register formatted as `eax` (for 4-byte values)
+    = help: or use `{0:r}` to keep the default formatting of `rax` (for 8-byte values)
+    = note: `#[warn(asm_sub_register)]` on by default
+
+warning: formatting may not be suitable for sub-register argument
+   --> src/cpu.rs:118:18
+    |
+118 |         "invpcid {kind}, [{desc}]",
+    |                  ^^^^^^
+119 |         kind = in(reg) kind,
+    |                        ---- for this argument
+    |
+    = help: use `{0:e}` to have the register formatted as `eax` (for 4-byte values)
+    = help: or use `{0:r}` to keep the default formatting of `rax` (for 8-byte values)
+
+warning: unreachable statement
+   --> src/idt.rs:399:9
+    |
+398 |         crate::sched::kill_current(0x80 | vector as i32);
+    |         ------------------------------------------------ any code following this expression is unreachable
+399 |         return;
+    |         ^^^^^^^ unreachable statement
+    |
+    = note: `#[warn(unreachable_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: use of deprecated method `core::sync::atomic::Atomic::<u32>::fetch_update`: renamed to `try_update` for consistency
+   --> src/sched.rs:901:28
+    |
+901 |         let _ = GUI_CLAIMS.fetch_update(
+    |                            ^^^^^^^^^^^^
+    |
+    = note: `#[warn(deprecated)]` on by default
+help: replace the use of the deprecated method
+    |
+901 -         let _ = GUI_CLAIMS.fetch_update(
+901 +         let _ = GUI_CLAIMS.try_update(
+    |
+
+warning: use of deprecated method `core::sync::atomic::Atomic::<u32>::fetch_update`: renamed to `try_update` for consistency
+   --> src/sched.rs:929:28
+    |
+929 |         let _ = GUI_CLAIMS.fetch_update(
+    |                            ^^^^^^^^^^^^
+    |
+help: replace the use of the deprecated method
+    |
+929 -         let _ = GUI_CLAIMS.fetch_update(
+929 +         let _ = GUI_CLAIMS.try_update(
+    |
+
+warning: unreachable expression
+    --> src/sched.rs:3021:5
+     |
+3019 |         f();
+     |         --- any code following this expression is unreachable
+3020 |     }
+3021 |     unsafe { task_exit(0) }
+     |     ^^^^^^^^^^^^^^^^^^^^^^^ unreachable expression
+
+warning: value assigned to `used` is never read
+   --> src/audio.rs:683:24
+    |
+683 |         let mut used = 0usize;
+    |                        ^^^^^^ this value is reassigned later and never used
+...
+691 |             used = convert_input(c, &buf[..n]);
+    |             ---------------------------------- `used` is overwritten here before the previous value is read
+    |
+    = note: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+warning: value assigned to `g` is never read
+  --> src/mountapi.rs:58:17
+   |
+58 |                 g = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
+   |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: maybe it is overwritten before being read?
+
+warning: unreachable pattern
+     --> src/linux.rs:17427:9
+      |
+17427 |         other => {
+      |         ^^^^^ no value can reach this
+      |
+note: multiple earlier patterns match some of the same values
+     --> src/linux.rs:17427:9
+      |
+17131 |         PR_SET_PDEATHSIG => {
+      |         ---------------- matches some of the same values
+...
+17159 |         PR_GET_PDEATHSIG => {
+      |         ---------------- matches some of the same values
+...
+17172 |         PR_SET_KEEPCAPS => {
+      |         --------------- matches some of the same values
+...
+17190 |         PR_GET_KEEPCAPS => {
+      |         --------------- matches some of the same values
+...
+17427 |         other => {
+      |         ^^^^^ ...and 14 other patterns collectively make this unreachable
+      = note: `#[warn(unreachable_patterns)]` (part of `#[warn(unused)]`) on by default
+
+warning: unreachable pattern
+     --> src/linux.rs:33569:9
+      |
+33345 |         187 => sys_readahead(regs),
+      |         --- matches all the relevant values
+...
+33569 |         187 => sys_readahead(regs),
+      |         ^^^ no value can reach this
+
+warning: value assigned to `name` is never read
+     --> src/linux.rs:33725:28
+      |
+33725 |             let mut name = [0u8; 32];
+      |                            ^^^^^^^^^ this value is reassigned later and never used
+...
+33730 |                     name = (*t).name;
+      |                     ---------------- `name` is overwritten here before the previous value is read
+
+warning: unreachable pattern
+    --> src/procfs.rs:3252:9
+     |
+3118 | /         K_ROOT_DIR | K_PID_DIR | K_TASK_DIR | K_NS_DIR | K_FD_DIR | K_FDINFO_DIR
+3119 | |         | K_SYS_NET_DIR => Err(EISDIR),
+     | |_______________________- matches all the relevant values
+...
+3252 |           K_FD_DIR => Err(EISDIR),
+     |           ^^^^^^^^ no value can reach this
+
+warning: value assigned to `wake` is never read
+   --> src/unix_socket.rs:378:20
+    |
+378 |     let mut wake = 0u32;
+    |                    ^^^^ this value is reassigned later and never used
+...
+430 |             wake = l.rwait;
+    |             -------------- `wake` is overwritten here before the previous value is read
+
+warning: value assigned to `wake` is never read
+   --> src/unix_socket.rs:729:24
+    |
+729 |         let mut wake = 0u32;
+    |                        ^^^^ this value is reassigned later and never used
+...
+775 |                 wake = e.wwait;
+    |                 -------------- `wake` is overwritten here before the previous value is read
+
+warning: value assigned to `wait` is never read
+   --> src/unix_socket.rs:730:24
+    |
+730 |         let mut wait = false;
+    |                        ^^^^^ this value is reassigned later and never used
+...
+816 |             wait = true;
+    |             ----------- `wait` is overwritten here before the previous value is read
+
+warning: value assigned to `ldt_free` is never read
+    --> src/sched.rs:3410:33
+     |
+3410 |     let mut ldt_free: *mut u8 = core::ptr::null_mut();
+     |                                 ^^^^^^^^^^^^^^^^^^^^^ this value is reassigned later and never used
+...
+3459 |         ldt_free = (*t).ldt as *mut u8;
+     |         ------------------------------ `ldt_free` is overwritten here before the previous value is read
+
+warning: value assigned to `io_free` is never read
+    --> src/sched.rs:3411:32
+     |
+3411 |     let mut io_free: *mut u8 = core::ptr::null_mut();
+     |                                ^^^^^^^^^^^^^^^^^^^^^ this value is reassigned later and never used
+...
+3460 |         io_free = (*t).io_bitmap;
+     |         ------------------------ `io_free` is overwritten here before the previous value is read
+
+warning: value assigned to `frame_len` is never read
+   --> src/virtio_net.rs:335:33
+    |
+335 |             let mut frame_len = 0usize;
+    |                                 ^^^^^^ this value is reassigned later and never used
+336 |             if len > HDR_LEN && len <= BUF_SIZE {
+337 |                 frame_len = len - HDR_LEN;
+    |                 ------------------------- `frame_len` is overwritten here before the previous value is read
+
+warning: calls to `std::mem::drop` with a reference instead of an owned value does nothing
+    --> src/drm.rs:3231:13
+     |
+3231 |             drop(g);
+     |             ^^^^^-^
+     |                  |
+     |                  argument has type `&GpuState`
+     |
+     = note: `#[warn(dropping_references)]` on by default
+help: use `let _ = ...` to ignore the expression or result
+     |
+3231 -             drop(g);
+3231 +             let _ = g;
+     |
+
+warning: direct cast of function item into an integer
+   --> src/idt.rs:200:26
+    |
+200 |     idt[0x80].set(isr128 as u64, gdt::KERNEL_CS, 3, 0, true);
+    |                          ^^^^^^
+    |
+    = note: `#[warn(function_casts_as_integer)]` on by default
+help: first cast to a pointer `as *const ()`
+    |
+200 |     idt[0x80].set(isr128 as *const () as u64, gdt::KERNEL_CS, 3, 0, true);
+    |                          ++++++++++++
+
+warning: direct cast of function item into an integer
+   --> src/idt.rs:202:24
+    |
+202 |         isr_apic_timer as u64,
+    |                        ^^^^^^
+    |
+help: first cast to a pointer `as *const ()`
+    |
+202 |         isr_apic_timer as *const () as u64,
+    |                        ++++++++++++
+
+warning: direct cast of function item into an integer
+   --> src/idt.rs:209:26
+    |
+209 |         isr_apic_resched as u64,
+    |                          ^^^^^^
+    |
+help: first cast to a pointer `as *const ()`
+    |
+209 |         isr_apic_resched as *const () as u64,
+    |                          ++++++++++++
+
+warning: direct cast of function item into an integer
+   --> src/idt.rs:216:17
+    |
+216 |         isr_tlb as u64,
+    |                 ^^^^^^
+    |
+help: first cast to a pointer `as *const ()`
+    |
+216 |         isr_tlb as *const () as u64,
+    |                 ++++++++++++
+
+warning: direct cast of function item into an integer
+   --> src/idt.rs:223:28
+    |
+223 |         isr_lapic_spurious as u64,
+    |                            ^^^^^^
+    |
+help: first cast to a pointer `as *const ()`
+    |
+223 |         isr_lapic_spurious as *const () as u64,
+    |                            ++++++++++++
+
+warning: suspicious definition of the runtime `memcpy` symbol used by the standard library
+ --> src/libc.rs:8:1
+  |
+8 | pub unsafe extern "C" fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: expected `unsafe extern "C" fn(*mut c_void, *const c_void, usize) -> *mut c_void` (for the current target)
+          found    `unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8`
+  = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memcpy")]`, or `#[link_name = "memcpy"]`
+  = help: allow this lint if the signature is compatible
+  = note: `#[warn(suspicious_runtime_symbol_definitions)]` on by default
+
+warning: suspicious definition of the runtime `memset` symbol used by the standard library
+  --> src/libc.rs:26:1
+   |
+26 | pub unsafe extern "C" fn memset(dst: *mut u8, value: i32, n: usize) -> *mut u8 {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: expected `unsafe extern "C" fn(*mut c_void, i32, usize) -> *mut c_void` (for the current target)
+           found    `unsafe extern "C" fn(*mut u8, i32, usize) -> *mut u8`
+   = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memset")]`, or `#[link_name = "memset"]`
+   = help: allow this lint if the signature is compatible
+
+warning: suspicious definition of the runtime `memmove` symbol used by the standard library
+  --> src/libc.rs:43:1
+   |
+43 | pub unsafe extern "C" fn memmove(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: expected `unsafe extern "C" fn(*mut c_void, *const c_void, usize) -> *mut c_void` (for the current target)
+           found    `unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8`
+   = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memmove")]`, or `#[link_name = "memmove"]`
+   = help: allow this lint if the signature is compatible
+
+warning: suspicious definition of the runtime `memcmp` symbol used by the standard library
+  --> src/libc.rs:66:1
+   |
+66 | pub unsafe extern "C" fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: expected `unsafe extern "C" fn(*const c_void, *const c_void, usize) -> i32` (for the current target)
+           found    `unsafe extern "C" fn(*const u8, *const u8, usize) -> i32`
+   = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memcmp")]`, or `#[link_name = "memcmp"]`
+   = help: allow this lint if the signature is compatible
+
+warning: suspicious definition of the runtime `bcmp` symbol used by the standard library
+  --> src/libc.rs:80:1
+   |
+80 | pub unsafe extern "C" fn bcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: expected `unsafe extern "C" fn(*const c_void, *const c_void, usize) -> i32` (for the current target)
+           found    `unsafe extern "C" fn(*const u8, *const u8, usize) -> i32`
+   = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "bcmp")]`, or `#[link_name = "bcmp"]`
+   = help: allow this lint if the signature is compatible
+
+warning: suspicious definition of the runtime `strlen` symbol used by the standard library
+  --> src/libc.rs:85:1
+   |
+85 | pub unsafe extern "C" fn strlen(s: *const u8) -> usize {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: expected `unsafe extern "C" fn(*const i8) -> usize` (for the current target)
+           found    `unsafe extern "C" fn(*const u8) -> usize`
+   = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "strlen")]`, or `#[link_name = "strlen"]`
+   = help: allow this lint if the signature is compatible
+
+warning: direct cast of function item into an integer
+    --> src/linux.rs:2449:51
+     |
+2449 |         cpu::wrmsr(MSR_LSTAR, linux_syscall_entry as usize as u64);
+     |                                                   ^^^^^^^^
+     |
+help: first cast to a pointer `as *const ()`
+     |
+2449 |         cpu::wrmsr(MSR_LSTAR, linux_syscall_entry as *const () as usize as u64);
+     |                                                   ++++++++++++
+
+warning: variable `PR_SET_VMA` should have a snake case name
+     --> src/linux.rs:17375:9
+      |
+17375 |         PR_SET_VMA => {
+      |         ^^^^^^^^^^ help: convert the identifier to snake case: `pr_set_vma`
+      |
+      = note: `#[warn(non_snake_case)]` (part of `#[warn(nonstandard_style)]`) on by default
+
+warning: `ferrum-kernel` (bin "ferrum-kernel") generated 44 warnings (run `cargo fix --bin "ferrum-kernel" -p ferrum-kernel` to apply 10 suggestions)
+    Finished `release` profile [optimized + debuginfo] target(s) in 8m 30s
+      build/kernel.bin 13217560 bytes
+[6/7] FAT32 ESP (64 MiB)
+      ESP: 2 files          13 217 560 bytes
+[7/7] BIOS disk image
+wrote build/ferrum-bios.img: 512 MiB, kernel 13217560 bytes / 25816 sectors, ESP 133120 sectors, efi=yes, fs=yes (LBA 135168, 786432 sectors)
+layout: kernel relocated to LBA 921600 (+25816 sectors), ESP LBA 2048
+== FerrumFS2 host tools
+    Finished `release` profile [optimized] target(s) in 0.17s
+== FerrumFS2 read-only kernel mount test (ATA + AHCI + NVMe)
+FerrumOS FerrumFS2 read-only kernel mount test
+  host image: 64 MiB FFS2, inline/multi-block/subdir/sparse fixtures
+  ATA boot: /disk and /esp mounted
+  mount ffs2 ata1s /mnt/ffs2 (ferrumfs2, ro)
+  multi-block read matches host bytes (sha256)
+  sparse file: written head/tail survive an unwritten middle
+  checksummed one-block data.bin read without EIO
+  Linux task read 8 MiB sequentially through ATA + FFS2
+  create/mkdir/unlink/write rejected with ReadOnly (EROFS)
+  bad CRC/magic rejected; no mount entry; non-empty umount EBUSY
+  bad version/features/cyclic B-tree rejected with no mount entry
+  out-of-range extent/non-4K rejected; ata1s:1 partitioned mount read
+  Linux task read 8 MiB sequentially through AHCI + FFS2
+  Linux task read 8 MiB sequentially through NVMe + FFS2
+  FFS2 mounted and read on ahci1 and nvme0 (distinct VFS keys)
+  boot disk sha256 unchanged after all scratch-disk mounts
+  PASS FFS2 read-only mount over ATA (ata1s) and partitioned ata1s:1
+  PASS inline, multi-block, subdirectory and sparse reads match host bytes
+  PASS ls/stat/readdir and VFS node keys across /disk, /esp, /mnt/ffs2
+  PASS writes rejected with ReadOnly (EROFS); mount reported ro
+  PASS malformed images rejected without panic or mount entry
+  PASS FFS2 mounts on AHCI (ahci1) and NVMe (nvme0)
+  PASS boot disk sha256 unchanged
+  RESULT: PASS
+  log: /tmp/ferrum-gcc-ddcb/build/fs-ffs2.log
+== FerrumFS2 kernel read-write + COW crash test
+PASS write-offset0 exact, mtime updated (gen 12->13, fsck clean, host-write-back clean)
+PASS write-nonzero-offset exact over a multi-block extent (gen 14, host-write-back clean)
+PASS truncate shrink/grow/shrink-to-inline exact (gen 15, host-write-back clean)
+PASS large-change-set 16 MiB grow commit exact (gen 13, host-write-back clean)
+PASS create+write+file rename exact (gen 22, host-write-back clean)
+PASS mkdir+rename across parents exact (gen 16, host-write-back clean)
+PASS unlink + rmdir exact, non-empty refused (gen 19, host-write-back clean)
+PASS FFS2 chmod/chown committed inode mode/uid/gid (gen 14, host-write-back clean)
+PASS remount+write+truncate exact (gen 16, host-write-back clean)
+PASS read-only mount returns EROFS and leaves the image byte-identical
+PASS FLAG_READ_ONLY image: rw mount EROFS, explicit ro mount readable
+PASS crash stage 1: clean, state=old, gen=12, host-write-back
+PASS crash stage 2: clean, state=old, gen=12, host-write-back
+PASS crash stage 3: clean, state=old, gen=12, host-write-back
+PASS crash stage 5: clean, state=new, gen=13, host-write-back
+PASS crash stage 3: guest remount read the old generation
+PASS crash stage 5: guest remount read the new generation
+PASS crash stage 4: torn pair refused strictly, --recover selected new, --repair-ring clean
+
+FerrumFS2 kernel read-write / crash test
+  18 PASS, 0 FAIL
+  note: fixture: 64 MiB host FFS2 with inline, multi-block, 10 KiB and dir entries
+  note: write0: ffs2stat: gen=13 seq=12 total=16384 free=16108 dirty=0 pending=0 commits=1 total_ms=91 max_ms=91 slow=0 last_meta=4 last_freed=4
+  note: crash stage 1: old gen 12
+  note: crash stage 2: old gen 12
+  note: crash stage 3: old gen 12
+  note: crash stage 5: new gen 13
+== FerrumFS2 xattr + POSIX ACL test (Linux ABI, crash, corruption)
+PASS guest Linux xattr/ACL probe passed (10 -> 63)
+PASS post-guest image is clean (63)
+PASS host ffs2-read decodes user.persist
+PASS host ffs2-read decodes the inherited/default ACL xattr
+PASS host ffs2-write accepts the kernel xattr image and fsck is clean
+PASS crash stage 2: clean old-or-new xattr state=old
+PASS crash stage 5: clean old-or-new xattr state=new
+PASS corrupted xattr value/CRC refused by fsck
+PASS truncated image refused by fsck
+
+FerrumFS2 xattr/POSIX-ACL test
+  9 PASS, 0 FAIL
+== FerrumFS2 persistent snapshots (M2)
+PASS snapshot create publishes one deterministic record
+PASS duplicate snapshot label is rejected
+PASS snapshot list reports id/generation/state/label
+PASS snapshot mounts read-only
+PASS snapshot retains old file data after live overwrite
+PASS snapshot retains the pre-truncate extent size
+PASS snapshot retains a file deleted from the live tree
+PASS snapshot directory listing is the captured generation
+PASS snapshot mount rejects mutation with EROFS
+PASS delete refuses a snapshot that is still mounted
+PASS read-only snapshot detaches despite contents
+PASS snapshot delete commits
+PASS snapshot list is empty after delete
+PASS live file remains the new content
+PASS snapshot lifecycle advanced the superblock generation
+PASS fsck.ffs2 --check clean after snapshot lifecycle
+PASS no snapshot record remains after delete
+PASS host reader sees the exact post-delete live content
+PASS host writer accepts the image after the last snapshot is deleted (host-write-back clean)
+PASS fsck clean with two live snapshots
+PASS host fsck counts two snapshot records
+PASS host snapshot reader returns exact snap1 old bytes
+PASS host snapshot reader returns exact pre-truncate extent bytes
+PASS host snapshot reader returns exact snap2 bytes
+PASS host live reader returns exact new bytes
+PASS host snapshot list names both records
+PASS host writer refuses a snapshot volume explicitly
+PASS snapshot records persist across remount
+PASS snap1 old data persists across remount
+PASS snap2 middle data persists across remount
+PASS deleting one snapshot keeps the other
+PASS snapshot list reflects the single remaining record
+PASS fsck clean with snap2 retained after deleting snap1
+PASS retained snapshot still returns its exact bytes
+PASS last snapshot delete empties the catalog
+PASS fsck clean after deleting the last snapshot
+PASS live data is intact after all snapshots are deleted
+PASS host writer accepts the image after deleting the last persistent snapshot
+PASS crash base image is strict-clean with one snapshot
+PASS crash create stage 3 leaves the old generation without a record
+PASS pre-publication create crash leaves live data unchanged
+PASS crash create stage 5 publishes the snapshot atomically
+PASS post-crash snapshot retains the pre-create bytes
+PASS crash delete stage 3 keeps the snapshot record and pins
+PASS pre-publication delete crash leaves snapshot bytes readable
+PASS crash delete stage 5 publishes removal and the sweep atomically
+PASS crash live write with a snapshot is strict-clean
+PASS post-crash live write has the new bytes
+PASS generation pinning keeps the snapshot old bytes after live COW
+PASS torn primary/backup pair is refused strictly
+PASS fsck --recover selects the new generation with the snapshot intact
+PASS recovered snapshot still returns the captured bytes
+PASS recovered image does not invent unrelated snapshot names
+
+FerrumFS2 snapshot M2 test
+  53 PASS, 0 FAIL
+  note: lifecycle: ffs2snap list /mnt/ffs2 | ffs2snap: 1 snapshot(s) | ffs2snap delete /mnt/ffs2 snap1 | ffs2snap: deleted snap1 (reclaimed 9 blocks)
+== FerrumFS2 fragmented derived trees (multi-level free/refcount)
+fixture: 400 files, 202 free ranges, 21074 free blocks
+RESULT: PASS (0 failure(s))

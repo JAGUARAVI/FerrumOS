@@ -189,7 +189,8 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
         sdk sdk-musl sdk-tcc sdk-rust test-sdk test-sdk-guest test-sdk-shipped test-sdk-cc test-sdk-rust-std test-sdk-full-runtime test-sdk-full test-farm kernel-remote \
         toolchain-image test-toolchain toolchain-pkg test-toolchain-pkg \
-        test-toolchain-full \
+        test-toolchain-full toolchain-gcc-pkg toolchain-pkg-volumes \
+        test-toolchain-package \
         bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-nativedyn test-nativefork test-wayland test-libwayland test-wayland-native test-wayland-tiling test-wayland-clipboard test-desktop test-gui-shell test-settings-gui test-audio test-audio-alsa test-audio-mmap test-audio-session test-x11 x11-artifacts test-de \
         test-gnome-pkg test-webview test-gnome-gpu \
         test-gnome-nested-gpu test-x11-apps \
@@ -768,6 +769,30 @@ toolchain-pkg: $(HOSTFS_BIN) toolchain-image
 	@echo "== self-contained .fpkg layers for the in-guest toolchain"
 	@set -eu; python3 tools/toolchain/make_pkg.py
 
+# Standalone GCC 13.3.0 FERRPKG2 package: tc/gcc plus the gcc/g++ wrappers,
+# installed on top of a split runtime/base that provides tc/sysroot and
+# tc/binutils.  Coexists with the split repository above.
+toolchain-gcc-pkg: $(HOSTFS_BIN) toolchain-image
+	@echo "== standalone GCC 13.3.0 FERRPKG2 package"
+	@set -eu; python3 tools/toolchain/make_pkg.py --gcc-only
+
+# The whole staged tree as one FERRPKG2 package (5,624 files, 1,175,632,108
+# payload bytes) plus the read-only repository FFS2 and a fresh writable
+# target FFS2 used by the single-package gate below.
+toolchain-pkg-volumes: $(HOSTFS_BIN) toolchain-image
+	@echo "== toolchain .fpkg + repository and fresh target FFS2 volumes"
+	@set -eu; python3 tools/toolchain/make_pkg.py --volumes
+
+# Single-package gate: boot with this branch's kernel, install the one
+# FERRPKG2 toolchain package into a fresh FFS2 image, verify every installed
+# file and compile/run from the installed tree on BIOS and UEFI.  Set
+# FERRUM_QEMU_ACCEL=kvm on a host with /dev/kvm; the local-TCG BIOS Clang
+# first-load blocker is independent of this package.
+test-toolchain-package: $(HOSTFS_BIN) $(KERNEL_BIN) $(STAGE1) $(STAGE2) $(ESP_IMG) toolchain-pkg-volumes
+	@echo "== toolchain package install + compile/run gate"
+	@set -eu; python3 tools/toolchain/build_image.py --reuse-stage --boot-only
+	@set -eu; python3 tests/toolchain/guest_toolchain_test.py --package \
+	    --mode both --timeout 1800 --install-timeout 7200
 # Boot an empty FFS2 volume, install the package set through the guest
 # `pkg` manager, then compile and run GCC C/C++17 and Clang C/C++17 from the
 # installed paths.  No host compiler, libc or toolchain path is used at run
@@ -788,13 +813,15 @@ test-toolchain-guest: $(HOSTFS_BIN) $(KERNEL_BIN) $(STAGE1) $(STAGE2) $(ESP_IMG)
 
 # Everything the toolchain lane claims, in one target: the host SDK gate, the
 # guest SDK/full-runtime/TinyCC/Rust-std gates, the staged-volume toolchain
-# gate and the packaged closure.  Each step is also available separately.
+# gate, the packaged split-layer closure and the single-package install gate.
+# Each step is also available separately.
 test-toolchain-full: test-sdk test-sdk-guest test-sdk-cc test-sdk-full-runtime \
-                     test-sdk-rust-std test-toolchain test-toolchain-guest
+                     test-sdk-rust-std test-toolchain test-toolchain-guest \
+                     test-toolchain-package
 	@echo
 	@echo "toolchain-full: host SDK, native runtime, TinyCC, Rust std, staged"
-	@echo "  GCC/Clang/LLVM/Python/Node/Rust and the .fpkg closure all passed"
-
+	@echo "  GCC/Clang/LLVM/Python/Node/Rust, the .fpkg closure and the"
+	@echo "  single-package install/verify/compile gate all passed"
 # Focused crash/kill proof for SYS_FS_TXN group commit: a hard QEMU kill in
 # the middle of a batch must leave the previous superblock selectable and
 # strict-fsck clean; task exit and SIGKILL must publish and clear the batch.
@@ -2580,6 +2607,10 @@ help:
 	@echo "  make toolchain-pkg   build the self-contained .fpkg layers"
 	@echo "  make test-toolchain-pkg install them into an empty FFS2 and compile"
 	@echo "  make test-toolchain-guest full .fpkg closure on BIOS + UEFI (C11/C++17/Rust/Python/Node)"
+	@echo "  make toolchain-gcc-pkg  standalone GCC 13.3.0 FERRPKG2 package"
+	@echo "  make toolchain-pkg-volumes one FERRPKG2 toolchain package + repo/target FFS2"
+	@echo "  make test-toolchain-package install it into fresh FFS2, verify + compile/run"
+	@echo "  make test-toolchain-full the whole toolchain lane (SDK + both package paths)"
 	@echo "  make test-svcd     native service supervisor + svc CLI (BIOS+UEFI)"
 	@echo "  make test-dom      Boa DOM -> browser render + PNG"
 	@echo "  make test-wayland  minimal wl_shm/xdg compositor protocol test (BIOS)"

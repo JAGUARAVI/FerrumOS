@@ -1,0 +1,21 @@
+QEMU/gate 922294 outcome (2026-11-30 UTC)
+
+Parent: python3 -u tests/toolchain/toolchain_pkg_test.py --no-build
+        --data-image /dev/shm/rt/data.img   (cwd /tmp/ferrum-own)
+QEMU:   pid 922294, -m 1536, virtio vd0=/dev/shm/rt/data.img,
+        vd1=/tmp/ferrum-own/build/toolchain-repo.img
+Start:  ~12:23 (4h13m elapsed at 16:37)
+Install: 21 leaf packages + umbrella/resolver all exit 0; see
+        runtimes-install-21-packages.log (timings).
+pkg check start: 16:12:38
+Last serial marker:
+        ferrum:/# run /bin/pkg check
+        run: pid 2 started
+Gate result at 17:12:38 (3600 s pkg-check limit):
+        TOOLCHAIN-PKG: FAIL: pkg-check-disk: non-zero or missing exit
+        TOOLCHAIN-PKG: FAIL
+Gate exit: FAIL (script returns 1).  QEMU was gone by 17:13.
+Elapsed at failure: ~4h49m gate / 3600 s in pkg check.
+The guest was still making progress (QEMU ~72% CPU, rchar grew from
+63.0 GB to 71.8 GB during the check); this is a timeout, not a check
+failure.  The serial work directory was removed by the gate on exit.
