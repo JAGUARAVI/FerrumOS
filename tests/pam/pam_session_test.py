@@ -177,11 +177,22 @@ def type_text(s, text: str) -> None:
 
 def greeter_rect(s, name: bytes, timeout: float = 60,
                  start: int = 0) -> tuple[int, int, int, int]:
+    """Field geometry published by the greeter.
+
+    Prefer a line printed after `start`, but the greeter keeps the same layout
+    across a failed-login repaint and does not always re-publish it, so fall
+    back to the most recent earlier line.  The coordinates are fixed by the
+    greeter's layout code, not by the attempt number.
+    """
     pattern = (rb"GREETER-" + name +
                rb" x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)")
     end = time.time() + timeout
     while time.time() < end:
-        m = re.search(pattern, all_text(s)[start:])
+        text = all_text(s)
+        m = re.search(pattern, text[start:])
+        if m:
+            return tuple(int(v) for v in m.groups())
+        m = re.search(pattern, text)
         if m:
             return tuple(int(v) for v in m.groups())
         time.sleep(0.1)
