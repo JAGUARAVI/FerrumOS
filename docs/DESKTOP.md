@@ -515,15 +515,44 @@ The compositor now runs a real per-output frame clock over DRM:
   damage_only=N full=N full_pct=N damage_pixels=N full_frame_pixels=N
   interval_ms=N last_frame_us=N` is logged at shutdown.
 
-The gate `tests/wayland/desktop_test.py` prints the measured table row. The
-firmware-framebuffer and heap (`--headless`) scanouts have no page flip, so
-they keep the synchronous `DIRTYFB` path and `interval_ms=0`; a callback
+The gate `tests/wayland/desktop_test.py` prints the measured counters. On
+BIOS TCG q35/virtio-gpu at 1280x800, two consecutive runs measured
+`frames=48 flips=60 completed=59 coalesced=14..25 damage_only=48 full=0
+full_pct=0`: every frame was a damage-limited composite, no full redraws.
+
+Commit-to-callback cost, same 120-frame `wlclient-native` workload and host,
+three builds (`tests/wayland/perf_test.py`, TCG, one guest at a time):
+
+| Build | client_ms | us/frame | qemu CPU s | wall s |
+|---|---:|---:|---:|---:|
+| before (no frame clock) | 8866 | 73883 | 3.17 | 12.19 |
+| after, `--no-pacing` | 7667 | 63891 | 2.99 | 10.87 |
+| after, paced (default) | 18178 | 151483 | 3.91 | 25.11 |
+
+The `--no-pacing` build is the honest like-for-like comparison (present on
+every commit): the added per-output bookkeeping and flip-event drain did not
+slow the commit path (63.9 vs 73.9 us/frame). The default paced build is
+*slower per client frame* by design: it rate-limits presentation to the 60 Hz
+frame interval and coalesces up to 25/120 commits, trading wall time for a
+stable frame cadence and real completion-driven callbacks. Neither row is a
+physical-hardware claim.
+
+The firmware-framebuffer and heap (`--headless`) scanouts have no page flip,
+so they keep the synchronous `DIRTYFB` path and `interval_ms=0`; a callback
 there still fires after composite.
 
 Not claimed: vblank timestamps (`DRM_CAP_TIMESTAMP_MONOTONIC = 0`), multi-CRTC
 vblank routing, atomic commits, async flips, hardware cursor/overlay planes,
 or a second physical CRTC. The synthetic companion head is mirrored onto the
 one virtio-gpu scanout.
+
+Runtime **hotplug is absent at the session level**. The compositor has a
+`set_companion_output(on)` path that would announce/retract the second
+`wl_output` with `wl_registry.global`/`global_remove` and `wl_surface.leave`,
+but no control surface is wired to it, and the kernel DRM driver has no
+connector hotplug event (`docs/DRIVERS.md`: "no hotplug" on the KMS side).
+The two outputs are configured at startup with `--output WxH`; adding or
+removing a head while a client is connected is not exercised by any gate.
 
 ### Window and input policy
 
@@ -1875,6 +1904,67 @@ service manager, `/dev/tty*` VT control and an Xorg/VT display server.
 Ferrum has a bounded logind façade for the native DM and rootless Xwayland,
 not systemd's implementation or VT ownership.  No stock-SDDM login, greeter
 screenshot, systemd, VT or Xorg parity is claimed.
+
+### Gate status (measured 2026-12-05)
+
+`make test-wayland-desktop` (BIOS q35, virtio-gpu, QMP) passes and prints:
+
+```
+WL-DESKTOP-OUTPUT-EVENTS names=2 descs=2 bad=0
+WL-DESKTOP-SECOND-OUTPUT present name=FERRUM-2 scale=1 mode=640x480
+WL-DESKTOP-XDG-OUTPUT index=1 logical=640x480 at=1280,0 done=1
+WL-DESKTOP-LAYERS bg=1 bar=1 bar_size=1280x52 note=1
+WL-DESKTOP-DECORATION-OK mode=1
+WL-DESKTOP-ACTIVATION token=yes surface=15
+WL-DESKTOP-CONSTRAINTS lock=1 confine=1
+WL-DESKTOP-TABLET devices=0 tools=0
+WL-DESKTOP-PRIMARY select=59 offer=1 payload=15
+WL-DESKTOP-DATA-CONTROL source=64 device=65
+WL-DESKTOP-FOREIGN export=1
+WL-DESKTOP-IDLE inhibit=1
+WL-DESKTOP-GAMMA failed=1
+WL-DESKTOP-KEYMAP format=1 size=66503
+WL-DESKTOP-RESULT pass
+frame clock: frames=48 flips=60 completed=59 coalesced=17 damage_only=48 full=0 full_pct=0
+PASS protocol errors (10 probes): only the offending client dropped, compositor alive
+```
+
+The keymap size 66,503 is the host-generated German layout (`xkbcli
+compile-keymap --layout de`), so `--keymap de` really delivers a different
+keymap than the 64,756-byte US one.  The gate also proves client-death cleanup (every layer destroyed, primary
+selection cleared, a new client still connects) and protocol-error handling:
+ten invalid desktop-extension requests (layer role conflict, invalid layer,
+already-constructed surface, bad anchor, oversized layer, bad keyboard
+interactivity, double pointer constraint, invalid decoration mode, activation
+token reuse, xdg-foreign on a non-toplevel) each produce a `wl_display.error`,
+disconnect only that client, and leave the compositor serving.
+
+The other wayland gates were re-run on the final source: `test-wayland`,
+`test-libwayland`, `test-wayland-native` and `test-wayland-clipboard` pass
+(`test-wayland` needed one re-run: a single guest reset at the sub-sibling
+protocol probe under host load, passing cleanly the second time).
+`test-wayland-tiling` fails at the same `WL-TILE-COMMIT three` wait with the
+pre-change binary as with this one, twice each, under a host load average
+above 18 with up to ten concurrent guest builds from other lanes; it is a
+TCG scheduling timeout in the third client's tile-commit handshake, not a
+tiling-logic regression (this work does not modify the tiling code).  It is
+reported as a flake, not as green.
+
+The X11 apps gate (`make test-x11-apps`, BIOS stage) was run four times
+against this compositor.  The first run exposed a real regression: the
+compositor sent `wl_output` `description` at event index 6, libwayland
+rejects it as "interface 'wl_output' has no event 6", and Xwayland dropped
+the connection.  After fixing the indices to name=4 / description=5,
+Xwayland connected, the EWMH WM became ready, and successive runs passed
+xrdb, xdpyinfo, setxkbmap, MIT-SHM, PRIMARY+CLIPBOARD selection, three
+simultaneous xev clients, XI2 raw events and XTEST.  The runs then hit
+timing-sensitive steps (one at the xdg-activation `act-xev` exit, two at the
+ConfigureRequest resize / resize-client exit) on a host at load average
+10-19 with up to ten guest builds from other lanes.  A baseline-compositor
+run under the same load failed *earlier* (at `xdpyinfo`).  The wl_output fix
+is proven necessary and correct, Xwayland stays up through the core X11
+suite, but the full X11 apps gate is **not** reported green here; the
+resize and activation steps need a quiet host or a re-run.
 
 ## Captures
 QMP captures: [Ferrum Nocturne shell](screenshot-desktop.png), [typed display-manager greeter](screenshot-dm-greeter.png), [display-manager desktop session](screenshot-dm-desktop.png), [Sway 1.9 + GTK3 session through the SDDM-class gate](screenshot-dm-sddm-sway.png), [rootless Xwayland X11 probe through the display manager](screenshot-dm-x11.png), [greeter after logout](screenshot-dm-return.png), [real PTY terminal](screenshot-terminal.png), [framebuffer desktop](screenshot-gui.png), [GTK4 hello window](screenshot-gtk4.png), and the [browser Wayland toplevel](../tests/screenshots/evidence-2026-11-24-browser/browser-wayland.png).  The dated 2026-11-24 gallery, including launcher, System Monitor, drag/maximize/snap/workspace and Wayland frames, is in [`tests/screenshots/evidence-2026-11-24/`](../tests/screenshots/evidence-2026-11-24/) with a per-gate manifest in [`tests/screenshots/README.md`](../tests/screenshots/README.md).

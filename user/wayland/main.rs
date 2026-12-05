@@ -85,6 +85,7 @@ fn usage() -> ! {
     eprintln!("  --output WxH         add a synthetic companion output (multi-output)");
     eprintln!("  --scale N            first output fractional scale in 1/120 units");
     eprintln!("  --keymap us|de       seat layout (alternate needs /disk/share/xkb/de.xkb)");
+    eprintln!("  --no-pacing          present on every commit without the frame clock");
     std::process::exit(2);
 }
 
@@ -130,6 +131,7 @@ fn main() {
     let mut extra_output: Option<(i32, i32)> = None;
     let mut output_scale120: u32 = 120;
     let mut keymap_layout: u8 = 0;
+    let mut no_pacing = false;
     let args: Vec<String> = std::env::args().collect();
     let mut i = 1;
     while i < args.len() {
@@ -210,6 +212,7 @@ fn main() {
                 }
                 output_scale120 = n;
             }
+            "--no-pacing" => no_pacing = true,
             "--keymap" => {
                 i += 1;
                 match args.get(i).map(|s| s.as_str()) {
@@ -294,7 +297,7 @@ fn main() {
     if let Some((ow, oh)) = extra_output {
         server.add_synthetic_output(ow, oh, output_scale120);
     }
-    server.set_frame_pacing(server.scanout_backend() == "drm");
+    server.set_frame_pacing(server.scanout_backend() == "drm" && !no_pacing);
     if keymap_layout == 1 {
         // The alternate layout is only available when its compiled keymap is
         // staged; otherwise the fallback is the US keymap from Server::new.

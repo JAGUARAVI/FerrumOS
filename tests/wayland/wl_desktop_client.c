@@ -141,6 +141,7 @@ struct client {
     uint32_t outputs[4];
     int noutputs;
     int out_mode_w[4], out_mode_h[4], out_scale[4];
+    int out_name_seen, out_desc_seen, bad_output_event;
     char out_name[4][64];
     uint32_t xdg_out_mgr;
     uint32_t xdg_out_obj[4];
@@ -435,9 +436,21 @@ static void handle_event(struct client *c, uint32_t obj, uint16_t op,
         else if (op == 1) {
             rd_u32(&r, &a); rd_i32(&r, &ia); rd_i32(&r, &ib); rd_i32(&r, &ic);
             c->out_mode_w[idx] = ia; c->out_mode_h[idx] = ib;
-        } else if (op == 5) {
+        } else if (op == 4) {
             rd_string(&r, s1, sizeof(s1));
             snprintf(c->out_name[idx], sizeof(c->out_name[0]), "%s", s1);
+            c->out_name_seen++;
+        } else if (op == 5) {
+            rd_string(&r, s1, sizeof(s1));
+            c->out_desc_seen++;
+        } else if (op <= 5) {
+            /* geometry(0) and done(2): decode nothing, but they are legal. */
+        } else {
+            /* wl_output v4 has exactly six events.  An event index above 5
+               means the compositor is past the advertised version and a real
+               libwayland client (Xwayland) would refuse the connection. */
+            fprintf(stderr, "WL-DESKTOP-BAD-OUTPUT-EVENT op=%u\n", op);
+            c->bad_output_event = 1;
         }
         return;
     }
@@ -1143,6 +1156,8 @@ int main(int argc, char **argv) {
     }
 
     /* Final summary */
+    printf("WL-DESKTOP-OUTPUT-EVENTS names=%d descs=%d bad=%d\n",
+           c->out_name_seen, c->out_desc_seen, c->bad_output_event);
     printf("WL-DESKTOP-SUMMARY outputs=%d xdg_out=%d layers=%d decor=%d activation=%d "
            "constraints=%d,%d tablet_devices=%d primary=%d data_control=%d foreign=%d "
            "idle=%d gamma_failed=%d sync=%d keymap=%d errors=%d\n",
@@ -1177,6 +1192,8 @@ int main(int argc, char **argv) {
     if (!c->gamma_failed) ok = 0;
     if (!c->keyboard_seen) ok = 0;
     if (c->got_error) ok = 0;
+    if (c->bad_output_event) ok = 0;
+    if (c->out_name_seen < 2 || c->out_desc_seen < 2) ok = 0;
     printf("WL-DESKTOP-RESULT %s\n", ok ? "pass" : "fail");
     snprintf((char *)c->rx, sizeof(c->rx), "%s", ok ? "ok" : "fail");
     return ok ? 0 : 1;

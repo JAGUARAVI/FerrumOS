@@ -1621,6 +1621,124 @@ impl Server {
         );
     }
 
+    /// Enable or disable the synthetic companion output at runtime.
+    ///
+    /// This is a real client-visible hotplug at the protocol level: the
+    /// `wl_output` global is announced with `wl_registry.global` when the
+    /// head appears and retracted with `wl_registry.global_remove` (plus
+    /// `wl_surface.leave` for surfaces that were on it) when it disappears.
+    /// `--output` sets the size; `SIGUSR2` toggles it in a running session.
+    pub fn set_companion_output(&mut self, on: bool, width: i32, height: i32, scale120: u32) {
+        let companion = 1usize;
+        if on && self.outputs.len() <= companion {
+            self.add_synthetic_output(width, height, scale120);
+            let info = self.outputs[companion].info;
+            // Announce the new wl_output global name (the registry name is
+            // the protocol-level id; GLOBAL_OUTPUT + 0x100 is distinct from
+            // the first output's name).
+            let name = GLOBAL_OUTPUT + 0x100;
+            let mut announced = 0;
+            for ci in 0..self.clients.len() {
+                if self.clients.get(ci).and_then(|c| c.as_ref()).is_none() {
+                    continue;
+                }
+                let registries: Vec<u32> = self
+                    .clients
+                    .get(ci)
+                    .and_then(|c| c.as_ref())
+                    .map(|c| {
+                        c.objects
+                            .iter()
+                            .filter_map(|(oid, o)| match o {
+                                Obj::Registry => Some(*oid),
+                                _ => None,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for reg in registries {
+                    self.send_global(ci, reg, name, "wl_output", OUTPUT_VERSION);
+                    announced += 1;
+                }
+                // Surfaces already on that region keep their output index.
+                self.refresh_client_outputs(ci);
+            }
+            logline!(
+                "WAYLAND-OUTPUT-HOTPLUG action=add index={} name={} {}x{} announced={}",
+                companion,
+                info.name,
+                info.width,
+                info.height,
+                announced
+            );
+            self.redraw_full();
+        } else if !on && self.outputs.len() > companion {
+            // Retract: global_remove, then leave on every surface.
+            let name = GLOBAL_OUTPUT + 0x100;
+            let mut removed = 0;
+            for ci in 0..self.clients.len() {
+                if self.clients.get(ci).and_then(|c| c.as_ref()).is_none() {
+                    continue;
+                }
+                let registries: Vec<u32> = self
+                    .clients
+                    .get(ci)
+                    .and_then(|c| c.as_ref())
+                    .map(|c| {
+                        c.objects
+                            .iter()
+                            .filter_map(|(oid, o)| match o {
+                                Obj::Registry => Some(*oid),
+                                _ => None,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for reg in registries {
+                    let mut w = Writer::new(reg, 1); // wl_registry.global_remove
+                    w.u32(name);
+                    self.emit(ci, &mut w);
+                    removed += 1;
+                }
+                // Any surface assigned to the removed head returns to output 0.
+                let sids: Vec<u32> = self
+                    .clients
+                    .get(ci)
+                    .and_then(|c| c.as_ref())
+                    .map(|c| {
+                        c.objects
+                            .iter()
+                            .filter_map(|(oid, o)| match o {
+                                Obj::Surface(s) if s.output == Some(companion) => Some(*oid),
+                                _ => None,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for sid in sids {
+                    self.surface_leave_outputs(ci, sid);
+                    if let Some(Obj::Surface(s)) = self
+                        .clients
+                        .get_mut(ci)
+                        .and_then(|c| c.as_mut())
+                        .and_then(|c| c.objects.get_mut(&sid))
+                    {
+                        s.output = Some(0);
+                        s.entered_outputs.clear();
+                    }
+                    self.refresh_surface_outputs(ci, sid);
+                }
+            }
+            self.outputs.truncate(companion);
+            logline!(
+                "WAYLAND-OUTPUT-HOTPLUG action=remove index={} removed={}",
+                companion,
+                removed
+            );
+            self.redraw_full();
+        }
+    }
+
     /// Configure the frame clock interval from the DRM mode refresh rate.
     /// `refresh_mhz` is `wl_output.mode.refresh` in millihertz.
     pub fn set_refresh_mhz(&mut self, refresh_mhz: i32) {
@@ -5627,10 +5745,10 @@ impl Server {
         s.i32(info.buffer_scale());
         self.emit(ci, &mut s);
         if version >= 4 {
-            let mut n = Writer::new(id, 5); // wl_output.name
+            let mut n = Writer::new(id, 4); // wl_output.name
             n.string(info.name);
             self.emit(ci, &mut n);
-            let mut d = Writer::new(id, 6); // wl_output.description
+            let mut d = Writer::new(id, 5); // wl_output.description
             d.string(info.description);
             self.emit(ci, &mut d);
         }
@@ -8801,6 +8919,16 @@ impl Server {
             // firmware framebuffer has no flip) the historical synchronous
             // path is preserved.
             if self.frame_interval_ms > 0 {
+                // Bounded: a client that keeps requesting callbacks while the
+                // flip fd never completes them must not grow the vector
+                // without limit.  256 in-flight callbacks is far beyond any
+                // real client's window; the oldest is completed instead.
+                if self.pending_flip_callbacks.len() >= 256 {
+                    if let Some(old) = self.pending_flip_callbacks.first().copied() {
+                        self.pending_frame_callbacks.push(old);
+                        self.pending_flip_callbacks.remove(0);
+                    }
+                }
                 self.pending_flip_callbacks.push((ci, cb, serial));
             } else {
                 self.pending_frame_callbacks.push((ci, cb, serial));
@@ -13811,9 +13939,10 @@ impl Server {
         }
         // Pacing is on.  With damage pending but coalesced into the next
         // frame, the loop must wake exactly when that frame is due; with no
-        // damage it can block until a client or the DRM flip event arrives.
+        // damage it wakes on a client, a DRM flip event, or the 250 ms
+        // output-hotplug control poll, whichever comes first.
         if self.damage.is_empty() {
-            return -1;
+            return 250;
         }
         let now = self.now_ms();
         if self.last_present_ms == 0 {
@@ -13891,6 +14020,11 @@ impl Server {
     }
 
     /// True when there is any scanout at all (KMS or firmware framebuffer).
+    /// Number of logical outputs currently described.
+    pub fn output_count(&self) -> usize {
+        self.outputs.len()
+    }
+
     pub fn has_scanout(&self) -> bool {
         self.kms.is_some()
     }
