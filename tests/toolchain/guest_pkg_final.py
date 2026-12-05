@@ -508,7 +508,7 @@ def program_steps(s: Session, timeout: float) -> None:
           "PYMOD-SOCKET-OK loopback=1"], max(timeout, 1800)),
         ("static-c-compile",
          f"linux /disk/bin/dash /disk/tc/wrap/clang -std=c11 -O2 -pthread "
-         f"-static -no-pie -Wl,-Ttext-segment=0x400000 "
+         f"-static -no-pie -Wl,--image-base=0x400000 "
          f"-o {out}/staticc /disk/tc/src/staticc.c -lm", [],
          max(timeout, 1800)),
         ("static-c-run", f"linux {out}/staticc",
@@ -516,7 +516,7 @@ def program_steps(s: Session, timeout: float) -> None:
           "buf=static-7-1.41 sqrt=12.0 OK"], 900),
         ("static-cxx-compile",
          f"linux /disk/bin/dash /disk/tc/wrap/clang++ -std=c++17 -O2 "
-         f"-pthread -static -no-pie -Wl,-Ttext-segment=0x400000 -o {out}/staticprobe "
+         f"-pthread -static -no-pie -Wl,--image-base=0x400000 -o {out}/staticprobe "
          f"/disk/tc/src/staticprobe.cpp", [], max(timeout, 2400)),
         ("static-cxx-run", f"linux {out}/staticprobe",
          ["STATIC counts=3 sorted=13579 doubled=abab twice=42 "

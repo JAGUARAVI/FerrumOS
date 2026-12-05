@@ -762,11 +762,12 @@ specialised), `std::map`, `std::vector`, `std::sort`, `std::accumulate`,
 and caught `std::runtime_error`, `std::function` over a function and a lambda,
 and `std::thread`.  It is compiled with
 `wrap/clang++ -std=c++17 -pthread -static -no-pie
--Wl,-Ttext-segment=0x400000` inside the guest.  Two flags are load-bearing:
+-Wl,--image-base=0x400000` inside the guest.  Two flags are load-bearing:
 `-static` alone still emits an ET_DYN PIE, and even `-no-pie` leaves the
 first `PT_LOAD` at `0x200000`, below the 4 MiB Linux low window.  Linux
 would refuse to map an image there too, so the kernel returns `ENOEXEC`;
-`-Ttext-segment=0x400000` places the ET_EXEC at the window base.  The gate
+`-Wl,--image-base=0x400000` places the ET_EXEC at the window base
+(lld rejects GNU `-Ttext-segment`).  The gate
 requires:
 
 * the program prints `STATIC OK` and exits 0;

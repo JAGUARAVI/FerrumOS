@@ -194,9 +194,10 @@ COMMANDS = [
      # -no-pie and an explicit text segment: this toolchain's `-static`
      # emits an ET_DYN, and even `-no-pie` leaves the first PT_LOAD at
      # 0x200000, below the 4 MiB Linux low window.  Linux itself would refuse
-     # to map it there; -Ttext-segment puts the image at 0x400000.
+     # to map it there; --image-base puts the image at 0x400000 (lld
+     # rejects GNU -Ttext-segment).
      "linux /disk/bin/dash /disk/tc/wrap/clang -std=c11 -O2 -pthread "
-     "-static -no-pie -Wl,-Ttext-segment=0x400000 "
+     "-static -no-pie -Wl,--image-base=0x400000 "
      "-o /disk/tc/out/staticc /disk/tc/src/staticc.c -lm",
      [], 1200),
     ("static-c-run",
@@ -205,7 +206,7 @@ COMMANDS = [
       "buf=static-7-1.41 sqrt=12.0 OK"], 600),
     ("static-cxx-compile",
      "linux /disk/bin/dash /disk/tc/wrap/clang++ -std=c++17 -O2 -pthread "
-     "-static -no-pie -Wl,-Ttext-segment=0x400000 "
+     "-static -no-pie -Wl,--image-base=0x400000 "
      "-o /disk/tc/out/staticprobe /disk/tc/src/staticprobe.cpp",
      [], 1800),
     ("static-cxx-run",
