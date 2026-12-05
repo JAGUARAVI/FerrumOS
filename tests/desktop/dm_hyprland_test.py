@@ -162,6 +162,7 @@ def packages_ready() -> bool:
         "bin/weston-terminal",
         "etc/xdg/foot/foot.ini",
         "bin/sh",
+        "bin/de-term",
         "bin/de-layer-bar",
         "bin/hypr-session",
         "usr/share/wayland-sessions/hyprland.desktop",
@@ -177,6 +178,7 @@ def packages_ready() -> bool:
         (os.path.join(BUILD, "hyprprobe"), "bin/hyprprobe"),
         (os.path.join(BUILD, "hypr-session"), "bin/hypr-session"),
         (os.path.join(BUILD, "de-layer-bar"), "bin/de-layer-bar"),
+        (os.path.join(BUILD, "de-term"), "bin/de-term"),
         (os.path.join(ROOT, "system", "hyprland", "hyprland.conf"),
          "etc/hypr/hyprland.conf"),
         (os.path.join(ROOT, "system", "sessions", "wayland-sessions",
@@ -835,7 +837,7 @@ def main() -> int:
         # marker.  Wait for it to appear instead of sampling once.
         r = probe(s, "clients")
         for _ in range(48):
-            if b"class=foot" in r or b"class=org.freedesktop.weston" in r:
+            if b"class=de-term" in r or b"class=foot" in r or b"class=org.freedesktop.weston" in r:
                 break
             time.sleep(5.0)
             r = probe(s, "clients")
@@ -853,7 +855,8 @@ def main() -> int:
         # must all be present in Hyprland's own client list.  foot and the bar
         # are the two classes the earlier gate only had as a claim.
         classes_joined = b" ".join(client_classes).lower()
-        if b"foot" not in classes_joined and b"org.freedesktop.weston" not in classes_joined:
+        if (b"de-term" not in classes_joined and b"foot" not in classes_joined
+                and b"org.freedesktop.weston" not in classes_joined):
             termlog = cmd(s, "run /bin/cat /tmp/foot.log", 120)
             psout = cmd(s, "run /bin/ps", 120)
             fail("Hyprland does not list the terminal client:\n"

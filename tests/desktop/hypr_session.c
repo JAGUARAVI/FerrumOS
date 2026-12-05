@@ -28,7 +28,7 @@
 #include <sys/wait.h>
 #include <time.h>
 
-#define TERMINAL "/disk/bin/weston-terminal"
+#define TERMINAL "/disk/bin/de-term"
 #define TERM_TITLE "FERRUM TERMINAL"
 #define BAR "/disk/bin/de-layer-bar"
 #define BAR_CONFIG "/disk/etc/xdg/waybar/config.jsonc"
@@ -89,22 +89,11 @@ int main(void)
 {
     /* Two terminals tile under `layout = master`: with a single tiled
      * client there is no stack, so the Super+J master/stack swap would be
-     * unobservable.  weston-terminal is a real xdg-shell terminal emulator:
-     * it runs $SHELL (set to the packaged Linux-ABI /disk/bin/sh above) in a
-     * PTY and keeps its window while the shell lives. */
-    char *term1[] = {
-        (char *)TERMINAL,
-        (char *)"--font-size=11",
-        (char *)"--shell=/disk/bin/sh",
-        NULL,
-    };
+     * unobservable.  de-term is the in-tree Wayland terminal emulator (PTY +
+     * wl_shm cell grid); it needs only the shipped 8x16 font. */
+    char *term1[] = { (char *)TERMINAL, NULL };
     pid_t term1_pid = spawn(term1, "TERMINAL", TERM_SHELL);
-    char *term2[] = {
-        (char *)TERMINAL,
-        (char *)"--font-size=11",
-        (char *)"--shell=/disk/bin/sh",
-        NULL,
-    };
+    char *term2[] = { (char *)TERMINAL, NULL };
     pid_t term2_pid = spawn(term2, "TERMINAL2", TERM_SHELL);
 
     if (access(BAR, X_OK) == 0) {

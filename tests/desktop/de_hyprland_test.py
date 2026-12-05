@@ -186,8 +186,12 @@ def build_components(skip_packages: bool) -> None:
     run([scanner, "private-code", xml, proto])
     xdg = "/usr/share/wayland-protocols/stable/xdg-shell/xdg-shell.xml"
     xdg_proto = os.path.join(BUILD, "xdg-shell-protocol.c")
-    if os.path.exists(xdg) and not os.path.exists(xdg_proto):
-        run([scanner, "private-code", xdg, xdg_proto])
+    xdg_hdr = os.path.join(BUILD, "xdg-shell-client-protocol.h")
+    if os.path.exists(xdg):
+        if not os.path.exists(xdg_proto):
+            run([scanner, "private-code", xdg, xdg_proto])
+        if not os.path.exists(xdg_hdr):
+            run([scanner, "client-header", xdg, xdg_hdr])
     wayland_cflags = subprocess.run(["pkg-config", "--cflags", "wayland-client"],
                                     capture_output=True, text=True,
                                     check=True).stdout.split()
@@ -200,6 +204,13 @@ def build_components(skip_packages: bool) -> None:
     run(["gcc", "-O2", "-Wall", "-Wextra", "-D_GNU_SOURCE",
          "-I" + BUILD, *wayland_cflags, *bar_srcs, "-o",
          os.path.join(BUILD, "de-layer-bar"), *wayland_libs])
+    # In-tree Wayland terminal emulator: xdg-toplevel + wl_shm cell grid +
+    # kernel PTY.  Built against the same xdg-shell stubs as the bar.
+    out("  build terminal emulator")
+    run(["gcc", "-O2", "-Wall", "-Wextra", "-D_GNU_SOURCE",
+         "-I" + os.path.join(ROOT, "tests", "desktop"), "-I" + BUILD,
+         os.path.join(ROOT, "tests/desktop/de_term.c"), xdg_proto,
+         "-o", os.path.join(BUILD, "de-term"), *wayland_libs])
     # Session helper: starts the terminal and bar, then execs the GTK client.
     # Rebuilt unconditionally: a stale helper silently omits a client class
     # and the gate would then assert against the wrong session topology.

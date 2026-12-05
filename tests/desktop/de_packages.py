@@ -290,6 +290,12 @@ def package_hyprland(out: str, stage_root: str) -> str:
     else:
         raise SystemExit("busybox missing; the session terminal needs a "
                          "Linux-ABI /bin/sh")
+    term = os.path.join(BUILD, "de-term")
+    if os.path.exists(term):
+        add_binary(stage, term, "bin/de-term", libs=False)
+    else:
+        raise SystemExit("de-term missing: " + term +
+                         " (run the Hyprland gate build step)")
     bar = os.path.join(BUILD, "de-layer-bar")
     if os.path.exists(bar):
         add_binary(stage, bar, "bin/de-layer-bar", libs=False)
