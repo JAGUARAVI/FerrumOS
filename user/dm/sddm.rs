@@ -1374,9 +1374,18 @@ fn logind_lock_all(dm: &mut Dm) -> bool {
         sddm_log!("SDDM-LOCK-FAIL reason=no-logind");
         return false;
     };
+    // `LockSessions` returns success even with zero sessions ('Lock' is
+    // emitted per live session), so ask logind for the real session list and
+    // report NONE when there is nothing to lock.  The greeter itself has no
+    // session; a lock request there is a truthful "no active session".
+    let active = login1::list_sessions(c).map(|v| v.len()).unwrap_or(0);
+    if active == 0 {
+        sddm_log!("SDDM-LOCK-NONE action=LockSessions sessions=0");
+        return false;
+    }
     match login1::call_manager(c, "LockSessions", "", &[]) {
         Ok(m) if m.kind != wire::TYPE_ERROR => {
-            sddm_log!("SDDM-LOCK-OK action=LockSessions");
+            sddm_log!("SDDM-LOCK-OK action=LockSessions sessions={}", Dec(active as i64));
             true
         }
         Ok(m) => {

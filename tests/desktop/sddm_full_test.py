@@ -651,7 +651,7 @@ def run(work: str, image: str, keep: bool) -> tuple[bool, str, bytes]:
         click(s, lock[0] + lock[2] // 2, lock[1] + lock[3] // 2, sw, sh)
         expect(s, b"SDDM-GREETER-LOCK-REQUEST", kstart, 120)
         expect(s, b"SDDM-LOCK-REQUEST", kstart, 120)
-        expect(s, b"SDDM-LOCK-NONE", kstart, 120)
+        expect(s, b"SDDM-LOCK-NONE action=LockSessions sessions=0", kstart, 180)
         expect(s, b"SDDM-GREETER-LOCK-RESULT result=NONE", kstart, 120)
         transcript += bytes(s.serial.all)[kstart:]
         out("  PASS greeter Lock button reached logind (no active session -> NONE)")

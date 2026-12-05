@@ -1372,9 +1372,14 @@ fn logind_lock_all(dm: &mut Dm) -> bool {
         gdm_log!("GDM-LOCK-FAIL reason=no-logind");
         return false;
     };
+    let active = login1::list_sessions(c).map(|v| v.len()).unwrap_or(0);
+    if active == 0 {
+        gdm_log!("GDM-LOCK-NONE action=LockSessions sessions=0");
+        return false;
+    }
     match login1::call_manager(c, "LockSessions", "", &[]) {
         Ok(m) if m.kind != wire::TYPE_ERROR => {
-            gdm_log!("GDM-LOCK-OK action=LockSessions");
+            gdm_log!("GDM-LOCK-OK action=LockSessions sessions={}", Dec(active as i64));
             true
         }
         Ok(m) => {
