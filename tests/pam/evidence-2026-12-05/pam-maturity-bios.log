@@ -1,0 +1,534 @@
+FerrumOS BIOS loader
+  e820: 0009
+  kernel: loaded
+  vbe: VGA text fallback
+  entering long mode
+
+FerrumOS kernel 0.1 (monolithic Rust)
+handoff @ 0x6000  loader=BIOS  fb=0x0x0 @ 0x0  rsdp=0x0
+  e820 base=0x0000000000 len=0x000009fc00 type=1
+  e820 base=0x000009fc00 len=0x0000000400 type=2
+  e820 base=0x00000f0000 len=0x0000010000 type=2
+  e820 base=0x0000100000 len=0x005fedf000 type=1
+  e820 base=0x005ffdf000 len=0x0000021000 type=2
+  e820 base=0x00b0000000 len=0x0010000000 type=2
+  e820 base=0x00fed1c000 len=0x0000004000 type=2
+  e820 base=0x00fffc0000 len=0x0000040000 type=2
+  e820 base=0xfd00000000 len=0x0300000000 type=2
+  physical memory: 1535 MiB usable in 9 entries
+  cpu: AuthenticAMD QEMU TCG CPU version 2.5+
+  features: nx=true smep=true smap=true apic=true invtsc=false pcid=false invpcid=false xsave=true avx=true pku=true
+  paging: low identity map 0..8 GiB, pml4=0x1e43000
+  modules: 16 MiB arena at 0x0006000000 (text RX, data RW+NX)
+secretmem: 8 MiB pool at 0x7000000, removed from the direct map
+frame: dense DB 393183 frames x 16 B = 6144 KiB @ 0x5800000 (no hash cap, no global lock)
+frame: selftest ok
+  paging: identity map up to 64 GiB (1 GiB pages above 8 GiB), bitmap 48 KiB @ 0x5000000
+  pmm: 1535 MiB usable, 1428 MiB free (0 MiB above 8 GiB), cap 65536 MiB
+FerrumOS 0.1  monolithic x86_64 Rust kernel
+  boot: BIOS   display: VGA text   cpu: QEMU TCG CPU version 2.5+
+  memory: 1535 MiB usable, 1428 MiB free (0 MiB >8 GiB), 78992 KiB reserved, cap 65536 MiB
+  paging: 64 GiB identity map (1 GiB pages above 8 GiB), NX=true SMEP=true
+  heap: bitmap pages + slab caches, stress=true (1607 allocs, 0 KiB live)
+  virtio-input: absolute tablet ready (0:1:0)
+  timer: 1000 Hz PIT, TSC 7.974 GHz
+  usb: no xHCI controller
+  virtio-gpu: KMS card0 1280x800 scanout=on (0:2:0) features=0x0000010130000002 virgl=off capset=0
+  virtio-gpu: renderD128 GEM/PRIME/syncobj (1280x800)
+  console: text on virtio-gpu scanout 1280x800 (no linear framebuffer)
+pagecache: capacity 49135 pages = 196540 KiB (RAM 1535 MiB / 8, slots 65536)
+  vfs: initrd mounted, 172 nodes, /tmp writable
+  initrd: 12912120 bytes from 4460330 embedded (LZ4, crc32c 0x9d5ff162)
+  acpi: 1 logical CPUs detected, S5 poweroff 0/0
+smp: 1 CPUs, BSP id 0, LAPIC 0xfee00000
+smp:   madt cpu0 apic id 0 enabled
+smp:   madt ioapic0 id 0 addr 0xfec00000 gsi base 0
+smp:   madt iso0 bus 0 irq 0 -> gsi 2 flags 0x0000 (active-high,edge)
+smp:   madt iso1 bus 0 irq 5 -> gsi 5 flags 0x000d (active-high,level)
+smp:   madt iso2 bus 0 irq 9 -> gsi 9 flags 0x000d (active-high,level)
+smp:   madt iso3 bus 0 irq 10 -> gsi 10 flags 0x000d (active-high,level)
+smp:   madt iso4 bus 0 irq 11 -> gsi 11 flags 0x000d (active-high,level)
+irq: IOAPIC0 id 0 at 0xfec00000 ver 0x170020, 24 entries masked
+irq: IOAPIC0 irq1 -> gsi1 vec 0x21 active-high edge (PIC masked)
+irq: IOAPIC0 irq4 -> gsi4 vec 0x24 active-high edge (PIC masked)
+irq: IOAPIC0 irq12 -> gsi12 vec 0x2c active-high edge (PIC masked)
+  irq: legacy IOAPIC routing on, PIT on PIC/ExtINT (3 IOAPIC route(s), MSI vectors 0x60-0x7f)
+  net: no usable PCI NIC (no supported PCI NIC) - networking disabled
+  nvme: no NVMe controller found - NVMe storage disabled
+  ahci: 8086:2922 at PCI 00:1f.2 ABAR=0xfebff000 version 1.0 ports=6 PI=0x3f slots=32 64-bit DMA
+  ahci: port 0: QEMU HARDDISK serial=QM00001 1048576 sectors x 512 B (512 MiB), LBA48
+  disk: FerrumFS2 mounted at /disk (384 MiB, 92957 blocks free)
+  esp: FAT32 mount failed (Corrupt)
+  vfs: persistent FFS2 attached at /disk
+  scheduler: O(1) global bitmap queues, 1 CPU(s) online, preemptive, PCID=off, lazy FPU=on
+boot complete in 1957 ms
+
+
+Welcome to the FerrumOS shell.
+Try help, run /bin/hello, bench, or selftest.
+
+ferrum:/# spawn /disk/bin/dbusd --address /test/system_bus_socket --max-clients 16
+spawn: pid 2
+ferrum:/# DBUSD-POLICY type=system rules=14 default_allow=0 service_dirs=3
+DBUSD-SERVICE name=org.freedesktop.UPower exec=/bin/upowerd source=/usr/share/dbus-1/services/upower.service
+DBUSD-SERVICE name=org.freedesktop.portal.Desktop exec=/bin/portald source=/usr/share/dbus-1/services/portal-desktop.service
+DBUSD-SERVICE name=org.freedesktop.PolicyKit1 exec=/bin/polkitd source=/usr/share/dbus-1/services/policykit1.service
+DBUSD-SERVICE name=org.freedesktop.login1 exec=/bin/logind source=/usr/share/dbus-1/services/org.freedesktop.login1.service
+DBUSD-SERVICE name=org.ferrum.Settings1 exec=/bin/settingsd source=/usr/share/dbus-1/services/org.ferrum.Settings1.service
+DBUSD-SERVICE name=org.ferrum.Network1 exec=/bin/netstatus source=/usr/share/dbus-1/services/org.ferrum.Network1.service
+DBUSD-SERVICE name=org.freedesktop.Notifications exec=/bin/notifyd source=/usr/share/dbus-1/services/notify.service
+DBUSD-SERVICE name=org.freedesktop.NetworkManager exec=/bin/netmanagerd source=/usr/share/dbus-1/services/network-manager.service
+DBUSD-SERVICE name=org.freedesktop.ColorManager exec=/bin/colord source=/usr/share/dbus-1/services/colord.service
+DBUSD-SERVICE name=org.freedesktop.Accounts exec=/bin/accountsd source=/usr/share/dbus-1/services/accounts.service
+DBUSD-READY address=/test/system_bus_socket max_clients=16 machine_id=0123456789abcdef0123456789abcdef pid=2 bus=system
+spawn /bin/logind --address /test/system_bus_socket
+spawn: pid 3
+ferrum:/# DBUSD-ACCEPT client=1 slot=0
+DBUSD-AUTH client=0 uid=0 unix_fd=1
+DBUSD-HELLO unique=:1.0
+DBUSD-NAME request=org.freedesktop.login1 owner=:1.0 reply=1
+LOGIND-READY name=org.freedesktop.login1 unique=:1.0 pid=3 sessions_max=8 inhibitors_max=8 allow_power=0
+run /disk/bin/pamtest acct-rhost pamaccess ferrum 192.168.5.9 console
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=727 maps=44 map_bytes=847872 binding=eager loader_cycles=2554945792 tsc_hz=7974048280
+PAMTEST-START mode=acct-rhost service=pamaccess user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamaccess
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-ITEM tty rc=0 value=console
+PAMTEST-ACCT rc=0 str=Success
+PAMTEST-END rc=0
+PAMTEST-RESULT PASS
+run: pid 4 exited (0)
+ferrum:/# run /disk/bin/pamtest acct-rhost pamaccess expired 10.9.9.7 console
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=727 maps=44 map_bytes=847872 binding=eager loader_cycles=403898692 tsc_hz=7974048280
+PAMTEST-START mode=acct-rhost service=pamaccess user=expired
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamaccess
+PAMTEST-ITEM user rc=0 value=expired
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-ITEM tty rc=0 value=console
+PAM-MSG-ERROR Access denied 10.9.9.7
+PAMTEST-ACCT rc=6 str=Permission denied
+PAMTEST-END rc=0
+PAMTEST-RESULT FAIL
+run: pid 4 exited (1)
+ferrum:/# run /disk/bin/pamtest acct-rhost pamaccess ferrum 127.0.0.1 console
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=727 maps=44 map_bytes=847872 binding=eager loader_cycles=211202108 tsc_hz=7974048280
+PAMTEST-START mode=acct-rhost service=pamaccess user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamaccess
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-ITEM tty rc=0 value=console
+PAMTEST-ACCT rc=0 str=Success
+PAMTEST-END rc=0
+PAMTEST-RESULT PASS
+run: pid 4 exited (0)
+ferrum:/# run /disk/bin/pamtest acct-rhost pamaccess blocked 192.168.5.9 console
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=727 maps=44 map_bytes=847872 binding=eager loader_cycles=408276954 tsc_hz=7974048280
+PAMTEST-START mode=acct-rhost service=pamaccess user=blocked
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamaccess
+PAMTEST-ITEM user rc=0 value=blocked
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-ITEM tty rc=0 value=console
+PAM-MSG-ERROR Access denied 192.168.5.9
+PAMTEST-ACCT rc=6 str=Permission denied
+PAMTEST-END rc=0
+PAMTEST-RESULT FAIL
+run: pid 4 exited (1)
+ferrum:/# run /disk/bin/pamtest acct-rhost pamaccess blocked 8.8.8.8 tty1
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=727 maps=44 map_bytes=847872 binding=eager loader_cycles=335319620 tsc_hz=7974048280
+PAMTEST-START mode=acct-rhost service=pamaccess user=blocked
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamaccess
+PAMTEST-ITEM user rc=0 value=blocked
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=tty1
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-ITEM tty rc=0 value=tty1
+PAM-MSG-ERROR Access denied 8.8.8.8
+PAMTEST-ACCT rc=6 str=Permission denied
+PAMTEST-END rc=0
+PAMTEST-RESULT FAIL
+run: pid 4 exited (1)
+ferrum:/# run /disk/bin/pamtest acct-rhost pamaccess ferrum 8.8.8.8 tty1
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=727 maps=44 map_bytes=847872 binding=eager loader_cycles=367783666 tsc_hz=7974048280
+PAMTEST-START mode=acct-rhost service=pamaccess user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamaccess
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=tty1
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-ITEM tty rc=0 value=tty1
+PAMTEST-ACCT rc=0 str=Success
+PAMTEST-END rc=0
+PAMTEST-RESULT PASS
+run: pid 4 exited (0)
+ferrum:/# run /disk/bin/pamtest acct-rhost pamtime ferrum 127.0.0.1 console
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=727 maps=44 map_bytes=847872 binding=eager loader_cycles=229521980 tsc_hz=7974048280
+PAMTEST-START mode=acct-rhost service=pamtime user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamtime
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-ITEM tty rc=0 value=console
+PAMTEST-ACCT rc=0 str=Success
+PAMTEST-END rc=0
+PAMTEST-RESULT PASS
+run: pid 4 exited (0)
+ferrum:/# run /disk/bin/pamtest acct-rhost pamtime blocked 127.0.0.1 console
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=727 maps=44 map_bytes=847872 binding=eager loader_cycles=40933456 tsc_hz=7974048280
+PAMTEST-START mode=acct-rhost service=pamtime user=blocked
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamtime
+PAMTEST-ITEM user rc=0 value=blocked
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-ITEM tty rc=0 value=console
+PAM-MSG-ERROR Access denied by time policy
+PAMTEST-ACCT rc=6 str=Permission denied
+PAMTEST-END rc=0
+PAMTEST-RESULT FAIL
+run: pid 4 exited (1)
+ferrum:/# run /disk/bin/pamtest session-modules pamgroup ferrum
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=727 maps=44 map_bytes=847872 binding=eager loader_cycles=178880200 tsc_hz=7974048280
+PAMTEST-START mode=session-modules service=pamgroup user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamgroup
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-SESSION-OPEN rc=0
+PAMTEST-ENV PAM_GROUP_ADDED=25,29
+PAMTEST-ENV PAM_UMASK=0027
+PAMTEST-UMASK mode=640
+PAMTEST-GROUPS uid=0 count=5 list=1000,10,29,1005,25
+PAMTEST-SESSION-CLOSE rc=0
+PAMTEST-END rc=0
+PAMTEST-RESULT PASS
+run: pid 4 exited (0)
+ferrum:/# rm -rf /home/newuser 2>/dev/null
+rm: NotFound
+ferrum:/# run /disk/bin/pamtest session-modules pamhomedir newuser
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=727 maps=44 map_bytes=847872 binding=eager loader_cycles=224455080 tsc_hz=7974048280
+PAMTEST-START mode=session-modules service=pamhomedir user=newuser
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamhomedir
+PAMTEST-ITEM user rc=0 value=newuser
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-SESSION-OPEN rc=0
+PAMTEST-ENV PAM_MKHOMEDIR=1
+PAMTEST-ENV PAM_UMASK=0027
+PAMTEST-UMASK mode=640
+PAMTEST-GROUPS uid=0 count=0 list=
+PAMTEST-SESSION-CLOSE rc=0
+PAMTEST-END rc=0
+PAMTEST-RESULT PASS
+run: pid 4 exited (0)
+ferrum:/# run /bin/stat /home/newuser
+run: pid 4 started
+stat: /home/newuser type=directory mode=0o40770 uid=1004 gid=1004 nlink=1 size=0 blocks=0 mtime=1796489807 ino=218
+run: pid 4 exited (0)
+ferrum:/# run /bin/stat /home/newuser 2>/dev/null || ls /home
+run: pid 4 started
+stat: /home/newuser type=directory mode=0o40770 uid=1004 gid=1004 nlink=1 size=0 blocks=0 mtime=1796489807 ino=218
+stat: 2>/dev/null: errno -3
+stat: ||: errno -3
+stat: ls: errno -3
+stat: /home type=directory mode=0o40755 uid=0 gid=0 nlink=1 size=0 blocks=0 mtime=1796489791 ino=133
+run: pid 4 exited (1)
+ferrum:/# cat /home/newuser/.profile
+# FerrumOS skeleton profile
+export FERRUM_SKEL=1
+ferrum:/# run /disk/bin/pamtest bad pamlock ferrum wrong
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=727 maps=44 map_bytes=847872 binding=eager loader_cycles=983939536 tsc_hz=7974048280
+PAMTEST-START mode=bad service=pamlock user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamlock
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-GET-USER rc=0 user=ferrum
+PAM-MSG-ERROR Authentication failure
+PAMTEST-AUTH rc=7 str=Authentication failure
+PAMTEST-AUTH-DENIED code=7
+PAMTEST-END rc=0
+PAMTEST-RESULT PASS
+run: pid 4 exited (0)
+ferrum:/# run /disk/bin/pamtest bad pamlock ferrum wrong2
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=727 maps=44 map_bytes=847872 binding=eager loader_cycles=205119276 tsc_hz=7974048280
+PAMTEST-START mode=bad service=pamlock user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamlock
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-GET-USER rc=0 user=ferrum
+PAM-MSG-ERROR Authentication failure
+PAM-MSG-ERROR Account temporarily locked due to failed logins
+PAMTEST-AUTH rc=11 str=Maximum number of tries exceeded
+PAMTEST-AUTH-DENIED code=11
+PAMTEST-END rc=0
+PAMTEST-RESULT PASS
+run: pid 4 exited (0)
+ferrum:/# run /disk/bin/pamtest auth pamlock ferrum ferrum
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=727 maps=44 map_bytes=847872 binding=eager loader_cycles=562983896 tsc_hz=7974048280
+PAMTEST-START mode=auth service=pamlock user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamlock
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-GET-USER rc=0 user=ferrum
+PAMTEST-AUTH rc=0 str=Success
+PAMTEST-ACCT rc=0
+PAMTEST-SETCRED rc=0
+PAMTEST-SETCRED-DELETE rc=0
+PAMTEST-AUTH-OK user=ferrum service=pamlock
+PAMTEST-END rc=0
+PAMTEST-RESULT PASS
+run: pid 4 exited (0)
+ferrum:/# run /disk/bin/pamtest chauthtok pamhist ferrum ferrum Hist-Pass-77
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=727 maps=44 map_bytes=847872 binding=eager loader_cycles=48659038 tsc_hz=7974048280
+PAMTEST-START mode=chauthtok service=pamhist user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamhist
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-CHAUTHTOK rc=0 str=Success
+PAMTEST-CHAUTHTOK-OK user=ferrum
+PAMTEST-END rc=0
+PAMTEST-RESULT PASS
+run: pid 4 exited (0)
+ferrum:/# run /disk/bin/pamtest chauthtok pamhist ferrum Hist-Pass-77 ferrum
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=727 maps=44 map_bytes=847872 binding=eager loader_cycles=203798948 tsc_hz=7974048280
+PAMTEST-START mode=chauthtok service=pamhist user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamhist
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAM-MSG-ERROR Password has been used recently
+PAMTEST-CHAUTHTOK rc=20 str=Authentication token error
+PAMTEST-END rc=0
+PAMTEST-RESULT FAIL
+run: pid 4 exited (1)
+ferrum:/# run /disk/bin/pamtest chauthtok pamhist ferrum Hist-Pass-77 Other-Pass-99
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=727 maps=44 map_bytes=847872 binding=eager loader_cycles=375842968 tsc_hz=7974048280
+PAMTEST-START mode=chauthtok service=pamhist user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamhist
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-CHAUTHTOK rc=0 str=Success
+PAMTEST-CHAUTHTOK-OK user=ferrum
+PAMTEST-END rc=0
+PAMTEST-RESULT PASS
+run: pid 4 exited (0)
+ferrum:/# run /disk/bin/pamtest auth pamhist ferrum Other-Pass-99
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=727 maps=44 map_bytes=847872 binding=eager loader_cycles=548856128 tsc_hz=7974048280
+PAMTEST-START mode=auth service=pamhist user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamhist
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-GET-USER rc=0 user=ferrum
+PAMTEST-AUTH rc=0 str=Success
+PAMTEST-ACCT rc=0
+PAMTEST-SETCRED rc=0
+PAMTEST-SETCRED-DELETE rc=0
+PAMTEST-AUTH-OK user=ferrum service=pamhist
+PAMTEST-END rc=0
+PAMTEST-RESULT PASS
+run: pid 4 exited (0)
+ferrum:/# run /disk/bin/pamtest chauthtok pamhist ferrum Other-Pass-99 Restore-Pass-01
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=727 maps=44 map_bytes=847872 binding=eager loader_cycles=267422062 tsc_hz=7974048280
+PAMTEST-START mode=chauthtok service=pamhist user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamhist
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-CHAUTHTOK rc=0 str=Success
+PAMTEST-CHAUTHTOK-OK user=ferrum
+PAMTEST-END rc=0
+PAMTEST-RESULT PASS
+run: pid 4 exited (0)
+ferrum:/# run /disk/bin/pamtest chauthtok pamtest ferrum Restore-Pass-01 ferrum
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=727 maps=44 map_bytes=847872 binding=eager loader_cycles=185986012 tsc_hz=7974048280
+PAMTEST-START mode=chauthtok service=pamtest user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamtest
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-CHAUTHTOK rc=0 str=Success
+PAMTEST-CHAUTHTOK-OK user=ferrum
+PAMTEST-END rc=0
+PAMTEST-RESULT PASS
+run: pid 4 exited (0)
+ferrum:/# run /disk/bin/pamtest chauthtok pamtest ferrum ferrum Aaa11111
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=727 maps=44 map_bytes=847872 binding=eager loader_cycles=192720382 tsc_hz=7974048280
+PAMTEST-START mode=chauthtok service=pamtest user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamtest
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAM-MSG-ERROR Password quality check failed: too many repeated characters
+PAMTEST-CHAUTHTOK rc=20 str=Authentication token error
+PAMTEST-END rc=0
+PAMTEST-RESULT FAIL
+run: pid 4 exited (1)
+ferrum:/# run /disk/bin/pamtest auth pamjump ferrum ferrum
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=727 maps=44 map_bytes=847872 binding=eager loader_cycles=188287000 tsc_hz=7974048280
+PAMTEST-START mode=auth service=pamjump user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamjump
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-GET-USER rc=0 user=ferrum
+PAMTEST-AUTH rc=0 str=Success
+PAMTEST-ACCT rc=0
+PAMTEST-SETCRED rc=0
+PAMTEST-SETCRED-DELETE rc=0
+PAMTEST-AUTH-OK user=ferrum service=pamjump
+PAMTEST-END rc=0
+PAMTEST-RESULT PASS
+run: pid 4 exited (0)
+ferrum:/# run /disk/bin/pamtest bad pamjump ferrum wrong
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=727 maps=44 map_bytes=847872 binding=eager loader_cycles=58663458 tsc_hz=7974048280
+PAMTEST-START mode=bad service=pamjump user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamjump
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-GET-USER rc=0 user=ferrum
+PAM-MSG-ERROR Authentication failure
+PAMTEST-AUTH rc=7 str=Authentication failure
+PAMTEST-AUTH-DENIED code=7
+PAMTEST-END rc=0
+PAMTEST-RESULT PASS
+run: pid 4 exited (0)
+ferrum:/# run /disk/bin/pamtest acct pamjump ferrum
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=727 maps=44 map_bytes=847872 binding=eager loader_cycles=197399250 tsc_hz=7974048280
+PAMTEST-START mode=acct service=pamjump user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamjump
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-ACCT rc=0 str=Success
+PAMTEST-END rc=0
+PAMTEST-RESULT PASS
+run: pid 4 exited (0)
+ferrum:/# run /disk/bin/pamtest auth pamjumpbad ferrum ferrum
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=727 maps=44 map_bytes=847872 binding=eager loader_cycles=365285782 tsc_hz=7974048280
+PAMTEST-START mode=auth service=pamjumpbad user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamjumpbad
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-GET-USER rc=0 user=ferrum
+PAMTEST-AUTH rc=6 str=Permission denied
+PAMTEST-END rc=0
+PAMTEST-RESULT FAIL
+run: pid 4 exited (1)
+ferrum:/# run /disk/bin/pamtest auth pamsubstack ferrum ferrum
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=727 maps=44 map_bytes=847872 binding=eager loader_cycles=744933496 tsc_hz=7974048280
+PAMTEST-START mode=auth service=pamsubstack user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamsubstack
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-GET-USER rc=0 user=ferrum
+PAMTEST-AUTH rc=0 str=Success
+PAMTEST-ACCT rc=0
+PAMTEST-SETCRED rc=0
+PAMTEST-SETCRED-DELETE rc=0
+PAMTEST-AUTH-OK user=ferrum service=pamsubstack
+PAMTEST-END rc=0
+PAMTEST-RESULT PASS
+run: pid 4 exited (0)
+ferrum:/# run /disk/bin/pamtest bad pamsubstack ferrum wrong
+run: pid 4 started
+NATIVEDYN-LD ok objs=23 libs=22 relocs=727 maps=44 map_bytes=847872 binding=eager loader_cycles=537739316 tsc_hz=7974048280
+PAMTEST-START mode=bad service=pamsubstack user=ferrum
+PAMTEST-START-RC rc=0
+PAMTEST-ITEM service rc=0 value=pamsubstack
+PAMTEST-ITEM user rc=0 value=ferrum
+PAMTEST-ITEM tty rc=0 value=(null)
+PAMTEST-ITEM tty-after-set rc=0 value=console
+PAMTEST-ITEM rhost-after-set rc=0 value=local
+PAMTEST-GET-USER rc=0 user=ferrum
+PAM-MSG-ERROR Authentication failure
+PAMTEST-AUTH rc=7 str=Authentication failure
+PAMTEST-AUTH-DENIED code=7
+PAMTEST-END rc=0
+PAMTEST-RESULT PASS
+run: pid 4 exited (0)
+ferrum:/# 
