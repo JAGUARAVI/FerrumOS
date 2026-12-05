@@ -1711,9 +1711,12 @@ greeter with the account remembered (`GDM-STATE-SAVE ... ok=1`), and the Power
 tool powers off through logind.
 
 The first green SDDM run is recorded in `build/sddm-full-run.log` with
-captures `build/sddm-full-first.png`, `build/sddm-full-return.png` and
-`build/sddm-full-second-return.png`, and `build/sddm-full-evidence.json` with
-`result: PASS`.  Both gates are opt-in while the tree is being merged; they do
+captures [the Breeze-shaped SDDM greeter](screenshot-sddm-greeter.png) and
+[the greeter after two-account logout](screenshot-sddm-return.png), and
+`build/sddm-full-evidence.json` with `result: PASS`; the GDM lane's captures
+are [the GDM-shaped greeter](screenshot-gdm-greeter.png) and
+`build/gdm-return.png`.  The builds were committed before each long gate, and
+both gates finish with a host FFS2 check of the extracted partition.  Both gates are opt-in while the tree is being merged; they do
 not replace `make test-dm`, `make test-dm-sddm`, `make test-dm-sway` or
 `make test-dm-gnome`, and none of those were weakened.
 
@@ -1742,4 +1745,4 @@ not systemd's implementation or VT ownership.  No stock-SDDM login, greeter
 screenshot, systemd, VT or Xorg parity is claimed.
 
 ## Captures
-QMP captures: [Ferrum Nocturne shell](screenshot-desktop.png), [typed display-manager greeter](screenshot-dm-greeter.png), [display-manager desktop session](screenshot-dm-desktop.png), [Sway 1.9 + GTK3 session through the SDDM-class gate](screenshot-dm-sddm-sway.png), [rootless Xwayland X11 probe through the display manager](screenshot-dm-x11.png), [greeter after logout](screenshot-dm-return.png), [real PTY terminal](screenshot-terminal.png), [framebuffer desktop](screenshot-gui.png), [GTK4 hello window](screenshot-gtk4.png), and the [browser Wayland toplevel](../tests/screenshots/evidence-2026-11-24-browser/browser-wayland.png).  The dated 2026-11-24 gallery, including launcher, System Monitor, drag/maximize/snap/workspace and Wayland frames, is in [`tests/screenshots/evidence-2026-11-24/`](../tests/screenshots/evidence-2026-11-24/) with a per-gate manifest in [`tests/screenshots/README.md`](../tests/screenshots/README.md).
+QMP captures: [Ferrum Nocturne shell](screenshot-desktop.png), [typed display-manager greeter](screenshot-dm-greeter.png), [display-manager desktop session](screenshot-dm-desktop.png), [Sway 1.9 + GTK3 session through the SDDM-class gate](screenshot-dm-sddm-sway.png), [rootless Xwayland X11 probe through the display manager](screenshot-dm-x11.png), [packaged SDDM Breeze-shaped greeter](screenshot-sddm-greeter.png), [packaged GDM-shaped greeter](screenshot-gdm-greeter.png), [greeter after logout](screenshot-dm-return.png), [real PTY terminal](screenshot-terminal.png), [framebuffer desktop](screenshot-gui.png), [GTK4 hello window](screenshot-gtk4.png), and the [browser Wayland toplevel](../tests/screenshots/evidence-2026-11-24-browser/browser-wayland.png).  The dated 2026-11-24 gallery, including launcher, System Monitor, drag/maximize/snap/workspace and Wayland frames, is in [`tests/screenshots/evidence-2026-11-24/`](../tests/screenshots/evidence-2026-11-24/) with a per-gate manifest in [`tests/screenshots/README.md`](../tests/screenshots/README.md).
