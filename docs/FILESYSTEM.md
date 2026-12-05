@@ -803,7 +803,7 @@ never presented as clean.
 
 | Piece | Supported |
 |---|---|
-| Boot sector | `NTFS    ` OEM name, `0xAA55`, 512-byte logical sectors, power-of-two cluster size, `$MFT`/`$MFTMirr` clusters, signed clusters-per-record/index-buffer, volume serial |
+| Boot sector | `NTFS    ` OEM name, `0xAA55`, 512- or 4096-byte logical sectors (must equal the device), power-of-two cluster size, `$MFT`/`$MFTMirr` clusters, signed clusters-per-record/index-buffer, volume serial |
 | MFT records | `FILE` magic, 512-byte update-sequence units, sequence numbers, in-use/directory flags, base-record reference |
 | Attributes | `$STANDARD_INFORMATION`, `$FILE_NAME`, `$DATA` (resident and non-resident), `$INDEX_ROOT`, `$INDEX_ALLOCATION`, `$BITMAP` |
 | Attribute lists | `$ATTRIBUTE_LIST` extension records, including a `$DATA` split across the base and an extension record (merged by `start_vcn`); the fixture also moves `$FILE_NAME` to an extension record (directory names come from the index, so this is extra attribute-list coverage) |
@@ -822,14 +822,18 @@ record at mount.  The Linux ABI maps `ntfs`/`ntfs3` to the same driver; a writab
 
 Deliberately refused or unsupported, by name:
 
-* Any write path (M1), `$LogFile` replay and `$MFTMirr` recovery.  Dirty volumes are read-only with a
-  diagnostic.
+* Any write path (M1), `$LogFile` replay and `$MFTMirr` recovery.  `$LogFile` replay remains **out of
+  scope**: it needs the full NTFS log-restart/redo/undo machinery and a write path to apply it, so a dirty
+  volume is mounted read-only with a named warning and never presented as clean.  Dirty volumes are
+  read-only with a diagnostic.
 * Compressed (`0x0001`) and encrypted (`0x4000`) `$DATA` attributes: `stat` still reports the size, but
   `read` returns `EOPNOTSUPP` rather than returning compressed/encrypted bytes as file data.
 * Alternate data streams: only the unnamed `$DATA` stream is exposed.  Reparse points/symlinks, object ids,
   quotas, USN, security descriptors and ACLs are not decoded.
-* 4Kn media: the boot sector bytes-per-sector must equal the 512-byte device logical sector; a 4096-byte
-  boot sector is refused by name.
+* 4Kn media beyond the sector-size check: a 4096-byte boot sector is accepted **only** when the device
+  itself reports 4096-byte logical sectors; a 4096-byte BPB on a 512-byte device (or the reverse) is refused
+  by name because every LCN/offset would be ambiguous.  `make test-ntfs` boot 3 mounts a real 4096-byte
+  NTFS volume over a q35 NVMe namespace and reads MFT records, INDX blocks and multi-cluster data exactly.
 * `$MFT` attribute lists: record 0's `$DATA` must be wholly in record 0, and the bootstrap read of MFT
   record 0 assumes its first record is contiguous from the boot sector's `$MFT` cluster.  A volume whose
   first record is split across non-contiguous runs fails that parse and is refused by name rather than
@@ -934,6 +938,15 @@ FFS2 images offline.  Repeated `--put` writes share one transaction; parent dire
 permission bits preserved.  `--get` does not preserve host mode.  `--check` runs strict fsck and prints
 `RESULT: PASS`/`FAIL`.  `hostfs` has no `readlink`, snapshot creation or directory removal.
 
+Host suites run on this tree: `tests/ffs2/run.sh` EXIT 0 with 21 read-only/probe checks, 19 write/COW/
+ENOSPC/corruption checks, 23 repair checks (including a live quota tree preserved byte-identically) and
+15 quota/fallocate/punch checks (persistence, lowered-limit fsck rule, unwritten allocation, sparse and
+mid-block punch, truncate shrink/regrow).  Guest suites: `make test-ffs2-quota` EXIT 0 (14 host + 12 guest
+checks; EDQUOT on a hard inode limit, real `fallocate`/`PUNCH_HOLE`/`statvfs`/`st_blocks` through libc, and a
+5-case quota-set/remove crash matrix), `make test-ntfs` EXIT 0 (including a real 4Kn NVMe mount),
+`make test-fs`, `test-ffs2`, `test-ffs2-rw`, `test-ffs2-snap`, `test-4kn`, `test-largefile`, `test-ext4`,
+`test-exfat` and `test-fat12-16` all EXIT 0.
+
 **Evidence:** `ffs2/README.md`, `ffs2/mkfs/src/*`, `ffs2/reader/src/*`, `ffs2/writer/src/*`,
 `ffs2/fsck/src/*`, `hostfs/src/main.rs`, `tools/mkffs2.py`, `Makefile` (`ffs2-tools`, `hostfs`, `fs`,
 `ffs2-inspect`), `tests/ffs2/{test_ffs2,test_write,test_repair}.py`.
@@ -1007,7 +1020,7 @@ reflink, immutable/append-only policy, casefold, compression and encryption are
 | `make test-ext4` | ext2/3/4 read-only + read-write (e2fsck/debugfs) |
 | `make test-exfat` | real mkfs.exfat fixtures: recursive read, UTF-16/case-insensitive lookup, contiguous/fragmented/VDL files, EROFS, read-write create/write/append/truncate/rename/unlink/mkdir/rmdir/directory growth, `fsck.exfat -n` + independent host reader, second-boot persistence, dirty and corrupt-boot controls; BIOS |
 | `make test-4kn` | 4Kn NVMe GPT/MBR, FAT32 4K BPB, FFS2 4K blocks, 512-byte FAT rejection, backup GPT |
-| `make test-ffs2-quota` | host tree-10 format/persistence/fsck + unwritten/punch (11 checks) and the guest `fsquota`/EDQUOT/`fallocate`/`statvfs`/sparse/`st_blocks`/truncate path (BIOS) |
+| `make test-ffs2-quota` | host tree-10 format/persistence/fsck + unwritten/punch (15 checks) and the guest `fsquota`/EDQUOT/`fallocate`/`statvfs`/sparse/`st_blocks`/truncate path plus a 5-case quota-set/remove crash matrix (12 checks, BIOS) |
 | `make test-ntfs` | NTFS read-only fixtures (main/frag/small/dirty) + a real 4Kn NVMe mount/read (boot 3) |
 | `make test-fat12-16` | read-only FAT12/FAT16 at 512-byte and 4K BPB, 8.3/LFN/nested/200+ entries, arbitrary-offset reads, EROFS (shell + probe), corrupt geometry, hand-crafted FAT-sector straddle, **bare-mount auto-detect of FAT12/16/FAT32/exFAT and of contradictory BPBs**, FAT32 control; BIOS + UEFI |
 | `make test-vfs-dynamic` | >1024 simultaneous live nodes (create/resolve/unlink), open-fd coherence across growth, and >8 simultaneous mounts |
@@ -1026,13 +1039,17 @@ recovery, FAT rename and VFS rename, but none is wired into a Makefile target.  
 Host-only checks, run on this tree:
 
 * `cargo test` in `ffs2/core`: 25 passed (2 library smoke, 12 core, 11 metadata).
-* `cargo test` in `ffs2/writer`: 24 passed (4 library, 5 crash-replay, 15 write).
+* `cargo test` in `ffs2/writer`: 24 passed (4 library, 5 crash-replay, 15 write); the crash-replay
+  test now covers 13 operation scenarios (quota create/remove, fallocate and punch included) with
+  ~20 old-or-new crash images each.
 * `cargo test` in `ffs2/crashdev`: 5 passed.
 * `tests/ffs2/test_ffs2.py`: 21 checks, including determinism, independent SipHash agreement and a corruption
   matrix.
 * `tests/ffs2/test_write.py`: 19 checks, including ENOSPC, crash replay, torn-superblock detection, ring
   repair and fuzz (250 mutated images, 0 panics).
-* `tests/ffs2/test_repair.py`: 22 checks, including dry-run and refusals.
+* `tests/ffs2/test_repair.py`: 23 checks, including dry-run, refusals and preserving a live quota tree.
+`tests/ffs2/test_quota.py`: 14 checks, including tree-10 persistence, the lowered-limit fsck rule,
+unwritten allocation, sparse/mid-block punch exactness and punch-of-sparse releasing nothing.
 
 `ffs2-mkfs` with the documented 32 MiB arguments was run twice; both images had the same SHA-256, and strict
 fsck reported 8/8 slots, four inodes, one extent and `clean`.

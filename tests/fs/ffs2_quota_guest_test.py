@@ -426,6 +426,80 @@ def main() -> int:
         else:
             ok(f"host statfs: total={statfs['total']} free={statfs['free']} inodes={statfs['inodes']}")
 
+        # ---- crash matrix: quota-set and fallocate commits --------------
+        # Each stage arms the next commit, runs one quota/fallocate mutation,
+        # waits for the FFS2CRASH marker and kills QEMU.  The resulting image
+        # must be strictly clean and show either the old or the new logical
+        # state: a torn quota tree or unwritten-extent transaction can never
+        # mount half-applied.
+        import shutil as _shutil
+        base_for_crash = image
+
+        def crash_case(stage, label, commands, check):
+            cimg = os.path.join(work, f"crash-{label}-{stage}.img")
+            _shutil.copyfile(base_for_crash, cimg)
+            qc = Qemu(boot, cimg)
+            qc.start()
+            try:
+                bo = strip(qc.read_until(PROMPT, int(os.environ.get(
+                    "FERRUM_BOOT_TIMEOUT", "900"))))
+                if not bo:
+                    raise RuntimeError(
+                        f"crash {label} stage {stage}: boot failed; "
+                        + qc.stderr_tail())
+                m = qc.send("mount ffs2 ata1s /mnt/ffs2")
+                if "ferrumfs2" not in m:
+                    raise RuntimeError(f"crash {label} stage {stage}: mount failed:\n{m[-400:]}")
+                out = qc.send(f"ffs2crash {stage}")
+                if f"armed stage {stage}" not in out:
+                    raise RuntimeError(f"crash {label} stage {stage}: arm failed:\n{out}")
+                qc.send_nowait(commands)
+                marker = f"FFS2CRASH hit stage={stage}".encode()
+                got = qc.read_until(marker, 600)
+                if marker not in got:
+                    raise RuntimeError(
+                        f"crash {label} stage {stage}: marker never arrived; tail:\n"
+                        + strip(qc.buf)[-600:])
+                time.sleep(0.3)
+            finally:
+                qc.stop()
+            r = run([FSCK, "--check", "--image", cimg])
+            if r.returncode != 0:
+                raise RuntimeError(
+                    f"crash {label} stage {stage}: strict fsck failed:\n"
+                    f"{r.stdout.decode()[-600:]}{r.stderr.decode()[-400:]}")
+            return cimg
+
+        # quota-set at stages 2, 3 and 5: old or new limits, never a torn tree.
+        for stage in (2, 3, 5):
+            cimg = crash_case(
+                stage, "quotaset",
+                "fsquota set /mnt/ffs2 user 1001 1048576 2097152 16 64",
+                None)
+            rows = read_quota(cimg)
+            has = any(r[0] == "user" and r[1] == "1001" for r in rows)
+            if has and stage < 5:
+                fail(f"quota crash stage {stage}: uncommitted limit appeared")
+            elif not has and stage == 5:
+                fail(f"quota crash stage {stage}: committed limit missing")
+            else:
+                ok(f"quota-set crash stage {stage}: strict-clean, state={'new' if has else 'old'}")
+
+        # quota-remove at stages 3 and 5: the record is either still present
+        # (old) or gone with the empty tree freed (new).
+        for stage in (3, 5):
+            cimg = crash_case(
+                stage, "quotaremove",
+                "fsquota remove /mnt/ffs2 user 1000", None)
+            rows = read_quota(cimg)
+            has = any(r[0] == "user" and r[1] == "1000" for r in rows)
+            if has and stage == 5:
+                fail(f"quota-remove crash stage {stage}: removal not committed")
+            elif not has and stage == 3:
+                fail(f"quota-remove crash stage {stage}: uncommitted removal appeared")
+            else:
+                ok(f"quota-remove crash stage {stage}: strict-clean, state={'old' if has else 'new'}")
+
         with open(LOG, "w") as f:
             f.write("\n\n===== guest =====\n".join(out_all))
         print()

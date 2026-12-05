@@ -358,6 +358,40 @@ def main() -> int:
             raise AssertionError(f"fsck after mid-block punch failed: {r.stdout}{r.stderr}")
         pass_("punch wholly inside one block zeroes exactly the requested bytes")
 
+        # Real truncate shrink: frees the tail blocks, keeps the surviving
+        # prefix exact (including a partial trailing block), and growing again
+        # reads zeros without resurrecting the old tail.
+        timg = work / "trunc.img"
+        mkfs(timg)
+        tpat = work / "tpat.bin"
+        tpat.write_bytes(bytes(((i * 29 + 11) & 0xFF) for i in range(3 * 4096 + 100)))
+        write(timg, ["create /t.bin 0o644", f"writefile /t.bin 0 {tpat}"])
+        tfree_full = statfs_free(timg)
+        write(timg, ["truncate /t.bin 5000"])
+        tfree_shrunk = statfs_free(timg)
+        if tfree_shrunk <= tfree_full:
+            raise AssertionError(
+                f"truncate shrink did not free blocks: {tfree_full}->{tfree_shrunk}")
+        got = reader_bytes(timg, "cat", "/t.bin").stdout
+        want = tpat.read_bytes()[:5000]
+        if got != want:
+            raise AssertionError(
+                f"truncate shrink kept the wrong prefix ({len(got)} vs {len(want)})")
+        write(timg, ["truncate /t.bin 12000"])
+        got = reader_bytes(timg, "cat", "/t.bin").stdout
+        # POSIX/Linux keep the trailing block of a shrunk file, so growing back
+        # re-exposes the bytes between the old EOF and the old block boundary.
+        # Everything past the retained block (8192) must read as a fresh zero
+        # hole; the prefix below the old EOF is unchanged.
+        if got[:5000] != want:
+            raise AssertionError("truncate regrow changed the surviving prefix")
+        if any(got[8192:]):
+            raise AssertionError("truncate regrow did not create a zero hole past the old block")
+        r = fsck(timg)
+        if r.returncode != 0:
+            raise AssertionError(f"fsck after truncate shrink/grow failed: {r.stdout}{r.stderr}")
+        pass_(f"truncate shrink frees the tail and keeps the prefix (free {tfree_full}->{tfree_shrunk})")
+
         print()
         print(f"ALL FFS2 QUOTA/FALLOCATE TESTS PASSED ({len(PASSES)} checks)")
         return 0
