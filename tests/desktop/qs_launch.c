@@ -60,7 +60,7 @@ static char *const ENV[] = {
     "XDG_CONFIG_DIRS=/disk/etc/xdg",
     "FONTCONFIG_FILE=/disk/etc/fonts/fonts.conf",
     "FONTCONFIG_PATH=/disk/etc/fonts",
-    "XKB_CONFIG_ROOT=/disk/share/X11/xkb",
+    "XKB_CONFIG_ROOT=/disk/share/xkb",
     /* QuickShell parses QT_LOGGING_RULES itself (QS_LOGGING_RULES is not a
      * Qt variable); `scene` covers ShellRoot/proxy window creation, which is
      * what a stall after the log header is inside. */

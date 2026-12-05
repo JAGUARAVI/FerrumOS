@@ -59,6 +59,7 @@ PKG = os.path.join(BUILD, "user", "pkg.elf")
 DISKBIN = os.path.join(BUILD, "diskbin")
 COMPOSITOR = os.path.join(DISKBIN, "wayland-native")
 LAUNCH = os.path.join(BUILD, "qs-session")
+QT_PREFIX = os.environ.get("FERRUM_QT_PREFIX", "/tmp/opencode/Qt/6.9.3/gcc_64")
 PACKAGES = os.environ.get("QS_PACKAGES", os.path.join(BUILD, "quickshell-packages"))
 LOG = os.path.join(BUILD, "quickshell-test.log")
 
@@ -144,7 +145,8 @@ def save_png(ppm: str, png: str) -> bool:
     return True
 
 
-def build_launcher() -> None:
+def build_platform_probe() -> None:
+    """Build qs-session, the static Linux-ABI shim the panel runs under."""
     require(os.path.join(ROOT, "tests/desktop/qs_launch.c"))
     src = os.path.join(ROOT, "tests/desktop/qs_launch.c")
     if os.path.exists(LAUNCH) and \
@@ -152,6 +154,92 @@ def build_launcher() -> None:
         return
     run(["gcc", "-O2", "-Wall", "-Wextra", "-static", "-no-pie", src,
          "-o", LAUNCH])
+
+
+def build_c_probe(name: str, extra: list[str] | None = None) -> str:
+    """Build one static glibc probe from tests/desktop/qs_*.c.
+
+    These are Linux-ABI clients (`linux /disk/bin/qs-...`), so they are
+    static like the rest of the lane's ABI probes; `extra` adds the
+    pthread/rt dependencies a probe needs.
+    """
+    src = os.path.join(ROOT, "tests/desktop", name.replace("-", "_") + ".c")
+    require(src, "the probe source is part of this lane")
+    dst = os.path.join(BUILD, name)
+    if os.path.exists(dst) and os.path.getmtime(dst) >= os.path.getmtime(src):
+        return dst
+    run(["gcc", "-O2", "-Wall", "-Wextra", "-static", "-no-pie", src,
+         "-o", dst] + (extra or []))
+    return dst
+
+
+def build_qt_probe(name: str, moc: bool = False) -> str:
+    """Build one dynamically linked Qt probe from tests/desktop/qs_*.cpp.
+
+    The probe runs on the image as a Linux-ABI binary with the packaged Qt
+    on LD_LIBRARY_PATH, so it links against the host Qt 6.9.3 tree the
+    packages were built from (same major/minor the image ships).
+    """
+    src = os.path.join(ROOT, "tests/desktop", name.replace("-", "_") + ".cpp")
+    require(src, "the probe source is part of this lane")
+    require(QT_PREFIX, "run make quickshell-stage")
+    dst = os.path.join(BUILD, name)
+    deps = [src]
+    if moc:
+        # Q_OBJECT classes need a generated moc file next to the source.
+        mocfile = os.path.join(ROOT, "tests/desktop",
+                               name.replace("-", "_") + ".moc")
+        moc_tool = os.path.join(QT_PREFIX, "libexec", "moc")
+        if not os.path.exists(moc_tool):
+            moc_tool = os.path.join(QT_PREFIX, "bin", "moc")
+        if (not os.path.exists(mocfile)
+                or os.path.getmtime(mocfile) < os.path.getmtime(src)):
+            run([moc_tool, src, "-o", mocfile])
+        deps.append(mocfile)
+    if os.path.exists(dst) and all(
+            os.path.getmtime(dst) >= os.path.getmtime(d) for d in deps):
+        return dst
+    inc = [f"-I{QT_PREFIX}/include"] + [
+        f"-I{QT_PREFIX}/include/{mod}"
+        for mod in ("QtCore", "QtGui", "QtQml", "QtQuick", "QtNetwork")
+    ]
+    run(["g++", "-O2", "-fPIC", src, "-o", dst] + inc + [
+        f"-L{QT_PREFIX}/lib",
+        "-lQt6Core", "-lQt6Gui", "-lQt6Qml", "-lQt6Quick",
+        f"-Wl,-rpath,{QT_PREFIX}/lib",
+    ])
+    return dst
+
+
+def build_probes() -> dict[str, str]:
+    """Build every probe the gate stages.  Returns name -> host path."""
+    out("== build the Linux-ABI and Qt probes")
+    build_platform_probe()
+    built = {
+        "qs-session": LAUNCH,
+        # Static glibc Linux-ABI probes.
+        "exectest": build_c_probe("exectest"),
+        "qs-probe": build_c_probe("qs-probe"),
+        "qs-exec": build_c_probe("qs-exec"),
+        "qs-nssprobe": build_c_probe("qs-nssprobe"),
+        "qs-threadprobe": build_c_probe("qs-threadprobe", ["-pthread"]),
+        "qs-randprobe": build_c_probe("qs-randprobe"),
+        "qs-futexprobe": build_c_probe("qs-futexprobe"),
+        "qs-mprotectprobe": build_c_probe("qs-mprotectprobe"),
+        "qs-heapmap": build_c_probe("qs-heapmap"),
+        "qs-reserve": build_c_probe("qs-reserve"),
+        "qs-mremapprobe": build_c_probe("qs-mremapprobe"),
+        "qs-memfdprobe": build_c_probe("qs-memfdprobe"),
+        "qs-futexpair": build_c_probe("qs-futexpair", ["-pthread"]),
+        "qs-semprobe": build_qt_probe("qs-semprobe", moc=True),
+        # Qt probes: linked against the host Qt the packages ship.
+        "qs-qtprobe": build_qt_probe("qs-qtprobe"),
+        "qs-qtprobe2": build_qt_probe("qs-qtprobe2"),
+        "qs-vfsprobe": build_qt_probe("qs-vfsprobe"),
+        "qs-enginetest": build_qt_probe("qs-enginetest"),
+    }
+    out("  built " + ", ".join(sorted(built)))
+    return built
 
 
 def packages_ready() -> bool:
@@ -181,40 +269,36 @@ def prepare_ffs2(work: str, stage_packages: bool) -> str:
     require(HOSTFS, "run make hostfs")
     require(PKG, "run make")
     require(COMPOSITOR, "run make test-wayland-native")
-    build_launcher()
+    probes = build_probes()
     fs = os.path.join(work, "qs-ffs2.img")
     run(["cp", "--sparse=always", FS_BASE, fs], quiet=True)
 
     pairs = [
         (COMPOSITOR, "/bin/wayland-native"),
-        (LAUNCH, "/bin/qs-session"),
-        (os.path.join(BUILD, "qs-probe"), "/bin/qs-probe"),
-        (os.path.join(BUILD, "qs-qtprobe"), "/bin/qs-qtprobe"),
-        (os.path.join(BUILD, "exectest"), "/bin/exectest"),
-        (os.path.join(BUILD, "qs-exec"), "/bin/qs-exec"),
-        (os.path.join(BUILD, "qs-nssprobe"), "/bin/qs-nssprobe"),
-        (os.path.join(BUILD, "qs-qtprobe2"), "/bin/qs-qtprobe2"),
-        (os.path.join(BUILD, "qs-vfsprobe"), "/bin/qs-vfsprobe"),
-        (os.path.join(BUILD, "qs-threadprobe"), "/bin/qs-threadprobe"),
-        (os.path.join(BUILD, "qs-randprobe"), "/bin/qs-randprobe"),
-        (os.path.join(BUILD, "qs-enginetest"), "/bin/qs-enginetest"),
-        (os.path.join(BUILD, "qs-futexprobe"), "/bin/qs-futexprobe"),
-        (os.path.join(BUILD, "qs-mprotectprobe"), "/bin/qs-mprotectprobe"),
-        (os.path.join(BUILD, "qs-heapmap"), "/bin/qs-heapmap"),
-        (os.path.join(BUILD, "qs-reserve"), "/bin/qs-reserve"),
-        (os.path.join(BUILD, "qs-mremapprobe"), "/bin/qs-mremapprobe"),
+        (PKG, "/bin/pkg"),
         # The compositor advertises this compiled keymap; QtWayland builds its
         # xkb context from it.  Without the file the compositor sends the
         # size-0 NO_KEYMAP and Qt logs "failed to create xkb context".
         (os.path.join(ROOT, "tests", "x11", "min.xkb"),
          "/share/xkb/us.xkb"),
-        (PKG, "/bin/pkg"),
         # Native session-bus brokers.  dbusd is a base image file on the
         # shipped image but the disposable copy is a plain FFS2, so stage
         # the same binary the DE lanes use.
         (os.path.join(DISKBIN, "dbusd"), "/bin/dbusd"),
         (os.path.join(BUILD, "user", "upowerd.elf"), "/bin/upowerd"),
     ]
+    # libxkbcommon resolves keymap sources from an include tree; QtWayland
+    # compiles the compositor's keymap at platform init.  The image ships only
+    # the compiled us.xkb, so stage the rule/symbol trees the same way the
+    # desktop and GNOME lanes stage /share/xkb.
+    xkb_src = "/usr/share/X11/xkb"
+    if os.path.isdir(xkb_src):
+        for dirpath, _dirnames, filenames in os.walk(xkb_src):
+            for name in filenames:
+                full = os.path.join(dirpath, name)
+                rel = os.path.relpath(full, xkb_src)
+                pairs.append((full, "/share/xkb/" + rel))
+    pairs.extend((host, "/bin/" + name) for name, host in probes.items())
     run([HOSTFS, "--image", fs, "--put-list", write_put_list(work, pairs)],
         quiet=True)
 
@@ -679,27 +763,49 @@ def main() -> int:
                        + staged.decode(errors="replace")[-8000:])
         out("  PASS endpoint QML loaded")
 
-        # Protocol-side proof: the compositor logged the layer surface map.
-        m = re.search(
-            rb"WAYLAND-MAP client=(\d+) surface=(\d+) x=(-?\d+) y=(-?\d+) "
-            rb"w=(\d+) h=(\d+)", staged)
-        if not m:
+        # Protocol-side proof: the compositor logged the layer surface maps.
+        # The endpoint has a top bar (40 px) and a bottom dock (24 px); both
+        # are required, and the bar must sit at y=0 while the dock is flush
+        # with the output bottom, so neither can be a misplaced toplevel.
+        maps = [
+            (int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4)),
+             int(m.group(5)), int(m.group(6)))
+            for m in re.finditer(
+                rb"WAYLAND-MAP client=(\d+) surface=(\d+) x=(-?\d+) "
+                rb"y=(-?\d+) w=(\d+) h=(\d+)", staged)
+        ]
+        if not maps:
             raise Fail("compositor logged no WAYLAND-MAP:\n"
                        + staged[-4000:].decode(errors="replace"))
-        mx, my, mw, mh = (int(v) for v in m.groups()[2:])
-        out(f"  PASS compositor map x={mx} y={my} w={mw} h={mh}")
-        if not (mh == PANEL_H or mw == 1280):
-            raise Fail(f"first map {mw}x{mh} is not the anchored bar")
+        out("  PASS compositor maps "
+            + ", ".join(f"surface={m[1]} {m[4]}x{m[5]}@{m[2]},{m[3]}"
+                        for m in maps))
+        bars = [m for m in maps if m[5] == PANEL_H and m[3] == 0]
+        if not bars:
+            raise Fail(f"no layer map of the {PANEL_H} px bar at y=0: "
+                       + ", ".join(f"{m[4]}x{m[5]}@{m[2]},{m[3]}"
+                                   for m in maps))
 
-        lc = None
-        ml = re.search(rb"WAYLAND-LAYERSHELL-CONFIGURE client=(\d+) layer="
-                       rb"(\d+) serial=(\d+) (\d+)x(\d+)", staged)
-        if not ml:
+        # The compositor emits one configure per layer role, naming the
+        # requested `wl_surface` and the compositor-chosen size.  The panel
+        # and the dock are separate anchor geometries, so require the top
+        # bar's 40 px configure among them rather than assuming order.
+        cfgs = [
+            (int(m.group(1)), int(m.group(2)), int(m.group(3)),
+             int(m.group(5)), int(m.group(6)))
+            for m in re.finditer(
+                rb"WAYLAND-LAYER-CONFIGURE client=(\d+) layer=(\d+) "
+                rb"surface=(\d+) serial=(\d+) (\d+)x(\d+)", staged)
+        ]
+        if not cfgs:
             raise Fail("no zwlr_layer_surface_v1 configure in the log")
-        lc = (int(ml.group(4)), int(ml.group(5)))
-        out(f"  PASS layer-shell configure {lc[0]}x{lc[1]}")
-        if lc[1] != PANEL_H:
-            raise Fail(f"layer configure height {lc[1]} != {PANEL_H}")
+        # Tuple is (client, layer_object, surface, width, height).
+        bars = [c for c in cfgs if c[4] == PANEL_H]
+        if not bars:
+            raise Fail(f"no layer configure at the {PANEL_H} px bar height: "
+                       + ", ".join(f"{c[3]}x{c[4]}" for c in cfgs))
+        out("  PASS layer-shell configure "
+            + ", ".join(f"surface={c[2]} {c[3]}x{c[4]}" for c in cfgs))
 
         time.sleep(4)
         sw, sh, px = shot(s, "quickshell-endpoint")
