@@ -407,6 +407,27 @@ def key(s, qcode: str, hold: float = 0.25):
     time.sleep(hold)
 
 
+def combo(s, mod: str, key_qcode: str, hold: float = 0.3) -> None:
+    """Press `mod`, tap `key_qcode` while it is held, then release `mod`.
+
+    Two independent `key()` calls are not a chord: the modifier is released
+    before the second key is delivered, so Hyprland's SUPER bindings never
+    fire.
+    """
+    s.qmp.send([{"type": "key", "data": {"down": True,
+                "key": {"type": "qcode", "data": mod}}}])
+    time.sleep(hold)
+    s.qmp.send([{"type": "key", "data": {"down": True,
+                "key": {"type": "qcode", "data": key_qcode}}}])
+    time.sleep(hold)
+    s.qmp.send([{"type": "key", "data": {"down": False,
+                "key": {"type": "qcode", "data": key_qcode}}}])
+    time.sleep(hold)
+    s.qmp.send([{"type": "key", "data": {"down": False,
+                "key": {"type": "qcode", "data": mod}}}])
+    time.sleep(hold)
+
+
 def type_text(s, text: str) -> None:
     for ch in text:
         key(s, ch, 0.22)
@@ -900,8 +921,7 @@ def main() -> int:
         # Workspace switching from real keybinds (Super+2, then Super+1).
         out("== workspace bindings (Super+2 / Super+1)")
         before = len(s.serial.all)
-        key(s, "meta_l", 0.05)
-        key(s, "2", 0.15)
+        combo(s, "meta_l", "2")
         time.sleep(2.0)
         r = probe(s, "activeworkspace")
         m = re.search(rb"HYPRPROBE-ACTIVEWS id=(\d+)", r)
@@ -909,8 +929,7 @@ def main() -> int:
             fail("Super+2 did not switch to workspace 2: "
                  + r.decode(errors="replace")[-4000:])
         out("  PASS Super+2 switched Hyprland to workspace 2")
-        key(s, "meta_l", 0.05)
-        key(s, "1", 0.15)
+        combo(s, "meta_l", "1")
         time.sleep(2.0)
         r = probe(s, "activeworkspace")
         m = re.search(rb"HYPRPROBE-ACTIVEWS id=(\d+)", r)
@@ -945,8 +964,7 @@ def main() -> int:
         if not m:
             fail("Hyprland IPC reports no active window before the layout key")
         focused_before = m.group(1)
-        key(s, "meta_l", 0.05)
-        key(s, "j", 0.2)
+        combo(s, "meta_l", "j")
         time.sleep(2.0)
         after = probe(s, "clients")
         after_order = tiled_order(after)
@@ -1011,8 +1029,7 @@ def main() -> int:
         # output (the floating GTK shell occupies the left margin).
         click(s, width * 3 // 4, height // 2, width, height)
         time.sleep(1.0)
-        key(s, "meta_l", 0.05)
-        key(s, "q", 0.2)
+        combo(s, "meta_l", "q")
         closed = False
         n_after = n_before
         r = b""
