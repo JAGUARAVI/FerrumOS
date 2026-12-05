@@ -32,17 +32,24 @@ fn path_exists(p: &[u8]) -> bool {
 }
 
 fn session_runtime_dir(out: &mut [u8; 128]) -> usize {
+    // One directory per *login*, not per pid.  The launcher fork inherits its
+    // pid from the display manager's task slot and this kernel reuses slot 11
+    // for every session leader, so a pid-only key made the second login reuse
+    // `run-11` while the previous Sway still owned its nested socket; Sway
+    // then failed with `Unable to open wayland socket`.  Uptime milliseconds
+    // are monotonic across logins and disambiguate the reuse.
     let prefix: &[u8] = b"/tmp/ferrum-dm-session/run-";
     let mut n = prefix.len();
     out[..n].copy_from_slice(prefix);
-    let mut v = getpid() as u64;
+    let key = (getpid() as u64) | (uptime_ms() << 20);
+    let mut v = key;
     let mut digits = [0u8; 20];
     let mut d = 0usize;
     if v == 0 {
         digits[0] = b'0';
         d = 1;
     } else {
-        while v > 0 {
+        while v > 0 && d < digits.len() {
             digits[d] = b'0' + (v % 10) as u8;
             v /= 10;
             d += 1;
@@ -56,6 +63,11 @@ fn session_runtime_dir(out: &mut [u8; 128]) -> usize {
         }
     }
     n
+}
+
+/// Monotonic milliseconds since boot (native `SYS_UPTIME` is microseconds).
+fn uptime_ms() -> u64 {
+    uptime() / 1_000
 }
 
 fn socket_exists(p: &[u8]) -> bool {
