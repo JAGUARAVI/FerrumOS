@@ -175,7 +175,13 @@ def build_images() -> list[str]:
     # FFS2 repository.  The 4 MiB package-install staging buffer keeps a
     # sequential package read from becoming one metadata transaction per
     # 64 KiB; a raw FFS2 volume is then the fastest carrier the kernel has.
-    mkraw(REPO_IMG, 1024)
+    # Size the repository volume from the packages themselves.  The set grew
+    # past 1 GiB when the static archives and the Python/Node/native payloads
+    # were added; a fixed 1024 MiB volume silently ran out of space and the
+    # next hostfs put failed with a bare exit 1.
+    repo_bytes = sum(os.path.getsize(os.path.join(REPO, n)) for n in pkgs)
+    repo_mb = (repo_bytes + (1 << 20) - 1) // (1 << 20) + 64
+    mkraw(REPO_IMG, max(1024, repo_mb))
     batch = []
     batch_bytes = 0
     batches = []

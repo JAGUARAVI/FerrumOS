@@ -407,7 +407,8 @@ def install_packages(s: Session, pkgs: list[str], timeout: float) -> None:
           flush=True)
 
 
-def program_steps(s: Session, timeout: float) -> None:
+def program_steps(s: Session, timeout: float,
+                  only: set[str] | None = None) -> None:
     out = "/disk/tc/out"
     # The base/toolchain packages do not own a writable scratch directory;
     # a reinstall can remove /tc/out.  Create it after all package mutations
@@ -564,6 +565,8 @@ def program_steps(s: Session, timeout: float) -> None:
          "run /disk/bin/pkg check", ["pkg: check OK"], 3600),
     ]
     for label, cmd, markers, limit in steps:
+        if only and label not in only:
+            continue
         if label == "pkg-check" and s.mode != "bios":
             # The whole-tree CRC audit re-reads every installed byte; run it
             # once on the fresh volume instead of once per firmware.
@@ -740,7 +743,8 @@ def host_checks(work: str) -> list[str]:
 
 def run_mode(mode: str, pkgs: list[str], work: str, mem: int,
              timeout: float, install: bool,
-             install_each: bool, install_only: bool) -> tuple[int, int]:
+             install_each: bool, install_only: bool,
+             only: set[str] | None = None) -> tuple[int, int]:
     s = Session(mode, work, mem)
     steps = 0
     try:
@@ -770,7 +774,7 @@ def run_mode(mode: str, pkgs: list[str], work: str, mem: int,
         if mode == "uefi" and not install_each:
             install_uefi_meta(s, pkgs)
         if not install_only:
-            program_steps(s, timeout)
+            program_steps(s, timeout, only)
         steps = len(s.timings)
         s.serial.send("sync")
         s.serial.read_until(PROMPT, 180)
@@ -811,9 +815,13 @@ def main(argv: list[str]) -> int:
                     help="start at package N (1-based) when resuming an "
                          "install into an existing --reuse-target image")
     ap.add_argument("--keep", action="store_true")
+    ap.add_argument("--only", default="",
+                    help="comma-separated compilation step labels (focused "
+                         "run against an already installed target)")
     a = ap.parse_args(argv[1:])
     if a.skip_install:
         a.reuse_target = True
+    only = {x for x in a.only.split(",") if x} or None
     work = tempfile.mkdtemp(prefix="ferrum-guest-pkg-run-",
                             dir=os.environ.get("TEST_TMPDIR") or "/tmp")
     modes = ["bios", "uefi"] if a.mode == "both" else [a.mode]
@@ -862,7 +870,8 @@ def main(argv: list[str]) -> int:
             print(f"== guest package toolchain gate: {mode.upper()} "
                   f"(install={'yes' if install else 'reuse'}) ==", flush=True)
             steps, total = run_mode(mode, pkgs, work, a.mem, a.timeout,
-                                    install, a.install_each, a.install_only)
+                                    install, a.install_each, a.install_only,
+                                    only)
             counts[mode] = (steps, total)
         checks = []
         if not a.skip_host_checks:
