@@ -664,11 +664,15 @@ impl Server {
         let rules = server.policy.rules.len();
         let default_allow = server.policy.default_allow;
         server.log(core::format_args!(
-            "DBUSD-POLICY type={} rules={} default_allow={} service_dirs={}",
+            "DBUSD-POLICY type={} rules={} default_allow={} service_dirs={} limits={} max_message={} max_out_bytes={} max_clients={}",
             opts.bus_type.name(),
             rules,
             if default_allow { 1 } else { 0 },
-            server.service_dirs.len()
+            server.service_dirs.len(),
+            server.policy.limits.len(),
+            server.max_message,
+            server.max_out_queue,
+            server.clients.len()
         ));
         server.load_services();
         Ok(server)

@@ -448,6 +448,10 @@ def run(disk: str, timeout: int, keep: bool) -> None:
         need(out, b"DBUSD-READY", "broker")
         need(out, b"bus=system", "system bus type")
         need(out, b"org.ferrum.GlibService", "glib .service loaded")
+        # The staged system.conf sets three <limit> elements; the broker must
+        # have parsed and clamped them (log reports the effective values).
+        need(out, b"limits=3", "system.conf <limit> parsing")
+        need(out, b"max_clients=16", "max_completed_connections clamp")
         print("  broker ready with the GLib .service")
 
         out = run_cmd(s, "run /bin/sh /disk/scripts/gdbus-call.sh",
