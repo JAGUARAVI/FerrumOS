@@ -141,6 +141,8 @@ def run_boot(disk: str, transcript: list[bytes]) -> list[str]:
             b"ALSA-MMAP-HW access=0",
             b"ALSA-MMAP-RING period=2048 buffer=32768",
             b"ALSA-MMAP-AVAIL initial=32768",
+            b"ALSA-MMAP-STATE after-prepare=2",
+            b"ALSA-MMAP-STATE after-start=3",
             b"ALSA-MMAP-WRITE-OK frames=57600",
             b"ALSA-MMAP-DRAIN-OK",
             b"ALSA-MMAP-OK frames=57600",

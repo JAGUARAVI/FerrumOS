@@ -249,8 +249,19 @@ static int mode_mmap(int hz, int ms)
         return 1;
     printf("ALSA-MMAP-RING period=%lu buffer=%lu\n", (unsigned long)period,
            (unsigned long)buffer);
+    printf("ALSA-MMAP-STATE after-prepare=%d\n", snd_pcm_state(pcm));
     snd_pcm_sframes_t av = snd_pcm_avail_update(pcm);
     printf("ALSA-MMAP-AVAIL initial=%ld\n", (long)av);
+
+    /* Explicitly start the stream first: the mmap helper loops require
+     * RUNNING (or a PREPARED stream whose start_threshold the caller already
+     * crossed).  Linux's hw plugin starts on the first mmap commit, but a
+     * deterministic client starts explicitly so the state is unambiguous. */
+    if (snd_pcm_start(pcm) < 0) {
+        printf("ALSA-MMAP-START-FAIL\n");
+        return fail("start", -5);
+    }
+    printf("ALSA-MMAP-STATE after-start=%d\n", snd_pcm_state(pcm));
 
     int total = 48000 * ms / 1000;
     int done = 0, waits = 0, xruns = 0, commits = 0;
@@ -305,17 +316,17 @@ static int mode_rewind(int ms)
         return 1;
     printf("ALSA-MMAP-RING period=%lu buffer=%lu\n", (unsigned long)period,
            (unsigned long)buffer);
-    if (snd_pcm_start(pcm) < 0)
-        return fail("start", -5);
 
-    /* Fill the ring with 1 kHz so the engine is definitely running and there
-     * is queued data to rewind. */
-    int16_t *a = tone(1000.0, (int)period, 0, 0);
-    snd_pcm_sframes_t w = write_chunk(pcm, a, period, 0, 1);
+    /* Queue two periods first: the first commit crosses start_threshold and
+     * starts the BDL, and having a full period queued means the rewind window
+     * is nonempty.  Starting an empty ring would be an instant underrun. */
+    int16_t *a = tone(1000.0, (int)period * 2, 0, 0);
+    snd_pcm_sframes_t w = write_chunk(pcm, a, period * 2, 0, 1);
     free(a);
     if (w < 0)
         return fail("fill-1k", (int)w);
     printf("ALSA-MMAP-FILL ok=%ld\n", (long)w);
+    printf("ALSA-MMAP-STATE after-fill=%d\n", snd_pcm_state(pcm));
 
     snd_pcm_uframes_t rw = snd_pcm_rewindable(pcm);
     printf("ALSA-MMAP-REWINDABLE frames=%lu\n", (unsigned long)rw);
