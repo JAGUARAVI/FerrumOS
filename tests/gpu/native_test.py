@@ -41,7 +41,7 @@ CORE = os.path.join(ROOT, "gpu", "core")
 BIOS = os.path.join(ROOT, "build", "ferrum-bios.img")
 LOG = os.path.join(ROOT, "build", "gpu-native-test.log")
 
-HOST_TEST_COUNT = 61
+HOST_TEST_COUNT = 65
 
 
 class Fail(Exception):
@@ -147,6 +147,26 @@ def boot(log, extra_args, run_cmd):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def check_probe_compiles(log):
+    """Compile the Linux-ABI native-card probe.
+
+    The probe cannot be injected here: the shipped hybrid image embeds the
+    FFS2 partition, and rebuilding it is the caller's `make`.  Compiling it
+    keeps the card1 UAPI contract checked (struct sizes, ioctl numbers) and
+    leaves the binary in build/ for a machine with a real card to use.
+    """
+    src = os.path.join(ROOT, "tests", "gpu", "native_probe.c")
+    out = os.path.join(ROOT, "build", "native_probe")
+    proc = subprocess.run(
+        ["gcc", "-O2", "-Wall", "-Wextra", "-Werror", "-o", out, src],
+        capture_output=True, text=True,
+    )
+    log.write(proc.stdout + proc.stderr)
+    if proc.returncode != 0:
+        raise Fail("native_probe.c did not compile cleanly")
+    return out
+
+
 def leg_absent(log):
     """No AMD/NVIDIA hardware: the driver must decline and leave card0."""
     log.write("== guest leg: no native GPU\n")
@@ -188,8 +208,10 @@ def main():
     with open(LOG, "w") as log:
         try:
             n = run_host_suite(log)
+            check_probe_compiles(log)
             print(f"  PASS host driver suite ({n} tests: probe, firmware, GMC/PFIFO,")
             print("       PSP/SMU, GSP/WPR2, GFX/SDMA/GPFIFO fences, EDID/DP, modeset)")
+            print("  PASS native_probe.c compiles (card1 KMS/atomic UAPI contract)")
             if args.host_only:
                 print("  RESULT: PASS (host only; guest legs skipped)")
                 return 0

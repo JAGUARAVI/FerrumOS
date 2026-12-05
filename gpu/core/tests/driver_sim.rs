@@ -305,3 +305,111 @@ fn nvidia_wpr2_must_fit_and_be_aligned() {
         Err(GpuError::BadBar)
     );
 }
+
+// ---- KMS atomic validation (the rules ioctl_atomic relies on) -------------
+
+fn topology_with(mode: gpu_core::edid::Mode) -> gpu_core::kms::Topology {
+    gpu_core::kms::Topology {
+        crtcs: vec![gpu_core::kms::Crtc {
+            id: 1,
+            index: 0,
+            possible_encoders: 1,
+            max_clock_khz: 600_000,
+        }],
+        encoders: vec![gpu_core::kms::Encoder {
+            id: 2,
+            kind: gpu_core::kms::EncoderKind::DisplayPort,
+            possible_crtcs: 1,
+            possible_clones: 1,
+        }],
+        connectors: vec![gpu_core::kms::Connector {
+            id: 3,
+            kind: gpu_core::kms::ConnectorKind::DisplayPort,
+            index: 0,
+            encoders: [2, 0],
+            encoder_count: 1,
+            connection: gpu_core::kms::Connection::Connected,
+            modes: vec![mode],
+        }],
+        planes: vec![gpu_core::kms::Plane {
+            id: 4,
+            kind: gpu_core::kms::PlaneType::Primary,
+            possible_crtcs: 1,
+            formats: [0x3432_5258, 0, 0, 0],
+            format_count: 1,
+        }],
+    }
+}
+
+fn hd_mode() -> gpu_core::edid::Mode {
+    let e = gpu_core::edid::parse(&gpu_core::edid::fixtures::sample_edid()).unwrap();
+    *e.modes.iter().find(|m| m.hactive == 1920).unwrap()
+}
+
+#[test]
+fn kms_atomic_accepts_the_live_timing() {
+    let m = hd_mode();
+    let t = topology_with(m);
+    let crtc = gpu_core::kms::CrtcState { crtc: 1, fb: 9, active: true, mode: m };
+    let plane = gpu_core::kms::PlaneState {
+        plane: 4,
+        crtc: 1,
+        fb: 9,
+        src: gpu_core::kms::Rect { x: 0, y: 0, w: 1920, h: 1080 },
+        dst: gpu_core::kms::Rect { x: 0, y: 0, w: 1920, h: 1080 },
+        visible: true,
+    };
+    let conn = gpu_core::kms::ConnectorState { connector: 3, crtc: 1 };
+    assert_eq!(
+        gpu_core::kms::validate(&t, &[crtc], &[plane], &[conn]),
+        Ok(())
+    );
+}
+
+#[test]
+fn kms_atomic_rejects_out_of_range_destination() {
+    let m = hd_mode();
+    let t = topology_with(m);
+    let crtc = gpu_core::kms::CrtcState { crtc: 1, fb: 9, active: true, mode: m };
+    let plane = gpu_core::kms::PlaneState {
+        plane: 4,
+        crtc: 1,
+        fb: 9,
+        src: gpu_core::kms::Rect { x: 0, y: 0, w: 1920, h: 1080 },
+        dst: gpu_core::kms::Rect { x: 0, y: 0, w: 65535, h: 1080 },
+        visible: true,
+    };
+    let conn = gpu_core::kms::ConnectorState { connector: 3, crtc: 1 };
+    assert_eq!(
+        gpu_core::kms::validate(&t, &[crtc], &[plane], &[conn]),
+        Err(gpu_core::GpuError::InvalidMode)
+    );
+}
+
+#[test]
+fn kms_atomic_rejects_a_disconnected_connector() {
+    let m = hd_mode();
+    let mut t = topology_with(m);
+    t.connectors[0].connection = gpu_core::kms::Connection::Disconnected;
+    let crtc = gpu_core::kms::CrtcState { crtc: 1, fb: 9, active: true, mode: m };
+    let conn = gpu_core::kms::ConnectorState { connector: 3, crtc: 1 };
+    assert!(gpu_core::kms::validate(&t, &[crtc], &[], &[conn]).is_err());
+}
+
+#[test]
+fn kms_atomic_rejects_plane_on_wrong_crtc() {
+    let m = hd_mode();
+    let mut t = topology_with(m);
+    t.planes[0].possible_crtcs = 0;
+    let crtc = gpu_core::kms::CrtcState { crtc: 1, fb: 9, active: true, mode: m };
+    let plane = gpu_core::kms::PlaneState {
+        plane: 4,
+        crtc: 1,
+        fb: 9,
+        src: gpu_core::kms::Rect { x: 0, y: 0, w: 1920, h: 1080 },
+        dst: gpu_core::kms::Rect { x: 0, y: 0, w: 1920, h: 1080 },
+        visible: true,
+    };
+    let conn = gpu_core::kms::ConnectorState { connector: 3, crtc: 1 };
+    assert!(gpu_core::kms::validate(&t, &[crtc], &[plane], &[conn]).is_err());
+}

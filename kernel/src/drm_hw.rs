@@ -755,7 +755,12 @@ pub fn selftest() -> Result<(), &'static str> {
         mk(ip::SMU, 0x0018_0000),
         mk(ip::DIO, 0x0019_0000),
     ];
-    let mut bus = Box::new(gpu_core::sim::SimBus::amd(blocks.clone()));
+    // The simulator allocates its flat memory up front; on a tiny heap that
+    // allocation can fail, and the selftest must report it rather than panic.
+    let mut bus = match gpu_core::sim::try_sim_amd(&blocks, 8 << 20) {
+        Some(b) => b,
+        None => return Err("no heap for the AMD register model"),
+    };
     bus.set_gtt(0x2_0000_0000, 0x4000_0000);
     let mut rom = gpu_core::vbios::build_atom_rom(0x7310);
     rom.extend_from_slice(&gpu_core::amd::build_ip_discovery(&blocks));
@@ -791,7 +796,10 @@ pub fn selftest() -> Result<(), &'static str> {
         .map_err(|_| "AMD simulated GFX fence did not retire")?;
 
     use gpu_core::regs_nv::arch;
-    let mut nvbus = Box::new(gpu_core::sim::SimBus::nvidia(arch::TURING, 512 << 20));
+    let mut nvbus = match gpu_core::sim::try_sim_nvidia(arch::TURING, 512 << 20, 8 << 20) {
+        Some(b) => b,
+        None => return Err("no heap for the NVIDIA register model"),
+    };
     let nvrom = gpu_core::vbios::build_nv_rom(4);
     let gsp = gpu_core::fw::build_nvfw(1, &[0u8; 64], &[0x5a; 8192]);
     let booter = gpu_core::fw::build_nvfw(1, &[0u8; 32], &[0xa5; 512]);
@@ -1251,6 +1259,31 @@ pub struct HwInfoUapi {
 pub const FERRUM_HW_INFO_ABI: u32 = 1;
 pub const DRM_IOCTL_FERRUM_HW_INFO: u8 = 0xf0;
 pub const DRM_IOCTL_FERRUM_HW_SUBMIT: u8 = 0xf1;
+/// `DRM_IOCTL_MODE_ATOMIC` is `DRM_IOWR(0xBC, struct drm_mode_atomic)`:
+/// dir=3, size=56, type='d', nr=0xbc.
+pub const DRM_IOCTL_MODE_ATOMIC_NR: u8 = 0xbc;
+pub const DRM_IOCTL_MODE_ATOMIC: u32 = 0xc038_64bc;
+pub const DRM_MODE_ATOMIC_TEST_ONLY: u32 = 0x0100;
+pub const DRM_MODE_ATOMIC_ALLOW_MODESET: u32 = 0x0200;
+pub const DRM_MODE_PAGE_FLIP_EVENT: u32 = 0x01;
+
+/// `struct drm_mode_atomic` (x86_64): flags, count_objs, objs_ptr,
+/// count_props_ptr, props_ptr, prop_values_ptr, reserved, user_data.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ModeAtomic {
+    flags: u32,
+    count_objs: u32,
+    objs_ptr: u64,
+    count_props_ptr: u64,
+    props_ptr: u64,
+    prop_values_ptr: u64,
+    reserved: u32,
+    pad: u32,
+    user_data: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<ModeAtomic>() == 56);
 
 static DUMBS: crate::sync::IrqLock<[Dumb; MAX_DUMB]> =
     crate::sync::IrqLock::new([DUMB_EMPTY; MAX_DUMB]);
@@ -1823,6 +1856,209 @@ fn ioctl_dirtyfb(pml4: u64, arg: u64) -> i64 {
     }
 }
 
+/// Kernel-private atomic property ids on the native card.  A client submits
+/// `{CRTC_ID, FB_ID, MODE_ID}` on the CRTC and `{CRTC_ID, SRC_W/H, CRTC_X/Y/W/H}`
+/// on the primary plane; every value is validated by `kms::validate` before
+/// anything is programmed.
+mod atom_prop {
+    pub const CRTC_ID: u32 = 1;
+    pub const FB_ID: u32 = 2;
+    pub const MODE_ID: u32 = 3;
+    pub const SRC_W: u32 = 4;
+    pub const SRC_H: u32 = 5;
+    pub const CRTC_X: u32 = 6;
+    pub const CRTC_Y: u32 = 7;
+    pub const CRTC_W: u32 = 8;
+    pub const CRTC_H: u32 = 9;
+    pub const ACTIVE: u32 = 10;
+}
+
+/// `DRM_IOCTL_MODE_ATOMIC`: gather a flat property list into a validated
+/// commit and, unless `TEST_ONLY`, program the scanout.
+///
+/// The native card exposes one CRTC, one primary plane and one connector, so
+/// the accepted object set is exactly those three.  A commit that names an
+/// unknown object, an unknown property or a rectangle outside the mode is
+/// rejected before hardware is touched; with `TEST_ONLY` it returns the same
+/// verdict and leaves the display alone.
+fn ioctl_atomic(pml4: u64, arg: u64) -> i64 {
+    let a: ModeAtomic = match unsafe { read_user(pml4, arg) } {
+        Ok(v) => v,
+        Err(e) => return e as i64,
+    };
+    if a.count_objs == 0 || a.count_objs > 4 || a.reserved != 0 || a.pad != 0 || a.objs_ptr == 0 {
+        return -22;
+    }
+    let info = info();
+    if info.width == 0 {
+        return -19;
+    }
+    // Build the vendor-neutral topology from the live adapter.
+    let mode = gpu_core::edid::Mode {
+        clock_khz: 0,
+        hactive: info.width,
+        hblank: 1,
+        hsync_offset: 0,
+        hsync_width: 1,
+        vactive: info.height,
+        vblank: 1,
+        vsync_offset: 0,
+        vsync_width: 1,
+        hsync_negative: false,
+        vsync_negative: false,
+        interlaced: false,
+        preferred: true,
+    };
+    let mut crtc_state = gpu_core::kms::CrtcState {
+        crtc: CRTC_ID,
+        fb: 0,
+        active: false,
+        mode,
+    };
+    let mut plane_state = gpu_core::kms::PlaneState {
+        plane: PLANE_ID,
+        crtc: CRTC_ID,
+        fb: 0,
+        src: gpu_core::kms::Rect { x: 0, y: 0, w: 0, h: 0 },
+        dst: gpu_core::kms::Rect { x: 0, y: 0, w: 0, h: 0 },
+        visible: false,
+    };
+    let mut conn_state = gpu_core::kms::ConnectorState {
+        connector: CONNECTOR_ID,
+        crtc: 0,
+    };
+    let topology = gpu_core::kms::Topology {
+        crtcs: alloc::vec![gpu_core::kms::Crtc {
+            id: CRTC_ID,
+            index: 0,
+            possible_encoders: 1,
+            max_clock_khz: 1_200_000,
+        }],
+        encoders: alloc::vec![gpu_core::kms::Encoder {
+            id: ENCODER_ID,
+            kind: gpu_core::kms::EncoderKind::DisplayPort,
+            possible_crtcs: 1,
+            possible_clones: 1,
+        }],
+        connectors: alloc::vec![gpu_core::kms::Connector {
+            id: CONNECTOR_ID,
+            kind: gpu_core::kms::ConnectorKind::DisplayPort,
+            index: 0,
+            encoders: [ENCODER_ID, 0],
+            encoder_count: 1,
+            connection: if info.edid_ok {
+                gpu_core::kms::Connection::Connected
+            } else {
+                gpu_core::kms::Connection::Disconnected
+            },
+            modes: alloc::vec![mode],
+        }],
+        planes: alloc::vec![gpu_core::kms::Plane {
+            id: PLANE_ID,
+            kind: gpu_core::kms::PlaneType::Primary,
+            possible_crtcs: 1,
+            formats: [0x3432_5258, 0x3432_5241, 0, 0],
+            format_count: 2,
+        }],
+    };
+    let mut saw_crtc = false;
+    let mut saw_plane = false;
+    // `props_ptr`/`prop_values_ptr` are flat arrays: one prop id per entry
+    // and one 64-bit value per entry, advanced in lockstep with the walk.
+    let mut prop_cursor = a.props_ptr;
+    let mut value_cursor = a.prop_values_ptr;
+    for i in 0..a.count_objs as u64 {
+        let mut obj = [0u8; 4];
+        if unsafe { crate::linux::copy_from_user(pml4, a.objs_ptr + i * 4, &mut obj) }.is_err() {
+            return -14;
+        }
+        let obj = u32::from_le_bytes(obj);
+        let mut npb = [0u8; 4];
+        if unsafe { crate::linux::copy_from_user(pml4, a.count_props_ptr + i * 4, &mut npb) }
+            .is_err()
+        {
+            return -14;
+        }
+        let np = u32::from_le_bytes(npb);
+        if np > 32 {
+            return -22;
+        }
+        match obj {
+            CRTC_ID => saw_crtc = true,
+            PLANE_ID => saw_plane = true,
+            CONNECTOR_ID => {}
+            _ => return -2,
+        }
+        for _ in 0..np {
+            let mut bp = [0u8; 4];
+            let mut bv = [0u8; 8];
+            if unsafe { crate::linux::copy_from_user(pml4, prop_cursor, &mut bp) }.is_err()
+                || unsafe { crate::linux::copy_from_user(pml4, value_cursor, &mut bv) }.is_err()
+            {
+                return -14;
+            }
+            prop_cursor += 4;
+            value_cursor += 8;
+            let prop = u32::from_le_bytes(bp);
+            let val = u64::from_le_bytes(bv);
+            match (obj, prop) {
+                (CRTC_ID, atom_prop::CRTC_ID) => conn_state.crtc = val as u32,
+                (CRTC_ID, atom_prop::FB_ID) => crtc_state.fb = val as u32,
+                (CRTC_ID, atom_prop::ACTIVE) => crtc_state.active = val != 0,
+                (CRTC_ID, atom_prop::MODE_ID) => {
+                    // The only named mode is the adapter's current timing.
+                    if val == 0 {
+                        crtc_state.active = false;
+                    } else if val != 1 {
+                        return -2;
+                    }
+                }
+                (PLANE_ID, atom_prop::CRTC_ID) => plane_state.crtc = val as u32,
+                (PLANE_ID, atom_prop::FB_ID) => plane_state.fb = val as u32,
+                (PLANE_ID, atom_prop::SRC_W) => plane_state.src.w = (val >> 16) as u32,
+                (PLANE_ID, atom_prop::SRC_H) => plane_state.src.h = (val >> 16) as u32,
+                (PLANE_ID, atom_prop::CRTC_X) => plane_state.dst.x = val as i32,
+                (PLANE_ID, atom_prop::CRTC_Y) => plane_state.dst.y = val as i32,
+                (PLANE_ID, atom_prop::CRTC_W) => plane_state.dst.w = val as u32,
+                (PLANE_ID, atom_prop::CRTC_H) => plane_state.dst.h = val as u32,
+                _ => return -22,
+            }
+        }
+    }
+    plane_state.visible = plane_state.fb != 0;
+    if !saw_crtc {
+        return -22;
+    }
+    if plane_state.visible && !saw_plane {
+        return -22;
+    }
+    // A commit that names a mode must be the adapter's own timing; the only
+    // mode this card advertises is its current one, so `crtc_state.mode`
+    // already equals `mode`.  Keep the comparison explicit so a future
+    // multi-mode panel cannot silently accept a mismatched commit.
+    if crtc_state.active && (crtc_state.mode.hactive != mode.hactive || crtc_state.mode.vactive != mode.vactive) {
+        return -22;
+    }
+    let plane_list = if plane_state.visible { &[plane_state][..] } else { &[][..] };
+    if gpu_core::kms::validate(&topology, &[crtc_state], plane_list, &[conn_state]).is_err() {
+        return -22;
+    }
+    if a.flags & DRM_MODE_ATOMIC_TEST_ONLY != 0 {
+        return 0;
+    }
+    if a.flags & !(DRM_MODE_ATOMIC_TEST_ONLY | DRM_MODE_ATOMIC_ALLOW_MODESET | DRM_MODE_PAGE_FLIP_EVENT) != 0 {
+        return -22;
+    }
+    if !crtc_state.active {
+        ACTIVE_FB.store(0, Ordering::Release);
+        return 0;
+    }
+    match scanout_fb(crtc_state.fb) {
+        Ok(_) => 0,
+        Err(e) => e as i64,
+    }
+}
+
 fn ioctl_hw_info(pml4: u64, arg: u64) -> i64 {
     let mut u: HwInfoUapi = match unsafe { read_user(pml4, arg) } {
         Ok(v) => v,
@@ -1947,6 +2183,13 @@ pub fn ioctl_dev(token: u64, cmd: u32, arg: u64, pml4: u64) -> i64 {
                         -13
                     } else {
                         ioctl_dirtyfb(pml4, arg)
+                    }
+                }
+                DRM_IOCTL_MODE_ATOMIC_NR => {
+                    if !is_master {
+                        -13
+                    } else {
+                        ioctl_atomic(pml4, arg)
                     }
                 }
                 DRM_IOCTL_FERRUM_HW_INFO => ioctl_hw_info(pml4, arg),

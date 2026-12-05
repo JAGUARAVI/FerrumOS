@@ -28,6 +28,13 @@ use crate::regs_amd as a;
 use crate::regs_nv as n;
 
 
+/// Backing system memory for the simulated device.  The driver's real arena
+/// is 18 MiB, but a simulated bring-up only touches the low tables, the ring
+/// buffers, the fence slots, the WPR2 window and the first scanout pages, so
+/// 4 MiB is enough and keeps an in-kernel selftest affordable on a small
+/// heap.  `mem.len()` still bounds every access the simulator honours.
+pub const SIM_MEM_BYTES: usize = 0x0050_0000;
+
 /// Backing system memory for the simulator: a flat byte arena.
 pub struct FlatMem {
     bytes: Vec<u8>,
@@ -152,7 +159,7 @@ impl SimBus {
         SimBus {
             kind,
             regs: Vec::new(),
-            mem: FlatMem::new(0x0120_0000),
+            mem: FlatMem::new(SIM_MEM_BYTES),
             psp_pending: false,
             psp_cmd: 0,
             smu_msg: 0,
@@ -944,4 +951,25 @@ impl SimBus {
     pub fn gtt(&self) -> (u64, u64) {
         (self.gtt_base, self.gtt_span)
     }
+}
+
+/// Fallible AMD constructor.
+///
+/// The kernel's global allocator aborts on failure, so a boot selftest that
+/// cannot afford the model must find out *before* constructing it.  The
+/// caller passes the budget it is willing to spend; this returns `None`
+/// when the flat address space exceeds it.
+pub fn try_sim_amd(ip: &[crate::amd::IpEntry], budget: usize) -> Option<alloc::boxed::Box<SimBus>> {
+    if SIM_MEM_BYTES > budget {
+        return None;
+    }
+    Some(alloc::boxed::Box::new(SimBus::amd(ip.to_vec())))
+}
+
+/// Fallible NVIDIA constructor, with the same budget check.
+pub fn try_sim_nvidia(arch: u32, vram_bytes: u64, budget: usize) -> Option<alloc::boxed::Box<SimBus>> {
+    if SIM_MEM_BYTES > budget {
+        return None;
+    }
+    Some(alloc::boxed::Box::new(SimBus::nvidia(arch, vram_bytes)))
 }

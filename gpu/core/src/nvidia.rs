@@ -46,9 +46,9 @@ pub mod arena {
     /// WPR2 image area and parameter block inside the DMA arena.  The
     /// region the caller reserves is modelled by these arena windows; the
     /// real booter sees the physical addresses from `Wpr2Layout`.
-    pub const WPR2_IMAGE: usize = 0x0080_0000;
-    pub const WPR2_PARAMS: usize = 0x00a0_0000;
-    pub const WPR2_QUEUE: usize = 0x00a1_0000;
+    pub const WPR2_IMAGE: usize = 0x0030_0000;
+    pub const WPR2_PARAMS: usize = 0x0040_0000;
+    pub const WPR2_QUEUE: usize = 0x0041_0000;
     pub const SEMAPHORE: usize = 0x0007_0000;
     pub const SCANOUT: usize = 0x0040_0000;
     pub const ARENA_BYTES: usize = 0x0120_0000;
