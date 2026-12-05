@@ -753,14 +753,12 @@ def print_table(entries: list[EntryInfo], blob: bytes) -> None:
 
 
 def write_image(path: str, blob: bytes) -> None:
-    # An unchanged image keeps its contents but must look up to date to make,
-    # otherwise every `make` reruns this rule because the initrd is older than
-    # the userland stamp.  Refresh the mtime without rewriting the bytes; the
-    # kernel (which embeds the initrd) then relinks once at most.
+    # An unchanged image must keep its *old* mtime.  build/kernel.bin embeds
+    # the initrd and depends on it, so touching an identical file would force
+    # a full kernel relink on every make.  Compare first and leave it alone.
     try:
         with open(path, "rb") as fh:
             if fh.read() == blob:
-                os.utime(path, None)
                 return
     except OSError:
         pass
@@ -1009,6 +1007,54 @@ def self_test(user_dir: str, out_path: str) -> int:
     return 0
 
 
+def _input_manifest(
+    user_dir: str, motd_path: str | None, version_path: str | None,
+    no_dbus: bool,
+) -> str | None:
+    """A stable digest of the input set built from path/size/mtime_ns.
+
+    The archive embeds only file bytes, so a matching manifest means identical
+    output -- unless a file changed without its size or mtime, which the build
+    never does (rustc/cp rewrite both).
+    """
+    import hashlib as _hashlib
+
+    h = _hashlib.sha256()
+    h.update(b"ferrum-initrd-manifest-1\0")
+    try:
+        names = sorted(os.listdir(user_dir))
+    except OSError:
+        return None
+    for name in names:
+        if name.endswith(".build.log"):
+            continue
+        path = os.path.join(user_dir, name)
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        if not os.path.isfile(path):
+            continue
+        h.update(name.encode("utf-8", "surrogateescape"))
+        h.update(b"\0")
+        h.update(str(st.st_size).encode())
+        h.update(b"\0")
+        h.update(str(st.st_mtime_ns).encode())
+        h.update(b"\0")
+    for extra in (motd_path, version_path):
+        if extra is None:
+            h.update(b"-\0")
+            continue
+        try:
+            st = os.stat(extra)
+        except OSError:
+            h.update(b"?\0")
+            continue
+        h.update(f"{extra}:{st.st_size}:{st.st_mtime_ns}\0".encode())
+    h.update(b"no_dbus=1" if no_dbus else b"no_dbus=0")
+    return h.hexdigest() + "\n"
+
+
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(description="Build the FerrumOS initrd image")
     ap.add_argument("-o", "--output", default=os.path.join(ROOT, "build/initrd.img"))
@@ -1029,11 +1075,46 @@ def main(argv: list[str]) -> int:
     if args.self_test:
         return self_test(args.user_dir, args.output)
 
+    # Fast path: if every input has the same (path, size, mtime_ns) as the run
+    # that produced this image, the archive would be identical.  Hashing and
+    # LZ4-compressing 13 MB costs minutes under a loaded build host, so skip it
+    # when the caller did not ask for a listing or an uncompressed image.
+    if not args.list and not args.no_compress:
+        key = _input_manifest(args.user_dir, args.motd, args.version_file,
+                              args.no_dbus)
+        sidecar = args.output + ".inputs"
+        if key is not None and os.path.exists(args.output):
+            try:
+                with open(sidecar, "r", encoding="utf-8") as fh:
+                    cached = fh.read()
+            except OSError:
+                cached = None
+            if cached == key:
+                # Refresh the image mtime so make sees it newer than the
+                # script; the content-addressed stamp keeps the kernel from
+                # relinking unless the bytes actually changed.
+                try:
+                    os.utime(args.output, None)
+                except OSError:
+                    pass
+                print(f"mkinitrd: {args.output} up to date (inputs unchanged)")
+                return 0
+        output = None
+    else:
+        key = None
+        sidecar = None
+
     items = collect_items(args.user_dir, args.motd, args.version_file,
                           no_dbus=args.no_dbus)
     blob, entries = build_image(items)
     output = blob if args.no_compress else compress_image(blob)
     write_image(args.output, output)
+    if sidecar is not None and key is not None:
+        try:
+            with open(sidecar, "w", encoding="utf-8") as fh:
+                fh.write(key)
+        except OSError:
+            pass
 
     if args.list:
         print_table(entries, blob)
