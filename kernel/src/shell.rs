@@ -2579,6 +2579,14 @@ fn net_info() {
         missed,
         nobuf
     );
+    let (ier, iea, iem, ies) = crate::net::icmp_error_stats();
+    crate::kprintln!(
+        "  icmp-errors rx={} admitted={} mapped={} stored={}",
+        ier,
+        iea,
+        iem,
+        ies
+    );
     let (off, off_on, rx_hw) = crate::net::offload_info();
     crate::kprintln!(
         "  csum rx_good={} rx_bad={} rx_unknown={} tx_offload={} tx_fallback={} (tx_insert={} rx_hw={})",

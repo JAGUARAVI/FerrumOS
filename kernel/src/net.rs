@@ -1030,6 +1030,14 @@ struct NetState {
     icmp_reply_len: u16,
     icmp_reply_tag: u32,
     icmp_drops: u64,
+    /// ICMP error path visibility: errors parsed, admitted by the quoted-
+    /// datagram check, and delivered to a socket.  `net` prints these so a
+    /// test can distinguish "the message never arrived" from "the quote did
+    /// not identify one of our connections".
+    icmp_errors_rx: u64,
+    icmp_errors_admitted: u64,
+    icmp_errors_mapped: u64,
+    icmp_errors_stored: u64,
     /// ICMPv6 echo statistics.  `icmp6_requests` counts echo requests this
     /// node answered, which the in-kernel malformed-packet self-test uses to
     /// prove that a well-formed request reached the responder.
@@ -1129,6 +1137,10 @@ impl NetState {
             icmp_reply_len: 0,
             icmp_reply_tag: 0,
             icmp_drops: 0,
+            icmp_errors_rx: 0,
+            icmp_errors_admitted: 0,
+            icmp_errors_mapped: 0,
+            icmp_errors_stored: 0,
             icmp6_replies: 0,
             icmp6_requests: 0,
             icmp6_seq: 0,
@@ -3371,6 +3383,18 @@ pub fn vlan_del(name: &str) -> Result<(), &'static str> {
 /// `(rx_errors, tx_errors, missed_packets, rx_no_buffers)`.  The last two are
 /// Hardware counters that expose RX-ring overruns (e1000 MPC/RNBC, RTL8139
 /// accumulated RxMissed; virtio has no equivalent and reports zeros).
+/// ICMP-error path counters: `(received, admitted, mapped, stored)`.
+pub fn icmp_error_stats() -> (u64, u64, u64) {
+    with_net(|n| {
+        (
+            n.icmp_errors_rx,
+            n.icmp_errors_admitted,
+            n.icmp_errors_mapped,
+            n.icmp_errors_stored,
+        )
+    })
+}
+
 pub fn net_diag() -> (u64, u64, u32, u32) {
     with_net(|n| {
         if !n.present {
@@ -4678,7 +4702,10 @@ fn handle_icmp(n: &mut NetState, src: u32, data: &[u8]) {
             // instead of waiting for a reply that will never come.  The
             // quoted header is 8 bytes of ICMP plus the original IP header
             // and at least 8 bytes of the original transport header.
-            handle_icmp_error(n, src, data);
+            n.icmp_errors_rx = n.icmp_errors_rx.saturating_add(1);
+            if handle_icmp_error(n, src, data) {
+                n.icmp_errors_admitted = n.icmp_errors_admitted.saturating_add(1);
+            }
         }
         _ => {}
     }
@@ -4688,20 +4715,23 @@ fn handle_icmp(n: &mut NetState, src: u32, data: &[u8]) {
 /// connection-oriented about it: only a socket with a matching remote address
 /// and port is told, which is the Linux behaviour for unconnected sockets that
 /// did not ask for `IP_RECVERR`.
-fn handle_icmp_error(n: &mut NetState, src: u32, data: &[u8]) {
+fn handle_icmp_error(n: &mut NetState, src: u32, data: &[u8]) -> bool {
     if data.len() < 8 + 20 + 8 {
-        return;
+        return false;
     }
     let icmp_type = data[0];
     let quoted = &data[8..];
     let ihl = ((quoted[0] & 0x0f) as usize) * 4;
     if quoted[0] >> 4 != 4 || ihl < 20 || quoted.len() < ihl + 8 {
-        return;
+        return false;
     }
     let proto = quoted[9];
-    let inner_dst = rd32(quoted, 16);
-    if !is_local_dst(n, inner_dst) {
-        return;
+    // The ICMP error quotes the datagram THIS NODE SENT: its source address is
+    // one of ours and its destination is the peer (or a router on the path).
+    // Checking the quoted destination would reject every genuine error.
+    let inner_src = rd32(quoted, 12);
+    if !is_local_dst(n, inner_src) {
+        return false;
     }
     let err = match icmp_type {
         3 => match data[1] {
@@ -4735,8 +4765,10 @@ fn handle_icmp_error(n: &mut NetState, src: u32, data: &[u8]) {
             let sport = rd16(l4, 0);
             let dport = rd16(l4, 2);
             if let Some(i) = find_udp_exact(n, sport, dport) {
+                n.icmp_errors_mapped = n.icmp_errors_mapped.saturating_add(1);
                 if n.sockets[i].remote_port != 0 {
                     n.sockets[i].so_error = err;
+                    n.icmp_errors_stored = n.icmp_errors_stored.saturating_add(1);
                 }
                 if let Some(m) = mtu_hint {
                     let s = &mut n.sockets[i];
@@ -4752,6 +4784,7 @@ fn handle_icmp_error(n: &mut NetState, src: u32, data: &[u8]) {
             // destination (and the ICMP sender is the router, not the peer,
             // so the address is not part of the lookup).
             if let Some(i) = tcp_find_local_port(n, sport) {
+                n.icmp_errors_mapped = n.icmp_errors_mapped.saturating_add(1);
                 if n.sockets[i].state == SOCK_SYN_SENT {
                     n.sockets[i].state = SOCK_CLOSED;
                     n.sockets[i].so_error = err;
@@ -4768,6 +4801,28 @@ fn handle_icmp_error(n: &mut NetState, src: u32, data: &[u8]) {
         }
         _ => {}
     }
+    true
+}
+
+/// True when an ICMP error's quoted datagram was sent by this node.  The
+/// quote carries the datagram we sent, so its *source* must be one of our
+/// addresses; the destination is the peer.  Used to admit an ICMP error whose
+/// outer destination is the reporting router rather than one of our
+/// addresses.
+fn nth_local_ipv4(n: &NetState, ip: &[u8], ihl: usize, total: usize) -> Option<bool> {
+    if total < ihl + 8 + 20 {
+        return Some(false);
+    }
+    let quoted = &ip[ihl + 8..total];
+    if quoted.len() < 20 || quoted[0] >> 4 != 4 {
+        return Some(false);
+    }
+    let qihl = ((quoted[0] & 0x0f) as usize) * 4;
+    if qihl < 20 || quoted.len() < qihl + 8 {
+        return Some(false);
+    }
+    let qsrc = rd32(quoted, 12);
+    Some(is_local_dst(n, qsrc))
 }
 
 /// Find a TCP socket by its local port for ICMP error mapping.  An ICMP error
@@ -8114,6 +8169,19 @@ fn handle_untagged(n: &mut NetState, frame: &[u8], csum: RxCsum) {
     // delivered here, so VLAN and multi-NIC state cannot be reached through
     // the wrong link.  Broadcast DHCP is the one configured exception.
     if dst != n.ifaces[n.cur].ip && dst != 0xffff_ffff && udp_dport != DHCP_CLIENT_PORT {
+        // An ICMP error quoting one of our own datagrams is the other
+        // exception: RFC 1122 requires it to be delivered by the quoted
+        // packet's address, and a router reports it from its own address, so
+        // the outer destination is not one of ours.  `handle_icmp_error`
+        // validates the quoted header before acting, so only a message that
+        // truly quotes our traffic can change socket state.
+        if proto == IP_ICMP && total >= ihl + 8 && ip[ihl] == 3 {
+            if let Some(local) = nth_local_ipv4(n, ip, ihl, total) {
+                if local {
+                    handle_icmp(n, src, &ip[ihl..total]);
+                }
+            }
+        }
         return;
     }
     match proto {
@@ -10859,7 +10927,7 @@ pub fn socket_poll(id: u16) -> Option<(bool, bool, bool)> {
                     || (s.state == SOCK_CLOSE_WAIT && s.rx_count == 0);
                 Some((readable, writable, hup))
             }
-            SOCK_UDP => Some((s.rx_count > 0, true, false)),
+            SOCK_UDP => Some((s.rx_count > 0 || s.so_error != 0, true, false)),
             _ => None,
         }
     })
