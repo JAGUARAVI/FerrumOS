@@ -509,6 +509,21 @@ def click(s, x: int, y: int, sw: int, sh: int) -> None:
     s.qmp.button(False)
 
 
+def count_colour(px, width: int, height: int, want, tol: int = 20,
+                 step: int = 8, cap: int = 1 << 30) -> int:
+    """Count matching pixels without find_colour's 64-hit early exit."""
+    n = 0
+    for y in range(step, height - step, step):
+        for x in range(step, width - step, step):
+            r, g, b = w.pixel(px, width, x, y)
+            if (abs(r - want[0]) <= tol and abs(g - want[1]) <= tol
+                    and abs(b - want[2]) <= tol):
+                n += 1
+                if n >= cap:
+                    return n
+    return n
+
+
 def find_colour(px, width: int, height: int, want, tol: int = 20, step: int = 8):
     hits = []
     for y in range(step, height - step, step):
@@ -1120,25 +1135,32 @@ def main() -> int:
             dw, dh, dpx = w.read_ppm(shot_deco)
             # col.active_border = rgba(8aa9ffee) blended over the client and
             # the background; both composites are near (131,161,242).
-            hits = find_colour(dpx, dw, dh, (131, 161, 242), tol=16, step=1)
-            last_n = len(hits)
+            last_n = count_colour(dpx, dw, dh, (131, 161, 242), tol=16, step=1)
             if last_n >= 200:
-                border = hits
+                border = True
                 break
         if border is None:
             if w.save_png(shot_deco, os.path.join(BUILD, "dm-hyprland-deco-fail.png")):
                 out("  wrote build/dm-hyprland-deco-fail.png")
             fail(f"QMP shows no 2 px server-side Hyprland window border "
                  f"(col.active_border) around the client (hits={last_n})")
-        # The border is two pixels on an edge: verify a run of at least
-        # `border_size = 2` on one scan line rather than a single stray pixel.
+        # The border is two pixels on an edge: verify a contiguous run on a
+        # scan line rather than a handful of stray pixels.
+        border_px = []
+        for y in range(0, dh):
+            for x in range(0, dw):
+                r, g, b = w.pixel(dpx, dw, x, y)
+                if (abs(r - 131) <= 16 and abs(g - 161) <= 16
+                        and abs(b - 242) <= 16):
+                    border_px.append((x, y))
         rows = {}
-        for (bx, by) in border:
+        for (bx, by) in border_px:
             rows.setdefault(by, []).append(bx)
         run = max((max(v) - min(v) + 1 for v in rows.values()), default=0)
         if run < 100:
-            fail(f"server-side border is not a contiguous frame (run={run})")
-        out(f"  PASS QMP server-side window border: {len(border)} samples, "
+            fail(f"server-side border is not a contiguous frame (run={run}, "
+                 f"samples={len(border_px)})")
+        out(f"  PASS QMP server-side window border: {len(border_px)} samples, "
             f"longest run {run} px")
         if w.save_png(shot_deco, os.path.join(BUILD, "dm-hyprland-deco.png")):
             out("  wrote build/dm-hyprland-deco.png")
