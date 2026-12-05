@@ -1,0 +1,163 @@
+FerrumOS BIOS loader
+  e820: 0008
+  kernel: loaded
+  vbe: VGA text fallback
+  entering long mode
+
+FerrumOS kernel 0.1 (monolithic Rust)
+handoff @ 0x6000  loader=BIOS  fb=0x0x0 @ 0x0  rsdp=0x0
+  e820 base=0x0000000000 len=0x000009fc00 type=1
+  e820 base=0x000009fc00 len=0x0000000400 type=2
+  e820 base=0x00000f0000 len=0x0000010000 type=2
+  e820 base=0x0000100000 len=0x003fedc000 type=1
+  e820 base=0x003ffdc000 len=0x0000024000 type=2
+  e820 base=0x00b0000000 len=0x0010000000 type=2
+  e820 base=0x00fed1c000 len=0x0000004000 type=2
+  e820 base=0x00fffc0000 len=0x0000040000 type=2
+  physical memory: 1023 MiB usable in 8 entries
+  cpu: GenuineIntel Intel Core Processor (Haswell)
+  features: nx=true smep=true smap=false apic=true invtsc=false pcid=false invpcid=false xsave=true avx=true pku=false
+  paging: low identity map 0..8 GiB, pml4=0x1e3d000
+  modules: 16 MiB arena at 0x003e000000 (text RX, data RW+NX)
+secretmem: no contiguous 1 GiB pool; facility off
+frame: dense DB 262108 frames x 16 B = 4096 KiB @ 0x5400000 (no hash cap, no global lock)
+frame: selftest ok
+  paging: identity map up to 64 GiB (2 MiB pages above 8 GiB), bitmap 32 KiB @ 0x5000000
+  pmm: 1023 MiB usable, 926 MiB free (0 MiB above 8 GiB), cap 65536 MiB
+FerrumOS 0.1  monolithic x86_64 Rust kernel
+  boot: BIOS   display: VGA text   cpu: Intel Core Processor (Haswell)
+  memory: 1023 MiB usable, 926 MiB free (0 MiB >8 GiB), 78816 KiB reserved, cap 65536 MiB
+  paging: 64 GiB identity map (2 MiB pages above 8 GiB), NX=true SMEP=true
+  heap: bitmap pages + slab caches, stress=true (1607 allocs, 0 KiB live)
+  timer: 1000 Hz PIT, TSC 5.625 GHz
+  usb: no xHCI controller
+  virtio-gpu: capset[0] virgl (1) v1 308 bytes fnv=0xc128506d
+  virtio-gpu: capset[1] virgl2 (2) v2 1384 bytes fnv=0x0248a68a
+  virtio-gpu: KMS card0 1280x800 scanout=on (0:1:0) features=0x0000010130000003 virgl=on capset=2
+  virtio-gpu: renderD128 GEM/PRIME/syncobj (1280x800)
+  console: text on virtio-gpu scanout 1280x800 (no linear framebuffer)
+pagecache: capacity 32751 pages = 131004 KiB (RAM 1023 MiB / 8, slots 65536)
+  vfs: initrd mounted, 171 nodes, /tmp writable
+  initrd: 12819456 bytes from 4435267 embedded (LZ4, crc32c 0x30e5a211)
+  acpi: 1 logical CPUs detected, S5 poweroff 0/0
+smp: 1 CPUs, BSP id 0, LAPIC 0xfee00000
+smp:   madt cpu0 apic id 0 enabled
+smp:   madt ioapic0 id 0 addr 0xfec00000 gsi base 0
+smp:   madt iso0 bus 0 irq 0 -> gsi 2 flags 0x0000 (active-high,edge)
+smp:   madt iso1 bus 0 irq 5 -> gsi 5 flags 0x000d (active-high,level)
+smp:   madt iso2 bus 0 irq 9 -> gsi 9 flags 0x000d (active-high,level)
+smp:   madt iso3 bus 0 irq 10 -> gsi 10 flags 0x000d (active-high,level)
+smp:   madt iso4 bus 0 irq 11 -> gsi 11 flags 0x000d (active-high,level)
+irq: IOAPIC0 id 0 at 0xfec00000 ver 0x170020, 24 entries masked
+irq: IOAPIC0 irq1 -> gsi1 vec 0x21 active-high edge (PIC masked)
+irq: IOAPIC0 irq4 -> gsi4 vec 0x24 active-high edge (PIC masked)
+irq: IOAPIC0 irq12 -> gsi12 vec 0x2c active-high edge (PIC masked)
+  irq: legacy IOAPIC routing on, PIT on PIC/ExtINT (3 IOAPIC route(s), MSI vectors 0x60-0x7f)
+  net: no usable PCI NIC (no supported PCI NIC) - networking disabled
+  nvme: no NVMe controller found - NVMe storage disabled
+  ahci: 8086:2922 at PCI 00:1f.2 ABAR=0xfebff000 version 1.0 ports=6 PI=0x3f slots=32 64-bit DMA
+  ahci: port 0: QEMU HARDDISK serial=QM00001 131072 sectors x 512 B (64 MiB), LBA48
+  virtio-blk: vd0 at PCI 00:02.0 786432 sectors x 512 B, flush=1 ro=0 probe=ok
+  disk: FerrumFS2 mounted at /disk (256 MiB, 51520 blocks free)
+  esp: type 0xEF partition is not a valid FAT32 volume; skipped
+  vfs: persistent FFS2 attached at /disk
+  scheduler: O(1) global bitmap queues, 1 CPU(s) online, preemptive, PCID=off, lazy FPU=on
+boot complete in 3370 ms
+
+
+Welcome to the FerrumOS shell.
+Try help, run /bin/hello, bench, or selftest.
+
+ferrum:/# linux-dyn /disk/bin/egl_image_probe --gbm
+linux: build_stack enter argc=2 envc=1 argv0_len=25
+linux: build_stack exit sp=0x7fffebc87cd0
+linux-dyn: pid 2 started (/disk/bin/egl_image_probe)
+EGLIMG-START
+EGLIMG-GBM backend=drm
+EGLIMG-SURFACELESS version=1.5 vendor=Mesa Project
+EGLIMG-EXT EGL_KHR_image_base present
+EGLIMG-EXT EGL_KHR_gl_texture_2D_image present
+EGLIMG-EXT EGL_MESA_image_dma_buf_export present
+EGLIMG-EXT EGL_EXT_image_dma_buf_import present
+EGLIMG-EXT EGL_EXT_image_dma_buf_import_modifiers present
+EGLIMG-EXT EGL_KHR_fence_sync present
+EGLIMG-EXT EGL_KHR_surfaceless_context present
+EGLIMG-EXT EGL_KHR_swap_buffers_with_damage absent
+EGLIMG-EXT EGL_EXT_buffer_age absent
+EGLIMG-CONFIG n=1
+EGLIMG-CONTEXTS ctx=0x5ea4d0 shared=0x6b8630
+EGLIMG-GL vendor=Mesa renderer=virgl (LLVMPIPE (LLVM 20.1.2, 256 bits)) version=OpenGL ES 3.2 Mesa 25.2.8-0ubuntu0.24.04.5
+EGLIMG-PIXEL FBO x=20 y=20 rgba=255,0,0,255 want=255,0,0 OK
+EGLIMG-PIXEL FBO x=236 y=20 rgba=0,255,0,255 want=0,255,0 OK
+EGLIMG-PIXEL FBO x=20 y=236 rgba=0,0,255,255 want=0,0,255 OK
+EGLIMG-PIXEL FBO x=236 y=236 rgba=255,255,255,255 want=255,255,255 OK
+EGLIMG-PIXEL FBO x=128 y=128 rgba=255,0,255,255 want=255,0,255 OK
+EGLIMG-FBO-RENDER done=1
+EGLIMG-CREATE-FROM-TEXTURE OK
+EGLIMG-TEX-EXPORT-QUERY fourcc=0x34324241 nplanes=1 modifier=0x0
+EGLIMG-TEX-EXPORT fd=10 stride=1024 offset=0
+EGLIMG-EXPORT-DMABUF OK
+EGLIMG-DMABUF-FSTAT size=262144 mode=0600
+linux: mmap dmabuf id=1 fsize=0x0 len=0x40000 off=0x0
+EGLIMG-DMABUF-MMAP b0=0 b1=0 b2=255 b3=255 stride=1024
+EGLIMG-DMABUF-MMAP-FRESH-BGRA OK
+linux: mmap dmabuf id=1 fsize=0x0 len=0x40000 off=0x0
+EGLIMG-DMABUF-FRAME2 b0=0 b1=0 b2=255 b3=255 OK
+EGLIMG-DMABUF-FRAME2-FRESH OK
+EGLIMG-IMPORT-DMABUF OK
+EGLIMG-IMPORT-EXPORT-QUERY fourcc=0x34324241 nplanes=1 modifier=0x0
+EGLIMG-IMPORT-EXPORT fd=11 stride=1024 offset=0
+EGLIMG-IMPORT-ROUNDTRIP OK
+EGLIMG-IMAGE-TARGET-TEXTURE OK
+EGLIMG-PIXEL SAMPLED x=20 y=20 rgba=255,0,0,255 want=255,0,0 OK
+EGLIMG-PIXEL SAMPLED x=236 y=20 rgba=0,255,0,255 want=0,255,0 OK
+EGLIMG-PIXEL SAMPLED x=20 y=236 rgba=0,0,255,255 want=0,0,255 OK
+EGLIMG-PIXEL SAMPLED x=236 y=236 rgba=255,255,255,255 want=255,255,255 OK
+EGLIMG-PIXEL SAMPLED x=128 y=128 rgba=255,0,255,255 want=255,0,255 OK
+EGLIMG-SAMPLE-READBACK done=1
+EGLIMG-MULTI-CONTEXT-MAKECURRENT OK
+EGLIMG-PIXEL AFTER-CONTEXT-SWITCH x=20 y=20 rgba=255,0,0,255 want=255,0,0 OK
+EGLIMG-PIXEL AFTER-CONTEXT-SWITCH x=236 y=20 rgba=0,255,0,255 want=0,255,0 OK
+EGLIMG-PIXEL AFTER-CONTEXT-SWITCH x=20 y=236 rgba=0,0,255,255 want=0,0,255 OK
+EGLIMG-PIXEL AFTER-CONTEXT-SWITCH x=236 y=236 rgba=255,255,255,255 want=255,255,255 OK
+EGLIMG-PIXEL AFTER-CONTEXT-SWITCH x=128 y=128 rgba=255,0,255,255 want=255,0,255 OK
+EGLIMG-CONTEXT-ISOLATION OK
+EGLIMG-GLES3-CONTEXT client_version=2
+EGLIMG-GLES3-CREATE3 ok
+EGLIMG-GLES3-CTX3 client_version=3
+EGLIMG-GLES3-VERSION OpenGL ES 3.2 Mesa 25.2.8-0ubuntu0.24.04.5 present
+EGLIMG-GLES3-ENTRY glGenVertexArrays present
+EGLIMG-GLES3-ENTRY glBindVertexArray present
+EGLIMG-GLES3-ENTRY glDeleteVertexArrays present
+EGLIMG-GLES3-ENTRY glVertexAttribIPointer present
+EGLIMG-GLES3-ENTRY glDrawArraysInstanced present
+EGLIMG-GLES3-ENTRY glVertexAttribDivisor present
+EGLIMG-GLES3-ENTRY glTexStorage2D present
+EGLIMG-GLES3-ENTRIES OK
+EGLIMG-GLES3-STEP1 es=0x0
+EGLIMG-GLES3-STEP2 es=0x0
+EGLIMG-GLES3-STEP3 es=0x0
+EGLIMG-GLES3-STEP4 es=0x0
+EGLIMG-GLES3-STEP5 es=0x0
+EGLIMG-GLES3-STEP6 es=0x0
+EGLIMG-GLES3-DRAW OK
+EGLIMG-GLES3-DRAWN rgba=255,128,0,255 want=255,128,0 (clear was 64,128,191)
+EGLIMG-GLES3-DRAWN-PIXEL OK
+EGLIMG-FENCE client_wait=0x30f6 SATISFIED
+EGLIMG-GBM-EGL version=1.5 vendor=Mesa Project
+EGLIMG-GBM-EXT swap_buffers_with_damage=absent
+EGLIMG-GBM-EXT-ABSENT EGL_KHR_swap_buffers_with_damage (recorded; Mesa's GBM platform does not set it)
+EGLIMG-GBM-WINDOW-SURFACE OK
+EGLIMG-GBM-MIN-SWAP-INTERVAL absent
+EGLIMG-GBM-MAX-SWAP-INTERVAL absent
+EGLIMG-GBM-CONTEXT client_version=2
+EGLIMG-GBM-SWAP-INTERVAL-1 OK
+EGLIMG-GBM-SWAP-INTERVAL-SUPPORTED
+EGLIMG-SWAP-WITH-DAMAGE OK
+EGLIMG-GBM-SWAP OK
+EGLIMG-GBM-FRONT stride=1024 layout=bgra-top-down
+EGLIMG-GBM-FRONT-PIXELS OK
+EGLIMG-DONE failures=0
+EGLIMG-PASS
+linux-dyn: pid 2 exited (0)
+ferrum:/# 
