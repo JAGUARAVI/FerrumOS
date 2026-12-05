@@ -303,6 +303,44 @@ def make_bad_index(out_dir: str) -> None:
         f.write('{"index_version": 99, "packages": []}\n')
 
 
+def make_padded_index(repo: str, out_dir: str, total: int) -> None:
+    """Copy the repo index and pad it past `total` bytes.
+
+    The guest bounds the repository index with a fixed ceiling.  A real
+    desktop repository (a 245 MiB GNOME package alone records 3,410 file
+    SHA-256 entries) legitimately exceeds 1 MiB, so the gate proves the
+    documented ceiling accepts such an index and still rejects a larger one.
+    The padding is an unknown top-level array, which the parser skips; each
+    element stays far below the 512-byte string limit.
+    """
+    os.makedirs(out_dir, exist_ok=True)
+    with open(os.path.join(repo, "index.json"), "r", encoding="utf-8") as f:
+        idx = json.load(f)
+    base = len(json.dumps(idx, sort_keys=True, indent=2))
+    # One element costs about len(text) + 6 bytes (quotes, comma, newline,
+    # two-space indent).
+    need = total - base
+    count = max(1, need // 486 + 2)
+    pad = ["x" * 480] * count
+    while True:
+        idx["padding"] = pad
+        text = json.dumps(idx, sort_keys=True, indent=2) + "\n"
+        if len(text) > total:
+            break
+        pad.append("x" * 480)
+    while len(pad) > 1:
+        pad.pop()
+        idx["padding"] = pad
+        text = json.dumps(idx, sort_keys=True, indent=2) + "\n"
+        if len(text) > total:
+            break
+    with open(os.path.join(out_dir, "index.json"), "w", encoding="utf-8") as f:
+        f.write(text)
+    size = os.path.getsize(os.path.join(out_dir, "index.json"))
+    if size <= total:
+        raise RuntimeError(f"padded index is {size} bytes, expected > {total}")
+
+
 def inject(work: str) -> str:
     for path in (BIOS_IMAGE, PKG_ELF, HOSTFS, FFS2_READ, FFS2_FSCK, QEMU):
         if not os.path.exists(path):
@@ -310,8 +348,14 @@ def inject(work: str) -> str:
     repo, repo2 = build_repo(work)
     v2 = os.path.join(work, "repo-v2")
     bad = os.path.join(work, "repo-bad")
+    big = os.path.join(work, "repo-big")
+    huge = os.path.join(work, "repo-huge")
     make_v2_index(repo, v2)
     make_bad_index(bad)
+    # Just over the retired 1 MiB cap: must now load (documented bound: 4 MiB).
+    make_padded_index(repo, big, 1024 * 1024 + 65536)
+    # Over the documented 4 MiB cap: must still be rejected.
+    make_padded_index(repo, huge, 4 * 1024 * 1024 + 65536)
 
     image = os.path.join(work, "disk-pkg-repo.img")
     sparse_copy(BIOS_IMAGE, image)
@@ -327,6 +371,8 @@ def inject(work: str) -> str:
             puts.append((os.path.join(repo2, name), f"/packages2/{name}"))
     puts.append((os.path.join(v2, "index.json"), "/packages-v2/index.json"))
     puts.append((os.path.join(bad, "index.json"), "/badrepo/index.json"))
+    puts.append((os.path.join(big, "index.json"), "/bigrepo/index.json"))
+    puts.append((os.path.join(huge, "index.json"), "/hugerepo/index.json"))
     # A synthetic 33-package database proves the read/list path is not capped
     # at the retired 31-manifest readdir window.  It is a database read test,
     # not a 33-package install claim.
@@ -506,6 +552,13 @@ def drive(report: Report, q: Qemu):
     run_pkg(report, q, "search base", 5, ["no repositories configured"])
     run_pkg(report, q, "search --repo /disk/badrepo", 2,
             ["index error", "unsupported index_version 99"])
+    # Index bounds: a repository over the retired 1 MiB cap loads (a real
+    # GNOME package contributes ~1 MiB of file records), one over the
+    # documented 4 MiB bound is rejected rather than read.
+    run_pkg(report, q, "search --repo /disk/bigrepo base", 0,
+            ["base 1.0.0 size="])
+    run_pkg(report, q, "search --repo /disk/hugerepo base", 2,
+            ["index error", "repository index size out of bounds"])
     run_pkg(report, q, "search --repo /disk/packages-v2 base", 0,
             ["base 1.0.0 size="])
     run_pkg(report, q, "repo add test /disk/packages", 0,
