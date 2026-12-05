@@ -3377,15 +3377,19 @@ def headless_page_net_main(a) -> int:
         # memfs profile keeps profile state off the disk while the PNG still
         # lands on /disk.  This stage is about the network page, not profile
         # persistence (the `nss`/`headless` stages cover the seeded profile).
-        q.send("mkdir -p /tmp/.mozilla")
-        q.read_until(SHELL_PROMPT, 60)
+        # Use the same seeded profile the working `headless` stage uses.
+        # (A memfs copy would avoid per-write FFS2 commits, but the guest
+        # shell is a line-oriented console, not a PTY: interleaving setup
+        # commands with the harness's prompt reads misfires, and the staged
+        # profiles.ini names the /disk path absolutely.)  The stage timeout
+        # therefore covers the profile writes, which are slow under TCG.
         cmd = ("linux /disk/firefox/firefox-bin --headless --no-remote "
-               "--profile /tmp/.mozilla --screenshot /disk/ff-net.png "
+               f"--profile {PROFILE} --screenshot /disk/ff-net.png "
                f"{report['url']}")
         # `linux` spawns and returns; wait for the process to exit.  Startup
         # under TCG is slow, and the first run also creates every profile
         # file, so the wait uses the full stage timeout.
-        end = time.time() + max(a.timeout, 1200.0)
+        end = time.time() + max(a.timeout, 3600.0)
         q.send(cmd)
         while time.time() < end:
             chunk = q.read_until(rb"(?!)", 5)
