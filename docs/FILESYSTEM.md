@@ -803,7 +803,7 @@ never presented as clean.
 
 | Piece | Supported |
 |---|---|
-| Boot sector | `NTFS    ` OEM name, `0xAA55`, 512-byte logical sectors, power-of-two cluster size, `$MFT`/`$MFTMirr` clusters, signed clusters-per-record/index-buffer, volume serial |
+| Boot sector | `NTFS    ` OEM name, `0xAA55`, 512- or 4096-byte logical sectors (must equal the device), power-of-two cluster size, `$MFT`/`$MFTMirr` clusters, signed clusters-per-record/index-buffer, volume serial |
 | MFT records | `FILE` magic, 512-byte update-sequence units, sequence numbers, in-use/directory flags, base-record reference |
 | Attributes | `$STANDARD_INFORMATION`, `$FILE_NAME`, `$DATA` (resident and non-resident), `$INDEX_ROOT`, `$INDEX_ALLOCATION`, `$BITMAP` |
 | Attribute lists | `$ATTRIBUTE_LIST` extension records, including a `$DATA` split across the base and an extension record (merged by `start_vcn`); the fixture also moves `$FILE_NAME` to an extension record (directory names come from the index, so this is extra attribute-list coverage) |
@@ -822,14 +822,18 @@ record at mount.  The Linux ABI maps `ntfs`/`ntfs3` to the same driver; a writab
 
 Deliberately refused or unsupported, by name:
 
-* Any write path (M1), `$LogFile` replay and `$MFTMirr` recovery.  Dirty volumes are read-only with a
-  diagnostic.
+* Any write path (M1), `$LogFile` replay and `$MFTMirr` recovery.  `$LogFile` replay remains **out of
+  scope**: it needs the full NTFS log-restart/redo/undo machinery and a write path to apply it, so a dirty
+  volume is mounted read-only with a named warning and never presented as clean.  Dirty volumes are
+  read-only with a diagnostic.
 * Compressed (`0x0001`) and encrypted (`0x4000`) `$DATA` attributes: `stat` still reports the size, but
   `read` returns `EOPNOTSUPP` rather than returning compressed/encrypted bytes as file data.
 * Alternate data streams: only the unnamed `$DATA` stream is exposed.  Reparse points/symlinks, object ids,
   quotas, USN, security descriptors and ACLs are not decoded.
-* 4Kn media: the boot sector bytes-per-sector must equal the 512-byte device logical sector; a 4096-byte
-  boot sector is refused by name.
+* 4Kn media beyond the sector-size check: a 4096-byte boot sector is accepted **only** when the device
+  itself reports 4096-byte logical sectors; a 4096-byte BPB on a 512-byte device (or the reverse) is refused
+  by name because every LCN/offset would be ambiguous.  `make test-ntfs` boot 3 mounts a real 4096-byte
+  NTFS volume over a q35 NVMe namespace and reads MFT records, INDX blocks and multi-cluster data exactly.
 * `$MFT` attribute lists: record 0's `$DATA` must be wholly in record 0, and the bootstrap read of MFT
   record 0 assumes its first record is contiguous from the boot sector's `$MFT` cluster.  A volume whose
   first record is split across non-contiguous runs fails that parse and is refused by name rather than
