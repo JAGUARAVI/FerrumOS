@@ -594,6 +594,7 @@ static int run_session(const char *parent_display)
         fprintf(stderr, "plasma-launch: unsupported bus address %s\n", addr);
         return 1;
     }
+    const char *runtime = getenv("XDG_RUNTIME_DIR");
     p += strlen("unix:path=");
     char bus_path[256];
     size_t n = strcspn(p, ",;");
@@ -617,9 +618,39 @@ static int run_session(const char *parent_display)
     set_default_env("SHELL", "/bin/sh");
     set_env("XDG_DATA_DIRS", "/disk/usr/share:/disk/share");
     set_env("XDG_CONFIG_DIRS", "/disk/etc/xdg");
-    set_env("XDG_CACHE_HOME", "/tmp/cache");
-    set_env("XDG_CONFIG_HOME", "/tmp/config");
-    set_env("XDG_DATA_HOME", "/tmp/share");
+    /* ferrum-session pre-creates /tmp/{cache,config,share} as root for the
+     * generic sessions.  Only use them when the account can write them;
+     * otherwise keep the per-login runtime-dir paths prepare_session_dirs()
+     * selected.  Setting these unconditionally after that function was the
+     * bug: KWin's config lock then blocked forever on an unwritable dir. */
+    {
+        static const struct { const char *env; const char *fallback; }
+            homes[] = {
+                { "XDG_CACHE_HOME", "/tmp/cache" },
+                { "XDG_CONFIG_HOME", "/tmp/config" },
+                { "XDG_DATA_HOME", "/tmp/share" },
+            };
+        for (size_t i = 0; i < sizeof(homes) / sizeof(homes[0]); i++) {
+            const char *cur = getenv(homes[i].env);
+            if (cur && *cur && access(cur, W_OK) == 0) continue;
+            struct stat st;
+            if (stat(homes[i].fallback, &st) == 0 && access(homes[i].fallback, W_OK) == 0) {
+                set_env(homes[i].env, homes[i].fallback);
+                continue;
+            }
+            if (!runtime || !*runtime) continue;
+            char alt[512];
+            const char *sub = homes[i].env;
+            sub = strstr(sub, "CACHE") ? "cache"
+                : strstr(sub, "CONFIG") ? "config" : "share";
+            snprintf(alt, sizeof(alt), "%s/%s", runtime, sub);
+            mkdir_p(alt, 0755);
+            chmod(alt, 0755);
+            set_env(homes[i].env, alt);
+            printf("PLASMA-DIR-OVERRIDE %s=%s\n", homes[i].env, alt);
+            fflush(stdout);
+        }
+    }
     set_env("KDEDIRS", "/disk/usr");
     set_env("KDE_FULL_SESSION", "true");
     set_env("KDE_SESSION_VERSION", "5");
@@ -676,7 +707,6 @@ static int run_session(const char *parent_display)
 
     /* KWin's own nested Wayland socket.  It lives in XDG_RUNTIME_DIR like
      * every other compositor; the gate parses the emitted name. */
-    const char *runtime = getenv("XDG_RUNTIME_DIR");
     if (!runtime || !*runtime) runtime = "/tmp/xdg";
     char kwin_socket[256];
     snprintf(kwin_socket, sizeof(kwin_socket), "%s/wayland-plasma-0", runtime);
