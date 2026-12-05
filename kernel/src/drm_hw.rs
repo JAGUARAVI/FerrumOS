@@ -2629,12 +2629,14 @@ pub fn dmabuf_size(id: u16) -> u64 {
     gems.get(slot).map(|g| g.bytes).unwrap_or(0)
 }
 
-pub unsafe fn dmabuf_read(id: u16, off: u64, out: &mut [u8]) -> i64 {
+/// Read into a user buffer.  Used by the shared `read(2)` path so the kernel
+/// does not stage the copy through a large stack array.
+pub unsafe fn dmabuf_read_user(id: u16, off: u64, pml4: u64, ptr: u64, len: usize) -> i64 {
     let Some(slot) = dmabuf_slot(id) else {
         return -2;
     };
     let g = { GEMS.lock().get(slot).copied().unwrap_or(GEM_EMPTY) };
-    if !g.used || off + out.len() as u64 > g.bytes {
+    if !g.used || off.saturating_add(len as u64) > g.bytes {
         return -22;
     }
     let mut dev = (*core::ptr::addr_of_mut!(LIVE)).take();
@@ -2646,17 +2648,29 @@ pub unsafe fn dmabuf_read(id: u16, off: u64, out: &mut [u8]) -> i64 {
         return -22;
     };
     let pa = live.arena_base + backing as u64 + off;
-    core::ptr::copy_nonoverlapping(pa as *const u8, out.as_mut_ptr(), out.len());
+    // Copy in page-sized chunks so a huge read never materialises a slice of
+    // the whole object.
+    let mut done = 0usize;
+    while done < len {
+        let chunk = (len - done).min(4096);
+        let src = core::slice::from_raw_parts((pa + done as u64) as *const u8, chunk);
+        if crate::linux::write_user(pml4, ptr + done as u64, src).is_err() {
+            *core::ptr::addr_of_mut!(LIVE) = Some(live);
+            return -14;
+        }
+        done += chunk;
+    }
     *core::ptr::addr_of_mut!(LIVE) = Some(live);
-    out.len() as i64
+    len as i64
 }
 
-pub unsafe fn dmabuf_write(id: u16, off: u64, src: &[u8]) -> i64 {
+/// Write from a user buffer, chunked the same way.
+pub unsafe fn dmabuf_write_user(id: u16, off: u64, pml4: u64, ptr: u64, len: usize) -> i64 {
     let Some(slot) = dmabuf_slot(id) else {
         return -2;
     };
     let g = { GEMS.lock().get(slot).copied().unwrap_or(GEM_EMPTY) };
-    if !g.used || off + src.len() as u64 > g.bytes {
+    if !g.used || off.saturating_add(len as u64) > g.bytes {
         return -22;
     }
     let mut dev = (*core::ptr::addr_of_mut!(LIVE)).take();
@@ -2668,9 +2682,23 @@ pub unsafe fn dmabuf_write(id: u16, off: u64, src: &[u8]) -> i64 {
         return -22;
     };
     let pa = live.arena_base + backing as u64 + off;
-    core::ptr::copy_nonoverlapping(src.as_ptr(), pa as *mut u8, src.len());
+    let mut done = 0usize;
+    let mut chunk_buf = [0u8; 4096];
+    while done < len {
+        let chunk = (len - done).min(chunk_buf.len());
+        if crate::linux::copy_from_user(pml4, ptr + done as u64, &mut chunk_buf[..chunk]).is_err() {
+            *core::ptr::addr_of_mut!(LIVE) = Some(live);
+            return -14;
+        }
+        core::ptr::copy_nonoverlapping(
+            chunk_buf.as_ptr(),
+            (pa + done as u64) as *mut u8,
+            chunk,
+        );
+        done += chunk;
+    }
     *core::ptr::addr_of_mut!(LIVE) = Some(live);
-    src.len() as i64
+    len as i64
 }
 
 /// Map a native dma-buf descriptor's object into `pml4`.

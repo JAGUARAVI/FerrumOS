@@ -3467,18 +3467,17 @@ pub unsafe fn dmabuf_read(
         return 0;
     }
     if id & crate::drm_hw::DMABUF_NATIVE != 0 {
-        let mut buf = [0u8; MAX_DMABUF_IO_BYTES];
-        let want = len.min(buf.len());
-        let n = crate::drm_hw::dmabuf_read(id, *offset, &mut buf[..want]);
+        let size = crate::drm_hw::dmabuf_size(id);
+        if *offset >= size {
+            return 0;
+        }
+        let want = (size - *offset).min(len as u64) as usize;
+        let n = crate::drm_hw::dmabuf_read_user(id, *offset, pml4, ptr, want);
         if n < 0 {
             return n;
         }
-        let n = n as usize;
-        if crate::linux::write_user(pml4, ptr, &buf[..n]).is_err() {
-            return EFAULT as i64;
-        }
         *offset = offset.saturating_add(n as u64);
-        return n as i64;
+        return n;
     }
     let _g = DRM_LOCK.lock();
     let Some(gem) = dmabuf_object(id) else {
@@ -3516,12 +3515,12 @@ pub unsafe fn dmabuf_write(
         return 0;
     }
     if id & crate::drm_hw::DMABUF_NATIVE != 0 {
-        let mut buf = [0u8; MAX_DMABUF_IO_BYTES];
-        let want = len.min(buf.len());
-        if crate::linux::copy_from_user(pml4, ptr, &mut buf[..want]).is_err() {
-            return EFAULT as i64;
+        let size = crate::drm_hw::dmabuf_size(id);
+        if *offset >= size {
+            return 0;
         }
-        let n = crate::drm_hw::dmabuf_write(id, *offset, &buf[..want]);
+        let want = (size - *offset).min(len as u64) as usize;
+        let n = crate::drm_hw::dmabuf_write_user(id, *offset, pml4, ptr, want);
         if n < 0 {
             return n;
         }
