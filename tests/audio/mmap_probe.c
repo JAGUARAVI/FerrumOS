@@ -241,6 +241,45 @@ static snd_pcm_sframes_t write_chunk(snd_pcm_t *pcm, const int16_t *buf,
     return (snd_pcm_sframes_t)done;
 }
 
+static int mode_hwparams(void)
+{
+    /* Ask for a spread of period/buffer sizes and prove the kernel honours
+     * the negotiated values (hw_params echoes the chosen intervals) and that
+     * the mmap ring mapping matches the chosen buffer. */
+    static const struct { snd_pcm_uframes_t want_period, want_buffer; } cases[] = {
+        {1024, 8192},
+        {2048, 16384},
+        {2048, 32768},
+        {4096, 32768},
+    };
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        snd_pcm_uframes_t period = cases[i].want_period;
+        snd_pcm_uframes_t buffer = cases[i].want_buffer;
+        snd_pcm_t *pcm = open_mmap(&period, &buffer);
+        if (!pcm)
+            return 1;
+        /* open_mmap already printed the negotiated period/buffer. */
+        printf("ALSA-MMAP-NEGOTIATED want=%lu/%lu got=%lu/%lu\n",
+               (unsigned long)cases[i].want_period,
+               (unsigned long)cases[i].want_buffer,
+               (unsigned long)period, (unsigned long)buffer);
+        /* A one-period write must be accepted and drain cleanly at every
+         * negotiated size. */
+        int16_t *t = tone(1000.0, (int)period, 0, 0);
+        snd_pcm_sframes_t w = write_chunk(pcm, t, period, 0, 1);
+        free(t);
+        if (w < 0)
+            return fail("negotiated-write", (int)w);
+        printf("ALSA-MMAP-NEGOTIATED-WRITE frames=%ld\n", (long)w);
+        if (snd_pcm_drain(pcm) < 0)
+            return fail("negotiated-drain", -5);
+        snd_pcm_close(pcm);
+    }
+    printf("ALSA-MMAP-HWPARAMS-OK cases=%u\n",
+           (unsigned)(sizeof(cases) / sizeof(cases[0])));
+    return 0;
+}
+
 static int mode_mmap(int hz, int ms)
 {
     snd_pcm_uframes_t period = 2048, buffer = 32768;
@@ -390,6 +429,8 @@ int main(int argc, char **argv)
         return mode_mmap(atoi(argv[2]), atoi(argv[3]));
     if (argc >= 3 && strcmp(argv[1], "rewind") == 0)
         return mode_rewind(atoi(argv[2]));
-    fprintf(stderr, "usage: %s mmap <hz> <ms> | rewind <ms>\n", argv[0]);
+    if (strcmp(argv[1], "hwparams") == 0)
+        return mode_hwparams();
+    fprintf(stderr, "usage: %s mmap <hz> <ms> | rewind <ms> | hwparams\n", argv[0]);
     return 2;
 }
