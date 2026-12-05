@@ -133,19 +133,30 @@ survives), the pending siginfo queue is cleared, the robust-futex list and rseq 
 cleared, `%rdi/%rsi` become 0, and `FD_CLOEXEC` descriptors close. `exit` ends one thread and
 `exit_group` the whole group; the PML4 is freed when the last thread's reference drops.
 
-Memory-related syscalls are live: `mmap`, `munmap`, `mprotect`, `brk`, `mremap` (`MAYMOVE`/`FIXED`,
-no `DONTUNMAP`), `mincore`, `mlock`, `mlock2`, `mlockall`, `munlock`, `munlockall`, `madvise`,
+Memory-related syscalls are live: `mmap`, `munmap`, `mprotect`, `brk`, `mremap` (`MAYMOVE`/`FIXED`/`DONTUNMAP`),
+`mincore`, `mlock`, `mlock2`, `mlockall`, `munlock`, `munlockall`, `madvise`,
 `msync`, `remap_file_pages`, `process_madvise`, `process_mrelease`, `readahead` and `cachestat`.
 `mlock`/`mlock2`/`mlockall` are modeled (accounting/no-op); there is no pinning guarantee. `madvise`
-covers NORMAL/RANDOM/SEQUENTIAL/WILLNEED/DONTNEED/FREE/REMOVE, COLD/PAGEOUT and related hints, with
-no `MADV_HUGEPAGE`/`MADV_COLLAPSE`. `MADV_PAGEOUT` writes private anonymous pages to an active
+covers NORMAL/RANDOM/SEQUENTIAL/WILLNEED/DONTNEED/FREE/REMOVE, DONTFORK/DOFORK,
+WIPEONFORK/KEEPONFORK, POPULATE_READ/POPULATE_WRITE, COLD/PAGEOUT and related hints, with
+no `MADV_HUGEPAGE`/`MADV_COLLAPSE`. `MADV_DONTFORK` sets `VM_DONTCOPY` and
+`MADV_WIPEONFORK` sets `VM_WIPEONFORK`; `do_fork` applies both to the cloned child VMA table
+(`clone_fork_flags`), so a child does not receive a `DONTFORK` range and faults fresh zero pages in
+a `WIPEONFORK` range while the parent keeps its data.
+`MADV_POPULATE_READ`/`WRITE` really fault the range in and report `EINVAL` for a protection that
+forbids the access (`PROT_NONE`, or a read-only VMA for write) and `ENOMEM` for a hole, instead of
+a bare success. `MADV_PAGEOUT` writes private anonymous pages to an active
 swap area; without one it is a successful no-op for anonymous memory. `MADV_REMOVE` accepts only a
 `MAP_SHARED` page-cache file mapping, zeroes the range through the VFS write path (FFS2 cannot
 punch a sparse hole) and drops its PTEs; anonymous maps are `EINVAL` and private file maps `EACCES`
 as on Linux 7.0, while `MAP_SHARED|MAP_ANONYMOUS` is `EINVAL` here because there is no shmem pager
 (Linux succeeds there). `mremap` swaps a source range back in, grows in place when the following
 range is free and otherwise moves present PTEs; shared mappings and overlapping fixed moves are
-rejected. Anonymous private mappings are demand-paged with zero-fill faults; file-backed mappings
+rejected. `MREMAP_DONTUNMAP` requires `MREMAP_MAYMOVE` and an unchanged length (otherwise
+`EINVAL`, matching Linux) and takes the move path even when the size is unchanged: the
+destination takes the moved pages, the source range keeps its VMA and faults fresh pages, and a
+userfaultfd registration is copied to the new range. Anonymous private mappings are demand-paged
+with zero-fill faults; file-backed mappings
 are cache-backed through the bounded page cache; `MAP_POPULATE` fills without creating private
 copies. `fork` is copy-on-write for private pages; a parent with swapped entries is first swapped
 back in, then the existing COW/share path runs. SHARED memfd/file/DRM pages keep one physical page
@@ -309,8 +320,12 @@ Recognized-but-unimplemented requests are `EOPNOTSUPP`; unknown requests are `EI
 * `kcmp`: compares `KCMP_FILE`, `KCMP_FILES`, `KCMP_VM` and `KCMP_SIGHAND`; `KCMP_FS`/`KCMP_IO`
   return 3 for distinct tasks, `KCMP_SYSVSEM` is 0, and `KCMP_EPOLL_TFD` matches offset 0 only.
 * `sched_setattr`/`sched_getattr`: `size` 48..4096, zero extension bytes, OTHER/BATCH/IDLE
-  stored, FIFO/RR/DEADLINE `EPERM`, util-clamp `EOPNOTSUPP`; `sched_getattr` reports
-  `min(size, 56)`, `util_min=0`/`util_max=1024`.
+  stored, FIFO/RR/DEADLINE `EPERM`. `SCHED_FLAG_UTIL_CLAMP_MIN/MAX` are real stored per-task
+  state (`sched_util_min`/`sched_util_max`, default 0/1024, 1024 bound, min>max `EINVAL` when
+  both flags are present); `sched_getattr` reports `min(size, 56)`, the stored clamp, and masks
+  the flags word to `RESET_ON_FORK` as Linux does. There is no capacity controller, so the clamp
+  does not change scheduling; it round-trips because a supervisor (`systemd`, `udev`, `rt-app`)
+  reads back what it installed.
 * `sched_setparam`/`getparam`/`setscheduler`/`getscheduler`: `SCHED_OTHER` with priority 0 only;
   RT policies are `EPERM`, unknown policies `EINVAL`. `sched_get_priority_max/min` and
   `sched_rr_get_interval` report the real Linux ranges. `sched_setaffinity` accepts a mask but
@@ -1196,8 +1211,10 @@ filesystem, not from a VFS cache:
 | devtmpfs | 0 | permission-checked no-op |
 
 FFS2 stores nanoseconds but the syscall layer accepts whole seconds and reports `tv_nsec = 0`;
-`utimensat` advances `ctime`. FFS2 stores `btime` but `statx` advertises only `STATX_BASIC_STATS`
-and leaves `stx_btime` zero. Reads never update atime (no relatime policy); atime changes only at
+`utimensat` advances `ctime`. `statx` always sets `STATX_MNT_ID` from the live mount table and
+advertises `STATX_BTIME` with a nonzero `stx_btime` only when the filesystem really records a birth
+time; FFS2 is the format that does, from its on-disk inode `btime_ns`, while FAT32/memfs/ext4/
+devtmpfs report no btime and set no bit. Reads never update atime (no relatime policy); atime changes only at
 create and through `utimensat`. Pre-epoch seconds clamp to zero; invalid `tv_nsec`, `UTIME_NOW` and
 `UTIME_OMIT` combinations are `EINVAL`. Permission follows Linux `setattr_prepare`: root bypasses
 DAC, explicit timestamps require ownership (legacy `utime` accepts write permission),
@@ -1517,6 +1534,81 @@ Evidence: `tests/linux/enosys_probe.c` asserts `ENOSYS` for all 18 numbers on
 BIOS and UEFI; the objective's 47-row list and the current 18-row list are
 reproducible from the two TSV revisions above.
 
+### 12.4.3 The 18-row ENOSYS proof, re-measured 2026-12-04
+
+The claim "the 18 are exactly upstream `sys_ni_syscall`" is checked three ways,
+and none of the checks is prose:
+
+1. **The host's authoritative table.** `/usr/include/x86_64-linux-gnu/asm/
+   unistd_64.h` (Linux 7.0) defines all sixteen pre-6.11 numbers:
+   `__NR_uselib 134`, `__NR__sysctl 156`, `__NR_create_module 174`,
+   `__NR_get_kernel_syms 177`, `__NR_query_module 178`,
+   `__NR_nfsservctl 180`, `__NR_getpmsg 181`, `__NR_putpmsg 182`,
+   `__NR_afs_syscall 183`, `__NR_tuxcall 184`, `__NR_security 185`,
+   `__NR_set_thread_area 205`, `__NR_get_thread_area 211`,
+   `__NR_epoll_ctl_old 214`, `__NR_epoll_wait_old 215`, `__NR_vserver 236`.
+   Every one of those numbers is a `-` row in
+   `arch/x86/entry/syscalls/syscall_64.tbl` (or the explicit
+   `sys_ni_syscall` for `_sysctl`), so x86_64 Linux answers `ENOSYS`.
+   `uselib` is `COND_SYSCALL(uselib)` in `kernel/sys_ni.c` but x86_64 never
+   wires it; `create_module`/`get_kernel_syms`/`query_module` were removed in
+   2.6; `set_thread_area`/`get_thread_area` are i386-only;
+   `epoll_ctl_old`/`epoll_wait_old` were removed in 2.6.
+2. **The table is complete.** A machine cross-check of every `__NR_*` in the
+   host header against `kernel/src/linux_abi/numbers.rs` shows no host number
+   missing from the FerrumOS table. The only extra numbers are newer than the
+   host header (`mseal`, `setxattrat`..`fchroot`, and 335/336).
+3. **The guest answers `ENOSYS`, not `EINVAL` or success.**
+   `tests/linux/enosys_probe.c` calls each number and asserts
+   `r == -1 && errno == ENOSYS`, printing `ENOSYS-OK` only when all 18 pass.
+   `make test-linux` runs it and `make test-abi-matrix` additionally pins the
+   exact 18-element set in `abi_matrix_test.py` (`ENOSYS_ROWS`), so the matrix
+   cannot silently acquire a nineteenth row or lose one.
+
+`uretprobe` (335) and `uprobe` (336) are `COND_SYSCALL` entries under
+`CONFIG_UPROBES`; with the config off they are `sys_ni_syscall`, and with it on
+they are kernel-trampoline helpers rather than a userspace ABI. This kernel has
+no uprobe registry, int3 patching or return trampoline, so `ENOSYS` is the
+comparable answer. No removed or obsolete number was turned into a fake
+success.
+
+### 12.4.4 Syscall-parity semantics gate (2026-12-04)
+
+A dispatch row can be live and still return a placeholder; the matrix counts
+arms, not behaviour. `tests/linux/syscall_parity_probe.c` (injected by
+`make test-linux`) asserts the semantics of the calls this milestone touched,
+each against the Linux answer rather than "did it return 0":
+
+* `MADV_DONTFORK`: a forked child must fault (SIGSEGV) on the range;
+  `MADV_DOFORK` restores inheritance. `MADV_WIPEONFORK`: the child reads a
+  fresh zero page while the parent keeps its data; `MADV_KEEPONFORK` restores
+  inheritance. Markers `PARITY-DONTFORK-OK child-faults`,
+  `PARITY-DOFORK-OK child-inherits`, `PARITY-WIPEONFORK-OK child-zeroed`,
+  `PARITY-KEEPONFORK-OK child-inherits`.
+* `MREMAP_DONTUNMAP` without `MAYMOVE`, or with a changed length, is `EINVAL`;
+  the real move keeps the source mapped, splits source/destination (writing
+  one does not change the other) and returns a different address.
+  `PARITY-DONTUNMAP-FLAGS-OK`, `PARITY-DONTUNMAP-LEN-OK`,
+  `PARITY-DONTUNMAP-OK moved-and-split`.
+* `statx` reports `STATX_BTIME` with a nonzero `stx_btime` on FFS2, not in the
+  future and not after `ctime`; `STATX_MNT_ID` is the same for two paths on
+  one mount and differs for `/tmp`. `PARITY-BTIME-OK sec=…`,
+  `PARITY-MNTID-OK id=…`.
+* `MADV_POPULATE_READ/WRITE` on `PROT_NONE` is `EINVAL` and on an unmapped
+  hole is `ENOMEM`. `PARITY-POPULATE-NEG-OK`, `PARITY-POPULATE-HOLE-OK`.
+* `linkat(fd, "", ..., AT_EMPTY_PATH)` links the descriptor's object and both
+  names share an inode. `PARITY-LINKAT-EMPTY-OK ino=…`.
+* `sched_setattr` util-clamp round-trips through `sched_getattr`
+  (`PARITY-UCLAMP-OK min=… max=…`), and `min > max` with both flags is
+  `EINVAL`; `procabi_probe.c` also asserts the round-trip.
+* `process_madvise` on a hole is `ENOMEM`, asserted by `procabi_probe.c`.
+
+The probe's negative cases are what make it useful: "accept the flag and
+return 0" fails `PARITY-DONTFORK-OK` (the child would still read the page) and
+`PARITY-DONTUNMAP-OK` (the source would be unmapped). `make test-linux`
+requires the final `PARITY-OK` and exit 0, and `tests/linux/abi_test.py` treats
+`PARITY-FAIL`/`PARITY-FAILED` as a hard failure.
+
 ### 12.4.2 Probe coverage and the two real gaps the audit found
 
 `tests/linux/abi_matrix_probe.c` gives the 97 live rows that previously had no
@@ -1761,8 +1853,9 @@ Ordered by what blocks real applications first. None of these is a Linux parity 
 7. **Filesystem metadata.** xattrs and POSIX ACLs are FFS2-only; the syscall layer caps names at
    255 B and values at 2048 B; FAT32/memfs have no xattr backend. No quotas, file
    handles/exportfs or dnotify; fanotify is notification-class only (§12.3), and
-   `O_TMPFILE`/`O_DIRECT` are not supported. `statx` has no btime/mount-id/DIO-alignment
-   attributes. `truncate`/`creat` and `mknod` exist, but `mknod`
+   `O_TMPFILE`/`O_DIRECT` are not supported. `statx` has no DIO-alignment attributes and
+   reports no btime on formats that do not store one (FFS2 does; §11). `truncate`/`creat`
+   and `mknod` exist, but `mknod`
    only creates regular files (no device/FIFO/socket inodes).
 8. **Networking.** IPv4 is the primary external family; IPv6 has loopback,
    link-local NDP/SLAAC and a bounded external slirp path, but no DHCPv6/MLD/AAAA/dual-stack.
