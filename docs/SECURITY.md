@@ -251,6 +251,29 @@ Implemented and covered by `make test-auth` plus the existing Linux probes:
   `PAM_LIMITS_ENFORCE=0` rather than claiming enforcement.  The greeter has
   no lock screen, VT switching, remote login, concurrent multi-user
   sessions, or compositor peer-credential sandbox.
+- **Packaged SDDM and GDM-shaped greeters** (`ferrum-sddm`, `ferrum-gdm`):
+  `/bin/sddm` and `/bin/gdm` are separate, opt-in boot services
+  (`/disk/etc/sddm.enabled` / `/disk/etc/gdm.enabled`; the legacy
+  `dm.enabled` wins if both are present, so exactly one display manager owns
+  the seat).  They reuse the same native PAM session worker, the same
+  `ferrum-session` launcher and the same logind registration; the SDDM lane
+  uses `/etc/pam.d/ferrum-sddm` and the GDM lane
+  `/etc/pam.d/gdm-password`.  Security-relevant boundaries that are real:
+  the greeter is unprivileged (uid 999) and never reads `/disk/etc/shadow`;
+  sddm publishes only passwd fields through a root-owned bounded manifest;
+  the selected session id is re-validated by root dm against a fresh
+  descriptor parse with `TryExec` filtering; the remembered account/session
+  (`/disk/etc/sddm/state`, `/disk/etc/gdm/state`) is presentation state only
+  and cannot authenticate anything; and the Power/Lock controls are forwarded
+  to logind by root dm, never opened by the greeter.  `LockSessions` reports
+  `SDDM-LOCK-NONE`/`GDM-LOCK-NONE` when no session exists instead of
+  pretending a lock screen appeared.  The theme is native code, not a
+  sandboxed QML interpreter: a malicious theme file cannot execute, but a
+  malformed `sddm.conf`/theme name only changes presentation and is ignored
+  if unknown.  Non-claims: no Qt/QML/`sddm-helper` compatibility, no GDM or
+  gnome-session source compatibility, no lock screen beyond logind's
+  `LockedHint`/`Lock` signal, no VT switching, no PolicyKit gate on power
+  actions (root dm is the caller), and no physical-hardware validation.
 
 **Absent or incomplete**
 

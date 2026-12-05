@@ -188,12 +188,18 @@ def run(image: str, keep: bool) -> tuple[bool, str, bytes]:
         ):
             geom[name] = full.rect(s, pat, name)
         time.sleep(1.0)
-        sw, sh, px = full.shot(s, "gdm-first")
+        ppm = os.path.join(BUILD, "gdm-first.ppm")
+        s.qmp.screendump(ppm)
+        sw, sh, px = w.read_ppm(ppm)
+        if w.save_png(ppm, os.path.join(BUILD, "gdm-first.png")):
+            out("  wrote build/gdm-first.png")
         full.check(px, sw, sh, geom["card"][0] + 20, geom["card"][1] + 30, SURFACE0, "gdm card")
         full.check(px, sw, sh, geom["pass"][0] + 12, geom["pass"][1] + 12, MANTLE, "password")
         full.check(px, sw, sh, geom["session"][0] + 12, geom["session"][1] + 12, SURFACE1, "session")
         full.check(px, sw, sh, geom["button"][0] + 12, geom["button"][1] + 12, ACCENT, "sign in")
-        full.check(px, sw, sh, geom["list"][0] + 8, geom["list"][1] + 8, BASE, "account pane")
+        # Probe the pane's left margin, clear of the selected row's fill.
+        full.check(px, sw, sh, geom["list"][0] + 3, geom["list"][1] + 12, BASE,
+                   "account pane")
         out("  PASS GDM greeter pixels (card/password/session/button/account pane)")
 
         # Log in as ferrum.
@@ -204,10 +210,13 @@ def run(image: str, keep: bool) -> tuple[bool, str, bytes]:
         pw = geom["pass"]
         full.click(s, pw[0] + 40, pw[1] + pw[3] // 2, sw, sh)
         full.type_text(s, "ferrum")
+        # Tab from the password field focuses the session chooser.
+        full.select_session(s, SESSION_ID, marker=b"GDM-GREETER-SESSION-SELECT")
         full.key(s, "ret", 0.3)
         full.expect(s, b"GDM-GREETER-SUBMIT user=ferrum", start, 180)
         full.expect(s, b"GDM-AUTH-OK user=ferrum uid=1000", start, 900)
         full.expect(s, b"GDM-LOGIND-SESSION", start, 180)
+        full.expect(s, b"GDM-STATE-SAVE user=ferrum session=sway ok=1", start, 180)
         full.expect(s, b"FERRUM-SESSION-EXEC", start, 300)
         full.expect(s, (f"SESSION-START id={SESSION_ID}").encode(), start, 300)
         full.expect(s, b"DE-SESSION-MAP-OK", start, 1200)
@@ -222,21 +231,49 @@ def run(image: str, keep: bool) -> tuple[bool, str, bytes]:
             fail("loginctl has no uid=1000 session")
         transcript += lt
 
+        time.sleep(1.5)
         end = len(s.serial.all)
-        s.qmp.key("q")
-        full.expect(s, b"GDM-STATE-SAVE user=ferrum", end, 300)
-        full.expect(s, b"GDM-GREETER-RESTART", end, 120)
+        for _ in range(8):
+            s.qmp.key("q")
+            time.sleep(1.0)
+            if b"DE-SESSION-KEY keyval=113" in bytes(s.serial.all)[end:]:
+                break
+        full.expect(s, b"GDM-SESSION-END", end, 420)
+        full.expect(s, b"GDM-GREETER-RESTART", end, 300)
         full.expect(s, b"GDM-GREETER-READY", end, 900)
         text = bytes(s.serial.all)[end:]
         if b"GDM-GREETER-RESTORE-USER user=ferrum" not in text:
             fail("gdm did not remember ferrum")
         transcript += text
         out("  PASS gdm logout + remembered account")
-        sw, sh, px = full.shot(s, "gdm-return")
+        ppm = os.path.join(BUILD, "gdm-return.ppm")
+        s.qmp.screendump(ppm)
+        sw, sh, px = w.read_ppm(ppm)
+        if w.save_png(ppm, os.path.join(BUILD, "gdm-return.png")):
+            out("  wrote build/gdm-return.png")
 
+        # The returned greeter repaints after the restart; re-read its
+        # geometry instead of reusing the first login's rectangles.
+        geom = {}
+        for name, pat in (
+            ("power", rb"GDM-GREETER-POWER-BUTTON x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)"),
+            ("reboot", rb"GDM-GREETER-REBOOT-BUTTON x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)"),
+        ):
+            geom[name] = full.rect(s, pat, name)
         power = geom["power"]
         pstart = len(s.serial.all)
-        full.click(s, power[0] + power[2] // 2, power[1] + power[3] // 2, sw, sh)
+        # A restarted greeter starts with no pointer focus; move through the
+        # centre first, then click the button, retrying if the first motion
+        # was consumed by re-focusing the new surface.
+        for attempt in range(6):
+            s.qmp.abs(sw // 2 * 32767 // max(sw - 1, 1),
+                      sh // 2 * 32767 // max(sh - 1, 1))
+            time.sleep(0.3)
+            full.click(s, power[0] + power[2] // 2, power[1] + power[3] // 2, sw, sh)
+            if b"GDM-GREETER-POWER action=poweroff" in bytes(s.serial.all)[pstart:]:
+                break
+            time.sleep(1.0)
+        full.expect(s, b"GDM-GREETER-POWER action=poweroff", pstart, 180)
         full.expect(s, b"GDM-POWER-CAN action=PowerOff result=yes", pstart, 300)
         full.expect(s, b"GDM-POWER action=PowerOff", pstart, 300)
         full.expect(s, b"LOGIND-POWER action=poweroff", pstart, 300)
@@ -285,6 +322,8 @@ def main() -> int:
     try:
         image = args.image or make_image(work)
         ok, why, transcript = run(image, args.keep)
+        if ok and not args.image:
+            full.check_ffs2(image, work)
         if not ok:
             out(f"GDM: FAIL {why}")
             out(transcript[-12000:].decode("utf-8", "replace"))

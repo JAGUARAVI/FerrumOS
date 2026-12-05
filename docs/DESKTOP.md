@@ -1639,6 +1639,93 @@ release are reached.  Native `SYS_KILL` still targets one Linux task (the
 group leader); atomically terminating every sibling Linux thread remains
 a kernel gap, not a claim made here.
 
+### Packaged SDDM and GDM-shaped greeters
+
+Two further display managers ship as separate packages over the same native
+PAM/logind session stack.  They are additional product lanes, not replacements
+for `/bin/dm`; a boot flag (`/disk/etc/sddm.enabled`, `/disk/etc/gdm.enabled`)
+selects exactly one of the three, and `/disk/etc/ferrum/dm.enabled` always
+wins if present.
+
+**`ferrum-sddm`** installs `/bin/sddm`, `/bin/sddm-greeter`, `/etc/sddm.conf`,
+`/etc/pam.d/ferrum-sddm`, and the packaged `ferrum-breeze` theme under
+`/usr/share/sddm/themes/ferrum-breeze/` (`metadata.desktop` + `theme.conf`).
+`/bin/sddm` is the SDDM-shaped manager: it parses its own `sddm.conf`
+(`[Users] HideSystemUsers`, `[Last] Session/User`, an accepted-and-ignored
+`[General] HaltCommand`), publishes the real account list from
+`/disk/etc/passwd` (never shadow) to the unprivileged greeter, and remembers
+the last successful account+session in `/disk/etc/sddm/state` (tmp+rename,
+root:root 0644).  The `ferrum-sddm` stack is `pam_unix` + `pam_nologin` +
+`pam_systemd kernel=0 type=wayland` + `pam_umask/limits/env` with honest
+`pam_keyinit`/`pam_gnome_keyring` no-ops, and the greeter's session starts
+through `ferrum-session`/`/bin/session` as before, with
+`XDG_SESSION_ID`/`XDG_SEAT`/`XDG_RUNTIME_DIR`/`WAYLAND_DISPLAY` from the real
+logind record.  The theme is drawn by the native `wl_shm` client (a two-pane
+Breeze-shaped card: account column with an avatar row per account, credential
+column, session chooser, Sign in, and a Power/Reboot/Lock tool row) — it is
+**not** Qt/QML: the packaged `metadata.desktop` declares
+`Type=ferrum-native`, so a stock `sddm-greeter` would refuse the theme.
+
+`ferrum-gdm` installs `/bin/gdm`, `/bin/gdm-greeter`, `/etc/gdm/gdm.conf` and
+reuses the GDM-shaped `/etc/pam.d/gdm-password` stack.  It is the same session
+flow under GDM's configuration shape and greeter layout, not GNOME's
+`gdm`/`gdm-session` source and not a GDM-owned compositor.
+
+Gate `make test-sddm-full` (BIOS, QMP, 2 GiB guest) proves, via a fresh image
+built with the two-account auth seed (`ferrum` uid 1000 and `desktop2` uid
+1001, the latter an Argon2id credential produced by the same `user/auth/phc`
+code the guest verifies):
+
+- the greeter paints the Breeze card and lists exactly the two real accounts
+  (`SDDM-GREETER-USERS count=2`, `SDDM-GREETER-USER-ENTRY` rows) and the
+  installed sessions, with the account pane / credential fields / Sign in
+  button / avatar checked from QMP pixels;
+- a real pointer click/keyboard sequence selects an account
+  (`SDDM-GREETER-USER-SELECT`), the wrong-account/password path is covered by
+  the legacy `make test-dm` gate, and the fixture password authenticates via
+  PAM (`SDDM-AUTH-OK user=ferrum uid=1000`);
+- `SDDM-STATE-SAVE ... ok=1` records the choice, `SDDM-LOGIND-SESSION` shows
+  the logind record, and the nested Sway session maps (`DE-SESSION-MAP-OK`)
+  and receives QMP pointer/keyboard (`DE-SESSION-BUTTON`, `DE-SESSION-KEY`);
+- `loginctl list-sessions` shows the uid-1000 session; `lock-sessions` sets
+  `LockedHint=true` and `unlock-sessions` clears it;
+- logout (`q`) logs `SESSION-DONE`, `SDDM-SESSION-END ... code=0`,
+  `SDDM-GREETER-RESTART`, and the returned greeter restores the remembered
+  account and session (`SDDM-GREETER-RESTORE-USER`,
+  `SDDM-GREETER-RESTORE-SESSION session=sway`), with `loginctl` count 0;
+- the second account (`desktop2`, uid 1001) logs in through the same greeter
+  and session path (`SDDM-AUTH-OK user=desktop2 uid=1001`, `loginctl` uid
+  1001), logs out, and `desktop2` becomes the remembered account;
+- the greeter Lock tool with no live session reports the truthful
+  `SDDM-LOCK-NONE action=LockSessions sessions=0` (logind's `LockSessions`
+  succeeds for zero sessions, so dm asks `ListSessions` first);
+- the greeter Power tool reaches logind (`SDDM-POWER-CAN action=PowerOff
+  result=yes`, `SDDM-POWER action=PowerOff`, `LOGIND-POWER
+  action=poweroff`), QEMU exits, and the host `fsck`/`hostfs --check` accepts
+  the extracted FFS2 partition.
+
+`make test-gdm-full` proves the second package: the GDM greeter paints its
+card/account pane, `ferrum` authenticates through `/etc/pam.d/gdm-password`,
+the selected Sway session starts as a logind session, logout returns to the
+greeter with the account remembered (`GDM-STATE-SAVE ... ok=1`), and the Power
+tool powers off through logind.
+
+The first green SDDM run is recorded in `build/sddm-full-run.log` with
+captures `build/sddm-full-first.png`, `build/sddm-full-return.png` and
+`build/sddm-full-second-return.png`, and `build/sddm-full-evidence.json` with
+`result: PASS`.  Both gates are opt-in while the tree is being merged; they do
+not replace `make test-dm`, `make test-dm-sddm`, `make test-dm-sway` or
+`make test-dm-gnome`, and none of those were weakened.
+
+Non-claims for this lane: no Qt/QML/`sddm-helper` source compatibility, no
+upside-down SDDM plugin/theme ecosystem, no GDM/gnome-session source
+compatibility, no VT switching, no Xorg server, no per-session compositor
+isolation, no lock screen beyond logind's `LockedHint`/`Lock` signal, and no
+physical-hardware validation.  The nested-session memory pressure seen on a
+loaded TCG host (two consecutive Sway+GTK sessions in a 1536 MiB guest) is why
+the gate uses a 2 GiB guest; the kernel-side `ENOMEM` on the second nested
+session's shm `mmap` is recorded as a real limit, not hidden.
+
 The stock Ubuntu 24.04 SDDM 0.20/Qt 5.15.13 binaries were also staged and
 probed, and do **not** replace `/bin/dm`.  `sddm --example-config` loads Qt5
 and prints the complete 0.20 config, so the binaries are real; the greeter

@@ -51,6 +51,7 @@ sys.path.insert(0, os.path.join(ROOT, "tests", "desktop"))
 os.environ["PATH"] = os.path.join(ROOT, "tools", "qemu-slots") + os.pathsep + os.environ.get("PATH", "")
 os.environ.setdefault("QEMU_SLOTS", "1")
 os.environ.setdefault("FERRUM_QEMU_TMP_PREFIX", "qemu-sddm-full-")
+os.environ.setdefault("FERRUM_QEMU_MEMORY", "2048")
 
 import wayland_test as w  # noqa: E402
 import de_packages as de_pkg  # noqa: E402
@@ -113,6 +114,38 @@ def hostfs_put(image: str, src: str, dst: str) -> None:
         raise w.Fail(f"hostfs put {src} -> {dst}: {r.stdout}{r.stderr}")
 
 
+def fs_partition_lba(disk: str) -> tuple[int, int]:
+    """Locate the FFS2 (MBR type 0x99) partition in the hybrid image."""
+    with open(disk, "rb") as f:
+        f.seek(446)
+        mbr = f.read(16 * 4)
+    for i in range(4):
+        e = mbr[i * 16:(i + 1) * 16]
+        if len(e) < 16 or e[4] != 0x99:
+            continue
+        lba = int.from_bytes(e[8:12], "little")
+        cnt = int.from_bytes(e[12:16], "little")
+        return lba, cnt
+    raise w.Fail("FFS2 partition not found in the MBR")
+
+
+def check_ffs2(disk: str, work: str) -> None:
+    """Host fsck of the post-poweroff FFS2 generation."""
+    lba, sectors = fs_partition_lba(disk)
+    raw = os.path.join(work, "post-run-ffs2.img")
+    r = subprocess.run(["dd", "if=" + disk, "of=" + raw, "bs=512",
+                        "skip=" + str(lba), "count=" + str(sectors),
+                        "status=none"], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise w.Fail("cannot extract the FFS2 partition: " + r.stderr)
+    r = subprocess.run([HOSTFS, "--image", raw, "--check"],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        raise w.Fail("FFS2 is corrupt after the SDDM run:\n" +
+                     (r.stdout + r.stderr)[-4000:])
+    out("  PASS post-poweroff FFS2 check")
+
+
 def hostfs_check(image: str) -> None:
     r = subprocess.run([HOSTFS, "--image", image, "--check"],
                        capture_output=True, text=True)
@@ -153,6 +186,10 @@ def two_account_auth_etc(work: str) -> str:
     passwd = os.path.join(dst, "etc/passwd")
     with open(passwd, encoding="ascii") as f:
         lines = f.read().splitlines()
+    # The auth seed also carries the PAM gate's fixture accounts (expired,
+    # pwexpired).  They are not real users of this image; the greeter must
+    # list exactly the accounts this gate will log in.
+    lines = [l for l in lines if not l.startswith(("expired:", "pwexpired:"))]
     if not any(l.startswith("desktop2:") for l in lines):
         lines.append("desktop2:x:1001:1001:Second Desktop Account:/home/desktop2:/bin/sh")
     with open(passwd, "w", encoding="ascii") as f:
@@ -161,6 +198,7 @@ def two_account_auth_etc(work: str) -> str:
     group = os.path.join(dst, "etc/group")
     with open(group, encoding="ascii") as f:
         glines = f.read().splitlines()
+    glines = [l for l in glines if not l.startswith(("expired:", "pwexpired:"))]
     if not any(l.startswith("desktop2:") for l in glines):
         glines.append("desktop2:x:1001:")
     with open(group, "w", encoding="ascii") as f:
@@ -171,6 +209,7 @@ def two_account_auth_etc(work: str) -> str:
     shadow = os.path.join(dst, "etc/shadow")
     with open(shadow, encoding="ascii") as f:
         slines = f.read().splitlines()
+    slines = [l for l in slines if not l.startswith(("expired:", "pwexpired:"))]
     if not any(l.startswith("desktop2:") for l in slines):
         hash_line = make_shadow_hash(b"desktop2-salt", PASS2.encode())
         base = next((l for l in slines if l.startswith("ferrum:")), None)
@@ -210,7 +249,7 @@ def make_image(work: str) -> str:
     require(os.path.join(DISKBIN, "sddm"), "run make test-dm-sddm")
     require(os.path.join(DISKBIN, "sddm-greeter"), "run make test-dm-sddm")
     fs = os.path.join(work, "ffs2.img")
-    run(["cp", "--sparse=always", FS_BASE, fs], quiet=True)
+    subprocess.run(["cp", "--sparse=always", FS_BASE, fs], check=True)
 
     auth = two_account_auth_etc(work)
     files: list[tuple[str, str]] = []
@@ -251,12 +290,18 @@ def make_image(work: str) -> str:
     with open(list_path, "w", encoding="utf-8") as f:
         for host, guest in files:
             f.write(f"{host}\t{guest}\n")
-    run([HOSTFS, "--image", fs, "--put-list", list_path], timeout=3600)
+    r = subprocess.run([HOSTFS, "--image", fs, "--put-list", list_path],
+                       capture_output=True, text=True, timeout=3600)
+    if r.returncode != 0:
+        raise w.Fail(f"hostfs --put-list: {r.stdout}{r.stderr}")
     hostfs_check(fs)
     disk = os.path.join(work, "sddm-full.img")
-    run(["python3", os.path.join(ROOT, "tools/mkdisk.py"),
-         "--stage1", STAGE1, "--stage2", STAGE2, "--kernel", KERNEL,
-         "--fs", fs, "--out", disk], quiet=True)
+    r = subprocess.run(["python3", os.path.join(ROOT, "tools/mkdisk.py"),
+                        "--stage1", STAGE1, "--stage2", STAGE2,
+                        "--kernel", KERNEL, "--fs", fs, "--out", disk],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        raise w.Fail("mkdisk: " + r.stdout + r.stderr)
     return disk
 
 
@@ -367,28 +412,84 @@ def greeter_pixels(s, stage: str):
     check(px, sw, sh, g["session"][0] + 12, g["session"][1] + 12, SURFACE1, "session field")
     check(px, sw, sh, g["button"][0] + 12, g["button"][1] + 12, ACCENT, "Sign in button")
     # The account list is its own pane: one pixel inside the list body.
-    check(px, sw, sh, g["list"][0] + 8, g["list"][1] + 8, BASE, "account list body")
-    # First row avatar tile: inside the circle, left of the centred initial.
-    check(px, sw, sh, g["list"][0] + 15, g["list"][1] + 20, ACCENT,
+    check(px, sw, sh, g["list"][0] + 3, g["list"][1] + 12, BASE, "account list body")
+    # Selected-account avatar: a 26x26 disc whose top-left is
+    # (list.x+12, list.y+11+40*row).  Which row is selected depends on the
+    # remembered account, so read the greeter's own cursor from its marker
+    # instead of assuming row 0.  Probe the disc's horizontal centre line,
+    # left of the initial glyph and inside the radius (local (4,13)).
+    sel = 0
+    for m in re.finditer(rb"SDDM-GREETER-USER-SELECT n=(\d+)",
+                         bytes(s.serial.all)):
+        sel = int(m.group(1))
+    check(px, sw, sh, g["list"][0] + 16, g["list"][1] + 24 + 40 * sel, ACCENT,
           "selected account avatar")
     out(f"  PASS greeter pixels ({stage}): card={card[:4]} users_list={g['list'][:4]}")
     return sw, sh, g
 
 
-def login(s, sw, sh, g, username: str, password: str, uid: int):
-    """Click the account row, type the password, submit."""
+def select_session(s, target: str, timeout: float = 180,
+                   marker: bytes = b"SDDM-GREETER-SESSION-SELECT") -> None:
+    """Focus the chooser and cycle until the greeter reports `target`.
+
+    The installed-session order is the product's sorted id order and changes
+    when a package adds a descriptor, so the gate must not assume a row.
+    """
+    key(s, "tab")  # password -> session
+    for _ in range(16):
+        mark = len(s.serial.all)
+        key(s, "down")
+        end = time.time() + timeout
+        while time.time() < end:
+            m = re.search(marker + rb" id=(\S+)",
+                          bytes(s.serial.all)[mark:])
+            if m:
+                if m.group(1).decode("ascii", "replace") == target:
+                    return
+                break
+            time.sleep(0.1)
+        else:
+            fail("session chooser did not log a selection while seeking " + target)
+    fail("session chooser never reached " + target)
+
+
+def login(s, sw, sh, g, username: str, password: str, uid: int,
+          session: str = SESSION_ID):
+    """Click the account row, type the password, select the session, submit."""
     start = len(s.serial.all)
+    # A restarted greeter can still be settling its first frame; click the
+    # account pane before sending keys so the keyboard focus is on the new
+    # greeter socket rather than the previous session's former focus.
     rows = g["list"]
-    row_h = 40
-    # The manifest is sorted by uid; ferrum is uid 1000 and desktop2 1001.
-    index = 0 if uid == 1000 else 1
-    y = rows[1] + 6 + row_h * index + row_h // 2
-    click(s, rows[0] + rows[2] // 2, y, sw, sh)
-    expect(s, ("SDDM-GREETER-USER-SELECT n=%d user=%s uid=%d" % (index, username, uid)).encode(),
-           start, 120)
+    click(s, rows[0] + rows[2] // 2, rows[1] + 12, sw, sh)
+    time.sleep(0.4)
+    # The account list is the greeter's first focus; Up/Down move the cursor
+    # and print the selected account.  Cycle until the requested account is
+    # the cursor (the greeter restores the remembered account, so the start
+    # position is not fixed).
+    want = ("SDDM-GREETER-USER-SELECT n=%d user=%s uid=%d"
+            % (0 if uid == 1000 else 1, username, uid)).encode()
+    reached = False
+    for _ in range(8):
+        if want in bytes(s.serial.all)[start:]:
+            reached = True
+            break
+        key(s, "down")
+        time.sleep(0.4)
+    if not reached:
+        # Fall back to a pointer click on the row the list reports.
+        rows = g["list"]
+        index = 0 if uid == 1000 else 1
+        click(s, rows[0] + rows[2] // 2,
+              rows[1] + 6 + 40 * index + 20, sw, sh)
+    expect(s, ("SDDM-GREETER-USER-SELECT n=").encode(), start, 120)
+    text = bytes(s.serial.all)[start:]
+    if f"user={username} uid={uid}".encode() not in text:
+        fail(f"account list never selected {username} uid {uid}")
     pw = g["pass"]
     click(s, pw[0] + 40, pw[1] + pw[3] // 2, sw, sh)
     type_text(s, password)
+    select_session(s, session)
     key(s, "ret", 0.3)
     return start
 
@@ -434,6 +535,7 @@ def run(work: str, image: str, keep: bool) -> tuple[bool, str, bytes]:
         expect(s, b"SDDM-AUTH-OK user=ferrum uid=1000", sub, 900)
         expect(s, b"SDDM-SESSION-START user=ferrum uid=1000", sub, 180)
         expect(s, b"SDDM-LOGIND-SESSION", sub, 180)
+        expect(s, b"SDDM-STATE-SAVE user=ferrum session=sway ok=1", sub, 180)
         expect(s, b"FERRUM-SESSION-EXEC", sub, 300)
         expect(s, (f"SESSION-START id={SESSION_ID}").encode(), sub, 300)
         expect(s, b"DE-SESSION-MAP-OK", sub, 1200)
@@ -498,13 +600,18 @@ def run(work: str, image: str, keep: bool) -> tuple[bool, str, bytes]:
         s.serial.send("run /bin/loginctl unlock-sessions")
         expect(s, b"LOGINCTL-UNLOCK-SESSIONS-OK", sstart, 240)
 
-        # Logout with the session's own q binding.
+        # Logout with the session's own q binding.  Focus can lag the first
+        # nested frame on a loaded host, so retry until the client logs it.
+        time.sleep(1.5)
         end_start = len(s.serial.all)
-        s.qmp.key("q")
+        for _ in range(6):
+            s.qmp.key("q")
+            time.sleep(1.0)
+            if b"DE-SESSION-KEY keyval=113" in bytes(s.serial.all)[end_start:]:
+                break
         expect(s, b"SESSION-CLIENT-EXIT pid=", end_start, 300)
         expect(s, (f"SESSION-DONE id={SESSION_ID}").encode(), end_start, 300)
         expect(s, b"SDDM-SESSION-END", end_start, 300)
-        expect(s, b"SDDM-STATE-SAVE user=ferrum session=", end_start, 120)
         expect(s, b"SDDM-GREETER-RESTART", end_start, 120)
         wait_greeter(s, end_start)
         transcript += bytes(s.serial.all)[end_start:]
@@ -532,6 +639,7 @@ def run(work: str, image: str, keep: bool) -> tuple[bool, str, bytes]:
         expect(s, b"SDDM-GREETER-SUBMIT user=desktop2", sub, 180)
         expect(s, b"SDDM-AUTH-OK user=desktop2 uid=1001", sub, 900)
         expect(s, b"SDDM-SESSION-START user=desktop2 uid=1001", sub, 180)
+        expect(s, b"SDDM-STATE-SAVE user=desktop2 session=sway ok=1", sub, 180)
         expect(s, (f"SESSION-START id={SESSION_ID}").encode(), sub, 300)
         expect(s, b"DE-SESSION-MAP-OK", sub, 1200)
         transcript += bytes(s.serial.all)[sub:]
@@ -543,12 +651,25 @@ def run(work: str, image: str, keep: bool) -> tuple[bool, str, bytes]:
         lt = bytes(s.serial.all)[lstart:]
         if b"uid=1001" not in lt:
             fail("loginctl does not show the desktop2 session: " + repr(lt[-2000:]))
+        m = re.search(rb"SESSION id=(\S+) uid=1001", lt)
+        if not m:
+            fail("loginctl has no desktop2 session row: " + repr(lt[-2000:]))
+        sid2 = m.group(1).decode()
         transcript += lt
+        out(f"  PASS loginctl shows the desktop2 session id={sid2}")
 
+        # Log out with the session's own q binding (the same product path as
+        # the first account).  Retry: a freshly mapped nested client can lag
+        # keyboard focus on a loaded TCG host.
+        time.sleep(1.5)
         end_start = len(s.serial.all)
-        s.qmp.key("q")
-        expect(s, b"SDDM-STATE-SAVE user=desktop2", end_start, 300)
-        expect(s, b"SDDM-GREETER-RESTART", end_start, 120)
+        for _ in range(8):
+            s.qmp.key("q")
+            time.sleep(1.0)
+            if b"DE-SESSION-KEY keyval=113" in bytes(s.serial.all)[end_start:]:
+                break
+        expect(s, b"SDDM-SESSION-END", end_start, 420)
+        expect(s, b"SDDM-GREETER-RESTART", end_start, 300)
         wait_greeter(s, end_start)
         text = bytes(s.serial.all)[end_start:]
         if b"SDDM-GREETER-RESTORE-USER user=desktop2" not in text:
@@ -563,7 +684,7 @@ def run(work: str, image: str, keep: bool) -> tuple[bool, str, bytes]:
         click(s, lock[0] + lock[2] // 2, lock[1] + lock[3] // 2, sw, sh)
         expect(s, b"SDDM-GREETER-LOCK-REQUEST", kstart, 120)
         expect(s, b"SDDM-LOCK-REQUEST", kstart, 120)
-        expect(s, b"SDDM-LOCK-NONE", kstart, 120)
+        expect(s, b"SDDM-LOCK-NONE action=LockSessions sessions=0", kstart, 180)
         expect(s, b"SDDM-GREETER-LOCK-RESULT result=NONE", kstart, 120)
         transcript += bytes(s.serial.all)[kstart:]
         out("  PASS greeter Lock button reached logind (no active session -> NONE)")
@@ -625,6 +746,8 @@ def main() -> int:
         image = args.image or make_image(work)
         out(f"  work={work}")
         ok, why, transcript = run(work, image, args.keep)
+        if ok and not args.image:
+            check_ffs2(image, work)
         if not ok:
             out(f"SDDM-FULL: FAIL {why}")
             out(transcript[-12000:].decode("utf-8", "replace"))

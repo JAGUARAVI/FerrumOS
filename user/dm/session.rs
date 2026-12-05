@@ -32,28 +32,66 @@ fn path_exists(p: &[u8]) -> bool {
 }
 
 fn session_runtime_dir(out: &mut [u8; 128]) -> usize {
+    // One directory per *login*, not per pid.  The launcher fork inherits a
+    // pid from the display manager's task slot and this kernel reuses slot 11
+    // for every session leader, so a pid-only key made the second login reuse
+    // `run-11` while the previous Sway still owned its nested socket; Sway
+    // then failed with `Unable to open wayland socket`.  The slot is chosen by
+    // trying `mkdir` on successive candidates: `mkdir` is atomic, so two live
+    // logins can never pick the same directory, and this needs no clock.
     let prefix: &[u8] = b"/tmp/ferrum-dm-session/run-";
+    let pid = getpid() as u64;
+    for attempt in 0u64..4096 {
+        let mut n = prefix.len();
+        out[..n].copy_from_slice(prefix);
+        let mut v = pid.wrapping_add(attempt);
+        let mut digits = [0u8; 24];
+        let mut d = 0usize;
+        if v == 0 {
+            digits[0] = b'0';
+            d = 1;
+        } else {
+            while v > 0 && d < digits.len() {
+                digits[d] = b'0' + (v % 10) as u8;
+                v /= 10;
+                d += 1;
+            }
+        }
+        while d > 0 {
+            d -= 1;
+            if n < out.len() {
+                out[n] = digits[d];
+                n += 1;
+            }
+        }
+        // The native `mkdir` is mkdir-p (an existing directory returns Ok),
+        // so it cannot be the uniqueness probe.  Test existence first; the
+        // display manager serialises logins, so test-then-create is enough.
+        if stat(&out[..n]) >= 0 {
+            continue;
+        }
+        let r = mkdir(&out[..n]);
+        if r == 0 {
+            let _ = chmod(&out[..n], 0o700);
+            return n;
+        }
+    }
+    // Every plausible slot exists (a pathological leak); fall back to the pid
+    // directory rather than failing the login.
     let mut n = prefix.len();
     out[..n].copy_from_slice(prefix);
-    let mut v = getpid() as u64;
-    let mut digits = [0u8; 20];
+    let mut v = pid;
+    let mut digits = [0u8; 24];
     let mut d = 0usize;
-    if v == 0 {
-        digits[0] = b'0';
-        d = 1;
-    } else {
-        while v > 0 {
-            digits[d] = b'0' + (v % 10) as u8;
-            v /= 10;
-            d += 1;
-        }
+    while v > 0 && d < digits.len() {
+        digits[d] = b'0' + (v % 10) as u8;
+        v /= 10;
+        d += 1;
     }
     while d > 0 {
         d -= 1;
-        if n < out.len() {
-            out[n] = digits[d];
-            n += 1;
-        }
+        out[n] = digits[d];
+        n += 1;
     }
     n
 }

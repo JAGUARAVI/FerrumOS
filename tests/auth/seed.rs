@@ -135,7 +135,7 @@ newuser:{}:{LAST_CHANGE}:0:99999:7:::\n",
             process::exit(1);
         }
     }
-    let pam: [(&str, &str); 28] = [
+    let pam: [(&str, &str); 29] = [
         ("login", include_str!("../pam/pam.d/login")),
         ("su", include_str!("../pam/pam.d/su")),
         ("passwd", include_str!("../pam/pam.d/passwd")),
@@ -158,6 +158,7 @@ newuser:{}:{LAST_CHANGE}:0:99999:7:::\n",
         ("common-session", include_str!("../pam/pam.d/common-session")),
         ("gdm-password", include_str!("../pam/pam.d/gdm-password")),
         ("sddm", include_str!("../pam/pam.d/sddm")),
+        ("ferrum-sddm", include_str!("../pam/pam.d/ferrum-sddm")),
         ("polkit-1", include_str!("../pam/pam.d/polkit-1")),
         ("pamaccess", include_str!("../pam/pam.d/pamaccess")),
         ("pamtime", include_str!("../pam/pam.d/pamtime")),
