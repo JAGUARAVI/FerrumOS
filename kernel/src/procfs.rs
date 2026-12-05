@@ -66,7 +66,10 @@ const K_MOUNTINFO: u8 = 18;
 const K_FILESYSTEMS: u8 = 19;
 const K_PROC_STAT: u8 = 20;
 const K_PAGECACHE: u8 = 21;
-const K_FFS2STAT: u8 = 22;
+// `/proc/ffs2stat`: live per-mount FFS2 generation/sequence/batching.  It must
+// not reuse 22, which is `K_NET_DEV`; a duplicate would shadow `/proc/net/dev`
+// in the path-copy match and resolve it to the wrong `/proc` entry.
+const K_FFS2STAT: u8 = 140;
 const K_NET_DEV: u8 = 22;
 const K_NET_IF_INET6: u8 = 23;
 const K_NET_TCP: u8 = 24;
