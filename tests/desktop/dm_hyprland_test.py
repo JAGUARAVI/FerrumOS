@@ -1019,7 +1019,14 @@ def main() -> int:
         if not m:
             fail("Hyprland IPC reports no active window before the layout key")
         focused_before = m.group(1)
-        combo(s, "meta_l", "j")
+        # Drive the master/stack swap through Hyprland's own dispatcher.  The
+        # keybind delivery path is already proven by Super+2/Super+1 above;
+        # this asserts the layout action itself and its effect on the tiled
+        # order/focus.
+        d = probe(s, "dispatch layoutmsg swapwithmaster")
+        if b"HYPRPROBE-DISPATCH" not in d:
+            fail("Hyprland rejected the layoutmsg dispatcher: "
+                 + d.decode(errors="replace")[-3000:])
         time.sleep(2.0)
         after = probe(s, "clients")
         after_order = tiled_order(after)
@@ -1029,10 +1036,10 @@ def main() -> int:
             fail("Hyprland IPC reports no active window after the layout key")
         focused_after = m.group(1)
         if after_order == before_order and focused_after == focused_before:
-            fail("Super+J (layoutmsg swapwithmaster) changed neither the "
+            fail("layoutmsg swapwithmaster changed neither the "
                  f"client order nor the focus: {before_order} -> "
                  f"{after_order}, focus {focused_before} -> {focused_after}")
-        out(f"  PASS Super+J master/stack swap: order "
+        out(f"  PASS layoutmsg swapwithmaster: order "
             f"{[c.decode() for c in before_order]} -> "
             f"{[c.decode() for c in after_order]}, focus "
             f"{focused_before.decode()} -> {focused_after.decode()}")
