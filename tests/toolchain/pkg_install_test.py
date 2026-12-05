@@ -284,7 +284,7 @@ def host_checks(work: str) -> list[str]:
 
 
 def run_gate(pkgs: list[str], mem: int, timeout: float, work: str,
-             start_at: int = 1, end_at: int = 0) -> None:
+             start_at: int = 1, end_at: int = 0, reuse: bool = False) -> None:
     d = tempfile.mkdtemp(prefix="ferrum-toolchain-pkg-", dir=work)
     serial_path = os.path.join(d, "serial.sock")
     cmd = [
@@ -350,7 +350,7 @@ def run_gate(pkgs: list[str], mem: int, timeout: float, work: str,
         # The target must be empty on a fresh run; a resumed install
         # (--reuse-target --start N) deliberately continues on an installed
         # volume, so the freshness assertion only applies to a fresh gate.
-        if start_at <= 1:
+        if start_at <= 1 and not reuse:
             text = shell("run /bin/ls /disk", 120)
             if "tc" in text:
                 raise Fail("target volume is not fresh: /disk/tc already exists")
@@ -466,7 +466,8 @@ def main(argv: list[str]) -> int:
                            and n not in base]
         if not a.reuse_target:
             build_images(pkgs)
-        run_gate(pkgs, a.mem, a.timeout, work, a.start, a.end)
+        run_gate(pkgs, a.mem, a.timeout, work, a.start, a.end,
+                 a.reuse_target)
         if not a.skip_host_checks:
             checks = host_checks(work)
             for c in checks:
