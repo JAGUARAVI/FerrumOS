@@ -1,0 +1,12 @@
+/* Shared style for the session layer-shell bar.  de-layer-bar paints its
+ * palette in code (the gate asserts exact pixels); this file is the
+ * documented configuration path a full waybar would consume. */
+* {
+  font-family: "DejaVu Sans", monospace;
+  font-size: 12px;
+}
+
+window#waybar {
+  background: #2d5a88;
+  color: #f2f2f2;
+}

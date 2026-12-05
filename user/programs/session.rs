@@ -114,6 +114,16 @@ struct Desktop {
     bus: String,
     bus_socket: String,
     runtime_dir: String,
+    /// Directory the nested compositor's Wayland socket lives in.  Kept
+    /// separate from `runtime_dir` (XDG_RUNTIME_DIR) because the AF_UNIX
+    /// sun_path limit makes the two contracts different.
+    socket_dir: String,
+    /// `X-Ferrum-Per-User-Runtime=true`: the descriptor's clients derive
+    /// private sockets from XDG_RUNTIME_DIR, so the launcher keeps the
+    /// inherited per-user directory for clients and gives the nested
+    /// compositor a short socket directory.  Must match the display
+    /// manager's reading of the same key.
+    per_user_runtime: bool,
     display: String,
     x11: bool,
     x11_server: String,
@@ -280,6 +290,9 @@ fn parse_desktop(path: &str, data: &[u8]) -> Desktop {
             "X-Ferrum-Session-Bus" => d.bus = value,
             "X-Ferrum-Session-Bus-Socket" => d.bus_socket = value,
             "X-Ferrum-Runtime-Dir" => d.runtime_dir = value,
+            "X-Ferrum-Per-User-Runtime" => {
+                d.per_user_runtime = value.eq_ignore_ascii_case("true")
+            }
             "X-Ferrum-Wayland-Display" => d.display = value,
             "X-Ferrum-X11" => d.x11 = value.eq_ignore_ascii_case("true") || value == "1",
             "X-Ferrum-X11-Server" => d.x11_server = value,
@@ -657,8 +670,23 @@ fn base_env(session: &Desktop) -> Vec<String> {
     push_env(&mut env, "XDG_SESSION_DESKTOP", &session.id);
     push_env(&mut env, "PATH", "/bin:/disk/bin:/usr/bin:/disk/usr/bin");
     push_env(&mut env, "HOME", "/tmp/home");
-    push_env(&mut env, "LANG", "C");
-    push_env(&mut env, "LC_ALL", "C");
+    // The C.utf8 locale and the XCursor theme are shipped by the
+    // ferrum-hyprland payload (the base image has neither).  Glibc 2.39
+    // resolves "C.UTF-8" to that locale and foot refuses a non-UTF-8 one,
+    // while the raw Wayland clients use the cursor theme.  Other session
+    // closures do not carry these payloads and keep the historical C locale.
+    if session.per_user_runtime {
+        push_env(&mut env, "LANG", "C.UTF-8");
+        push_env(&mut env, "LC_ALL", "C.UTF-8");
+        // The payload installs C.utf8 under /disk/lib/locale (the guest's
+        // /usr is the read-only initrd), so point glibc at it.
+        push_env(&mut env, "LOCPATH", "/disk/lib/locale");
+        push_env(&mut env, "XCURSOR_PATH", "/disk/share/icons");
+        push_env(&mut env, "XCURSOR_THEME", "ferrum");
+    } else {
+        push_env(&mut env, "LANG", "C");
+        push_env(&mut env, "LC_ALL", "C");
+    }
     push_env(&mut env, "LD_LIBRARY_PATH", "/disk/lib:/lib:/disk/lib64:/lib64");
     push_env(&mut env, "XKB_CONFIG_ROOT", "/disk/share/X11/xkb");
     push_env(&mut env, "XKB_CONFIG_EXTRA_PATH", "/disk/share/X11/xkb");
@@ -987,8 +1015,29 @@ fn start_session(session_in: &Desktop, dry_run: bool, no_parent: bool, no_compos
                  inherit_display: bool, parent_display: &str, runtime_dir: &str,
                  extra_env: &[String]) -> i32 {
     let mut owned = session_in.clone();
+    // Only Hyprland derives a second socket from XDG_RUNTIME_DIR whose path
+    // is close to the AF_UNIX sun_path limit (its IPC socket is
+    // $XDG_RUNTIME_DIR/hypr/<65-byte signature>/.socket.sock).  It therefore
+    // gets the split this block documents; every other session keeps the
+    // historical single `--runtime-dir` contract that its gate asserts.
+    let hyprland = owned.per_user_runtime;
+    // `--runtime-dir` names the per-login directory the nested compositor
+    // puts its Wayland socket in.  It is deliberately short because an AF_UNIX
+    // sun_path is 108 bytes.  XDG_RUNTIME_DIR is a different contract: the
+    // display manager supplies the per-user directory (`/run/user/<uid>`) and
+    // clients derive their own files from it.  Keep an inherited per-user
+    // XDG_RUNTIME_DIR for Hyprland; only fall back to the socket directory
+    // when the caller did not supply one.
+    let inherited_runtime = if hyprland {
+        env_value("XDG_RUNTIME_DIR")
+            .filter(|v| v.starts_with("/run/user/"))
+            .unwrap_or_else(|| runtime_dir.to_string())
+    } else {
+        runtime_dir.to_string()
+    };
     if !runtime_dir.is_empty() {
-        owned.runtime_dir = runtime_dir.to_string();
+        owned.runtime_dir = inherited_runtime.clone();
+        owned.socket_dir = runtime_dir.to_string();
         if !owned.compositor.is_empty() && !owned.compositor.contains("--socket") {
             owned.compositor_socket = {
                 let mut s = runtime_dir.to_string();
@@ -997,6 +1046,35 @@ fn start_session(session_in: &Desktop, dry_run: bool, no_parent: bool, no_compos
             };
             owned.display = owned.compositor_socket.clone();
         }
+    }
+    // Hyprland derives BOTH its nested Wayland socket and its IPC socket from
+    // XDG_RUNTIME_DIR, and the IPC path is
+    // "<dir>/hypr/<65-byte signature>/.socket.sock" against a 108-byte
+    // sun_path.  The per-login /tmp/ferrum-dm-session/run-<pid> directory
+    // (29) plus that suffix is 110, so the compositor logs "IPC will not
+    // work".  Give the compositor /run/hypr and point the launcher's wait
+    // path and the clients' WAYLAND_DISPLAY at the socket it will create.
+    let mut compositor_runtime = String::new();
+    if !owned.socket_dir.is_empty() {
+        compositor_runtime = if !hyprland || owned.socket_dir.len() <= 24 {
+            owned.socket_dir.clone()
+        } else {
+            "/run/hypr".to_string()
+        };
+    }
+    if !compositor_runtime.is_empty() && !owned.compositor_socket.is_empty() {
+        let name = owned
+            .compositor_socket
+            .rsplit('/')
+            .next()
+            .unwrap_or("wayland-1");
+        let mut cs = compositor_runtime.clone();
+        cs.push('/');
+        cs.push_str(name);
+        owned.compositor_socket = cs;
+        // A nested compositor is the client's display; the parent
+        // compositor is only the nested compositor's own output.
+        owned.display = owned.compositor_socket.clone();
     }
     let session = &owned;
     let (ok, why) = available(session);
@@ -1009,6 +1087,14 @@ fn start_session(session_in: &Desktop, dry_run: bool, no_parent: bool, no_compos
     }
     let _ = chmod(b"/tmp/xdg", 0o700);
     let mut env = base_env(session);
+    // `base_env` only fills unset keys, and a PAM `pam_env` stack commonly
+    // supplies `LANG=C`.  foot refuses a non-UTF-8 locale, so the Hyprland
+    // session pins UTF-8 instead of inheriting C; other sessions keep the
+    // historical C locale.
+    if session.per_user_runtime {
+        set_env(&mut env, "LANG", "C.UTF-8");
+        set_env(&mut env, "LC_ALL", "C.UTF-8");
+    }
     for pair in extra_env {
         if let Some(eq) = pair.find('=') {
             let key = &pair[..eq];
@@ -1019,13 +1105,32 @@ fn start_session(session_in: &Desktop, dry_run: bool, no_parent: bool, no_compos
         }
     }
     if !session.runtime_dir.is_empty() {
-        let _ = mkdir(session.runtime_dir.as_bytes());
-        let _ = chmod(session.runtime_dir.as_bytes(), 0o700);
-        // A display-manager login supplies a per-login runtime directory
-        // through --runtime-dir.  The session client must see that directory,
-        // not the launcher's generic /tmp/xdg fallback: PAM/logind consumers
-        // (Wayland clients, PipeWire, portals) address it as XDG_RUNTIME_DIR.
-        set_env(&mut env, "XDG_RUNTIME_DIR", &session.runtime_dir);
+        // A display-manager login supplies the freedesktop per-user runtime
+        // directory (/run/user/<uid>) and dm already created it with the
+        // account credentials.  The direct root-shell path has no DM, so fall
+        // back to the short socket directory when the per-user one cannot be
+        // created.  The client must never see a directory it cannot write.
+        let mut ok = if session.runtime_dir.starts_with("/run/user/") {
+            let _ = mkdir(b"/run/user");
+            let _ = mkdir(session.runtime_dir.as_bytes());
+            let _ = chmod(session.runtime_dir.as_bytes(), 0o700);
+            path_exists(&session.runtime_dir)
+        } else {
+            false
+        };
+        if !ok {
+            let _ = mkdir(session.runtime_dir.as_bytes());
+            let _ = chmod(session.runtime_dir.as_bytes(), 0o700);
+            ok = path_exists(&session.runtime_dir);
+        }
+        if !ok && !session.socket_dir.is_empty() {
+            // The caller's --runtime-dir is the writable short directory.
+            let _ = mkdir(session.socket_dir.as_bytes());
+            let _ = chmod(session.socket_dir.as_bytes(), 0o700);
+            set_env(&mut env, "XDG_RUNTIME_DIR", &session.socket_dir);
+        } else {
+            set_env(&mut env, "XDG_RUNTIME_DIR", &session.runtime_dir);
+        }
     }
     let has_compositor = !no_compositor && !session.compositor.is_empty();
     let display = if has_compositor {
@@ -1050,8 +1155,8 @@ fn start_session(session_in: &Desktop, dry_run: bool, no_parent: bool, no_compos
         if found.is_empty() { "/run/wayland-0".to_string() } else { found }
     } else if !session.display.is_empty() {
         session.display.clone()
-    } else if !session.runtime_dir.is_empty() {
-        let mut s = session.runtime_dir.clone();
+    } else if !session.socket_dir.is_empty() {
+        let mut s = session.socket_dir.clone();
         s.push_str("/wayland-1");
         s
     } else if !session.compositor_socket.is_empty() {
@@ -1092,8 +1197,13 @@ fn start_session(session_in: &Desktop, dry_run: bool, no_parent: bool, no_compos
         // path, so relay the broker to that well-known path only when this is
         // a user session (the DM's root system bus is never replaced).
         let mut sock = declared.clone();
-        if !session.runtime_dir.is_empty() && declared.starts_with("/run/dbus/") {
-            let mut p = session.runtime_dir.clone();
+        let bus_root = if !session.socket_dir.is_empty() {
+            session.socket_dir.clone()
+        } else {
+            session.runtime_dir.clone()
+        };
+        if !bus_root.is_empty() && declared.starts_with("/run/dbus/") {
+            let mut p = bus_root.clone();
             p.push_str("/bus");
             sock = p;
         }
@@ -1190,18 +1300,37 @@ fn start_session(session_in: &Desktop, dry_run: bool, no_parent: bool, no_compos
 
     if !no_compositor && !session.compositor.is_empty() {
         // A nested compositor connects to the parent display, not to the
-        // socket it is about to create.
+        // socket it is about to create.  Hyprland creates its nested Wayland
+        // socket under XDG_RUNTIME_DIR using the name we passed, so this
+        // environment keeps the short socket directory; the *client*
+        // below keeps the per-user directory.
         let mut cenv = env.clone();
-        if !session.runtime_dir.is_empty() {
-            for e in cenv.iter_mut() {
-                if e.starts_with("XDG_RUNTIME_DIR=") {
-                    *e = {
-                        let mut s = String::new();
-                        s.push_str("XDG_RUNTIME_DIR=");
-                        s.push_str(&session.runtime_dir);
-                        s
-                    };
-                }
+        // A nested compositor derives its own files from XDG_RUNTIME_DIR
+        // (Hyprland: $XDG_RUNTIME_DIR/hypr/<instance signature>/.socket.sock).
+        // The signature is ~65 bytes and a sun_path is 108, so a per-login
+        // directory like /tmp/ferrum-dm-session/run-11 overflows it.  Give
+        // the compositor a short, compositor-owned directory (the same
+        // /run/hypr the shipped descriptor declares) and keep the
+        // freedesktop per-user directory for the clients.
+        // "<dir>/hypr/<65-byte signature>/.socket.sock" must fit 108 bytes,
+        // so the compositor directory is at most 24 characters.
+        let compositor_runtime = if !hyprland || session.socket_dir.len() <= 24 {
+            session.runtime_dir.clone()
+        } else {
+            "/run/hypr".to_string()
+        };
+        if !compositor_runtime.is_empty() {
+            let _ = mkdir(compositor_runtime.as_bytes());
+            let _ = chmod(compositor_runtime.as_bytes(), 0o700);
+        }
+        for e in cenv.iter_mut() {
+            if !compositor_runtime.is_empty() && e.starts_with("XDG_RUNTIME_DIR=") {
+                *e = {
+                    let mut s = String::new();
+                    s.push_str("XDG_RUNTIME_DIR=");
+                    s.push_str(&compositor_runtime);
+                    s
+                };
             }
         }
         let parent_display = if !parent_display.is_empty() {

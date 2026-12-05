@@ -1157,6 +1157,36 @@ Aquamarine's timerfd, fall back to a surfaceless EGL platform, and read the
 output FBO back into the wl_shm buffer.  Hyprland is built with
 `-Dxwayland=disabled -Dsystemd=disabled`.
 
+The session is materially more than a nested compositor demo.  The package
+ships one real client per class:
+
+* `/disk/bin/de-term` is an in-tree Wayland **terminal emulator**: an
+  `xdg_toplevel` with a `wl_shm` XRGB8888 cell grid rendered from the shipped
+  Spleen 8x16 console font, a kernel PTY (`posix_openpt`), and a US keyboard
+  translator.  Two instances are started by `hypr-session` and are tiled by
+  `layout = master`.  It is deliberately not foot/weston-terminal: both of
+  those need the host fontconfig/XCursor/XKB stacks, and on the shipped image
+  they never reached a mapped surface (weston-terminal exits in its cursor
+  theme load; foot blocks in `fcft_init` before `wl_display_connect`).  foot
+  and weston-terminal remain packaged; the gate asserts the terminal class it
+  actually gets.
+* `/disk/bin/de-layer-bar` is a real `zwlr_layer_shell_v1` top bar (Hyprland
+  advertises v5): a top-anchored, full-width surface with an exclusive zone,
+  a two-band palette and a clock strip.  It is a documented substitute for
+  waybar, whose GTKmm/ICU/PipeWire closure is ~51 MiB.
+* `/disk/bin/de-session-client` is the GTK3 proof client (pixels, pointer and
+  keyboard).
+
+`/disk/bin/hyprprobe` (native ABI) speaks Hyprland's own IPC protocol and
+answers `clients`, `activeworkspace`, `activewindow` and `layers`; the gate
+uses it to prove the session is scriptable, that a terminal appears in
+Hyprland's client list, that the layer surface is in its layer list, and that
+the workspace and master/stack bindings act on real windows (tiled window
+addresses at 2,34 436x564 and 442,34 356x564).  Hyprland's IPC socket path is
+`$XDG_RUNTIME_DIR/hypr/<signature>/.socket.sock`; a nested per-login
+directory overflows `sun_path`, so the nested compositor gets `/run/hypr`
+while clients keep the freedesktop `/run/user/<uid>`.
+
 When the host passes the virgl probe, the gate boots `virtio-gpu-gl-pci` +
 `egl-headless`, `ferrum-session` opens `/dev/dri/renderD128` and selects Mesa's
 `virtio_gpu`/virgl driver, and Hyprland's own log records
@@ -1203,9 +1233,11 @@ uses that greeter's Power off control, not a serial-side logind call.
 
 Non-claims: this is a nested `wl_shm` presentation session; the GPU path is
 Mesa virgl on the virtio-gpu render node with an explicit CPU FBO readback,
-not dmabuf import/presentation or DRM scanout.  There is no Xwayland,
-layer-shell desktop, portal, D-Bus session, IME/accessibility, multi-output
-or physical-hardware validation.  Mesa's `libgallium` is 42 MiB and the v1
+not dmabuf import/presentation or DRM scanout.  The bar is a real
+layer-shell client but it is a 32 px bar, not a panel ecosystem; the terminal
+is a bounded ASCII/UTF-8 cell grid with no escape sequences, scrollback,
+selection or IME.  There is no Xwayland, portal, D-Bus session service
+policy, IME/accessibility, multi-output or physical-hardware validation.  Mesa's `libgallium` is 42 MiB and the v1
 package format caps one entry at 8 MiB and a payload at 32 MiB, so the Mesa
 runtime (virgl + softpipe fallback) is staged into the test image (as in the
 EGL gate) rather than installed from a `.fpkg`; the Hyprland packages
@@ -1406,7 +1438,18 @@ On shell exit it kills both helpers and returns the shell status, so the
 session launcher observes a normal client exit and logout.  The updated
 descriptor carries `X-Ferrum-Usr-Links`: `/disk`-backed compatibility
 links under `/usr` that the display manager publishes as root before it
-switches to the account uid (see the DM login gate below).  The greeter
+switches to the account uid (see the DM login gate below).
+
+`X-Ferrum-Per-User-Runtime=true` is an opt-in descriptor key for sessions
+whose clients derive their own sockets from `XDG_RUNTIME_DIR`.  Hyprland sets
+it: its IPC socket is
+`$XDG_RUNTIME_DIR/hypr/<65-byte instance signature>/.socket.sock` and the
+historical `/tmp/ferrum-dm-session/run-<pid>` directory overflows the
+AF_UNIX `sun_path` limit, so the display manager gives that session
+`/run/user/<uid>` (created as root before the credential switch) and the
+launcher gives the nested compositor the short `/run/hypr`.  Descriptors
+without the key keep `/tmp/ferrum-dm-session`, which the Sway and GNOME
+gates assert.  The greeter
 enumerates the same installed descriptor from the FFS2 data partition.
 
 ### Gate and evidence
@@ -1607,34 +1650,66 @@ analysis.  The run measured `DM-AUTH-OK user=ferrum uid=1000`,
 mute 0.016, libasound 25% amplitude 0.061 and mute 0.015 (the 25% control is
 applied as codec amp plus PCM copy gain).  Capture remains the sink monitor,
 not an ADC/microphone; this is BIOS QEMU only and makes no physical-hardware
-or udev/ACL/seat-policy claim.  See `docs/DRIVERS.md`.  The installable
-Hyprland gate was run on 2026-11-30 as
-`python3 tests/desktop/dm_hyprland_test.py --keep` (BIOS/QMP, exit 0).  It
-installed six packages in the guest (repo closure: 8 packages, 58,046,789
-bytes; evidence `build/dm-hyprland-packages.json`), passed the host FFS2
-check, rebooted, listed the installed `hyprland.desktop`, and recorded
-`DM-AUTH-OK`, `DM-LOGIND-SESSION id=1`, `DM-SESSION-ENV ... desktop=Hyprland`,
-`FERRUM-SESSION-EXEC session=hyprland
-descriptor=/disk/usr/share/wayland-sessions/hyprland.desktop`,
-`SESSION-START id=hyprland ... abi=linux`, `DE-SESSION-MAP-OK 800x500`,
-`DE-SESSION-KEY keyval=113` (`q`), `SESSION-DONE id=hyprland status=0`,
-`DM-SESSION-END ... code=0`, `DM-COMPOSITOR-DROP-CLIENTS`,
-`WAYLAND-CLIENTS-DROPPED slots=1`, a second mapped/painted greeter
-(`GREETER-READY`, `GREETER-CARD`, checked QMP card/field/button pixels),
-`LOGINCTL-SESSIONS count=0`, `GREETER-POWER action=poweroff`,
-`DM-POWER-CAN action=PowerOff result=yes`, `LOGIND-POWER action=poweroff
-uid=0`, `DM-POWER action=PowerOff` and a QEMU exit.  The serial log is
+or udev/ACL/seat-policy claim.  See `docs/DRIVERS.md`.
+
+The installable-session gate was re-run on 2026-12-05 twice: directly as
+`python3 tests/desktop/dm_hyprland_test.py` and then through the product
+target `make test-dm-hyprland` (full userland + kernel + image rebuild);
+both were BIOS/QMP under TCG and exited 0.  The marker list below is the
+`make` run; the direct run recorded the same assertions with only the QMP
+sampling coordinates differing.  In order: `PASS installer shell is responsive`,
+`PASS local .fpkg repository registered`, `PASS ferrum-hyprland and its
+dependencies installed in the guest`, `PASS post-install FFS2 check`,
+`PASS display-manager boot shell is responsive`, `PASS dm, logind, greeter
+and installed Hyprland descriptor`, greeter pixels, `PASS PAM ->
+kernel/logind -> installed Hyprland descriptor -> client starts`,
+`PASS installed Hyprland GL renderer: virgl`, `PASS nested Hyprland
+dispatched the client map`, QMP green/blue and red/yellow client frames,
+pointer/keyboard, then this lane's additions: `PASS terminal client started
+by the session helper`, `PASS second tiled terminal started`, `PASS
+layer-shell bar started by the session helper`, `PASS layer-shell surface
+configured by Hyprland: 800x32`, `PASS layer-shell bar committed buffers and
+clock markers`, `PASS QMP layer-shell bar pixels: blue=64, green=64,
+clock=64`, `PASS Hyprland IPC activeworkspace id=1`, `PASS Hyprland IPC
+clients: classes=de-term,de-term,de-session-client`, `PASS Hyprland layer
+list: de-layer-bar 800x32`, `PASS Super+2 switched Hyprland to workspace 2`,
+`PASS Super+1 ... back to workspace 1`, `PASS layoutmsg swapwithmaster
+(Super+J) ... geometry moved=True`, `PASS QMP server-side window border:
+2888 samples, longest run 754 px`, `PASS Super+Q closed a focused client
+through Hyprland (3 -> 2 clients)`, `PASS loginctl shows the Hyprland login
+session`, `PASS Hyprland logout released the session and returned to
+greeter`, returned-greeter pixels, `PASS returned greeter painted after
+logout`, `PASS logind session count is 0 after logout`, `PASS returned
+greeter Power off reached logind`, `PASS QEMU exited after logind PowerOff`,
+`PASS post-install FFS2 check`, `PASS post-poweroff FFS2 check`,
+`DM-HYPRLAND: PASS`.
+
+The `make` run also exercises the prerequisite graph: `hyprland-stage`
+reuses the prefix only when the recorded port-patch hash matches, and the
+gate rebuilds the `.fpkg` closure when the client/config payload changes.
+
+The run installed 8 packages (68,877,549 bytes; evidence
+`build/dm-hyprland-packages.json`).  Central SHA-256 prefixes:
+`ferrum-hyprland` 15,731,804 bytes / `5ad54cd1664b693a`,
+`ferrum-hyprland-runtime-1` 11,314,454 bytes / `d2022f6333fb31d1`,
+`ferrum-session` 1,339,805 bytes / `b16a0902e25ac65e`.  The serial log is
 `build/dm-hyprland-serial.log`; captures are
-`build/dm-hyprland-greeter-first.png`, `build/dm-hyprland-session.png` and
-`build/dm-hyprland-greeter-return.png`.  Central package SHA-256 values:
-`ferrum-hyprland` 7,442,722 bytes / `9fa7436e9f7f93f2d9b7661a9bd8a3917af65596edc230dab7598f850d8816e6`;
-`ferrum-hyprland-runtime-1` 11,314,454 bytes /
-`36b8f50ba6ecf67a9f7ba97ab46c3ca13ffb06564b5262ec769c103e1f077573`;
-`ferrum-session` 1,300,957 bytes /
-`a08a3b84026b8bde0c3b412bacfa7bd122a7f5b9143e08f0f9cd83f15c81f93a`.
-The gate also fails on a `Config error in file` line: Hyprland 0.42 has no
-`decoration:shadow:enabled` key, so the shipped config uses
-`decoration:drop_shadow = false`.
+`build/dm-hyprland-greeter-first.png`, `build/dm-hyprland-session.png`,
+`build/dm-hyprland-bar.png` (the layer-shell bar over the session),
+`build/dm-hyprland-deco.png` (bar + terminal cell grid + GTK client over the
+master/stack layout with Hyprland's 2 px border) and
+`build/dm-hyprland-greeter-return.png`.
+
+The run also demonstrates the defects this lane fixed.  On a clean build the
+image's `wayland-native` advertises `zwp_linux_dmabuf_v1` v3; Aquamarine
+0.2.0 sends the v4 `get_default_feedback` request unconditionally, the
+compositor correctly raises a protocol error, and Hyprland aborted in
+`CBackend::create()` (the pre-existing green run only passed because its
+image carried a `wayland-native` predating the dmabuf global).  The patched
+Aquamarine treats a v3 server as having no usable dmabuf and selects the
+wl_shm allocator.  Hyprland's IPC socket path overflows `sun_path` under a
+per-login runtime directory, so the nested compositor is given `/run/hypr`;
+the gate then proves the session is scriptable through `hyprprobe`.
 
 The shipped nested config sets `misc:vfr = false`.  On a loaded host a
 `vfr = true` run accepted the client surface (Hyprland logged the window

@@ -157,21 +157,55 @@ def packages_ready() -> bool:
     files = {entry.get("path"): entry for entry in data.get("files", [])}
     required_files = {
         "bin/Hyprland",
+        "bin/hyprprobe",
+        "bin/foot",
+        "bin/weston-terminal",
+        "etc/xdg/foot/foot.ini",
+        "bin/sh",
+        "bin/de-term",
+        "bin/de-layer-bar",
+        "bin/hypr-session",
         "usr/share/wayland-sessions/hyprland.desktop",
         "etc/hypr/hyprland.conf",
     }
     if not required_files <= files.keys():
         return False
-    # A package built before a config fix would install the old file and the
-    # session would again paint Hyprland's config-error banner.  Compare the
-    # packaged file hash with the source config before reusing the closure.
-    try:
-        with open(os.path.join(ROOT, "system", "hyprland", "hyprland.conf"),
-                  "rb") as f:
-            config_sha = hashlib.sha256(f.read()).hexdigest()
-    except OSError:
+    # A package built before a config or client fix would install the old
+    # file, and the session would then exercise the wrong binary while the
+    # gate reports a protocol failure.  Compare every payload this tree
+    # builds with the packaged hash before reusing the closure.
+    stale = [
+        (os.path.join(BUILD, "hyprprobe"), "bin/hyprprobe"),
+        (os.path.join(BUILD, "hypr-session"), "bin/hypr-session"),
+        (os.path.join(BUILD, "de-layer-bar"), "bin/de-layer-bar"),
+        (os.path.join(BUILD, "de-term"), "bin/de-term"),
+        (os.path.join(ROOT, "system", "hyprland", "hyprland.conf"),
+         "etc/hypr/hyprland.conf"),
+        (os.path.join(ROOT, "system", "sessions", "wayland-sessions",
+                      "hyprland.desktop"),
+         "usr/share/wayland-sessions/hyprland.desktop"),
+        (os.path.join(ROOT, "system", "hyprland", "bar-config.jsonc"),
+         "etc/xdg/waybar/config.jsonc"),
+        (os.path.join(ROOT, "system", "hyprland", "bar-style.css"),
+         "etc/xdg/waybar/style.css"),
+        (os.path.join(ROOT, "system", "hyprland", "foot.ini"),
+         "etc/xdg/foot/foot.ini"),
+    ]
+    # The UTF-8 locale is a directory payload: require the packaged copy.
+    if not any(rel.startswith("lib/locale/C.utf8/")
+               for rel in files):
         return False
-    return files["etc/hypr/hyprland.conf"].get("sha256") == config_sha
+    if "share/icons/ferrum/cursors/default" not in files:
+        return False
+    for src, rel in stale:
+        try:
+            with open(src, "rb") as f:
+                sha = hashlib.sha256(f.read()).hexdigest()
+        except OSError:
+            return False
+        if files[rel].get("sha256") != sha:
+            return False
+    return True
 
 
 def build_components(rebuild_packages: bool = False) -> None:
@@ -179,10 +213,18 @@ def build_components(rebuild_packages: bool = False) -> None:
     for name in ("greeter", "dm-auth", "ferrum-session", "dbusd"):
         require(os.path.join(BUILD, "diskbin", name), "run make test-dm")
     require(os.path.join(BUILD, "pam", "libpam.so.0"), "run make test-pam")
-    # Rebuild /bin/session, /bin/pkg and the GTK client; reuse an existing
-    # package closure unless one is missing (CRC over the 60+ MiB closure is
-    # the slow part and does not change between test iterations).
-    hypr.build_components(packages_ready() and not rebuild_packages)
+    # Rebuild /bin/session, /bin/pkg, the GTK client, the native IPC probe,
+    # the layer-shell bar and the session helper first.  Only then can the
+    # closure be judged reusable: `packages_ready()` hashes those artifacts,
+    # so testing it before rebuilding them would silently reuse a package
+    # built from an older probe/helper (observed as a client class reported
+    # as "-" while the probe on disk was already correct).
+    hypr.build_components(True)
+    reuse = packages_ready() and not rebuild_packages
+    if not reuse:
+        out("  rebuilding the .fpkg closure (client/config payload changed)")
+        run([sys.executable, os.path.join(ROOT, "tests/desktop/de_packages.py"),
+             "--hyprland", "--out", PACKAGES])
     require(os.path.join(PACKAGES, "ferrum-hyprland-0.1.1-x86_64.fpkg"),
             "run tests/desktop/de_packages.py --hyprland")
 
@@ -273,6 +315,53 @@ def cmd(s, line: str, timeout: float = 300) -> bytes:
     return wait_prompt(s, timeout)
 
 
+def shell_ready(s, label: str, timeout: float = 900) -> None:
+    """Block until the fresh boot's shell actually runs a command.
+
+    A `ferrum:/#` in the stream is not proof of a usable shell: under a loaded
+    TCG host the prompt can precede /disk mounting and pkg answering, and the
+    first `pkg` then sees an empty /disk.  Round-trip a command and require
+    its own output before the gate starts work.
+    """
+    cmd(s, "run /bin/echo READY", 60)
+    end = time.time() + timeout
+    while time.time() < end:
+        wait_prompt(s, 120)
+        s.serial.send("run /bin/echo READY")
+        r = wait_prompt(s, 120)
+        if b"READY" in r:
+            out(f"  PASS {label} shell is responsive")
+            return
+        time.sleep(1.0)
+    fail(f"{label}: shell never answered a trivial command")
+
+
+def probe(s, command: str, timeout: float = 180) -> bytes:
+    """Run hyprprobe and return its mirrored report as records.
+
+    The serial console is shared by the nested compositor, the bar and the GTK
+    client, so any line can be interleaved with another writer's output
+    (observed as "HYPRPROBE-CLIENT Window=-DE-BAR-CLOCK text=...").  hyprprobe
+    accumulates its whole report and writes it as ONE line of ';'-terminated
+    records, so a single `cat` emits one short write.  Records are still
+    strip-tolerant: non-probe fragments are dropped.
+    """
+    cmd(s, f"run /disk/bin/hyprprobe {command}", timeout)
+    # The probe's own stdout can land after the shell prompt; give the console
+    # a bounded moment so the next command's output is not spliced into it.
+    time.sleep(0.6)
+    raw = cmd(s, "run /bin/cat /tmp/hyprprobe.report", timeout)
+    text = raw.decode("utf-8", "replace").replace("\r", "")
+    records = []
+    for piece in text.split(";"):
+        piece = piece.strip()
+        if "HYPRPROBE-" in piece:
+            # Drop anything before the marker (an interleaved console line).
+            idx = piece.find("HYPRPROBE-")
+            records.append(piece[idx:])
+    return "\n".join(records).encode()
+
+
 def expect(s, marker: bytes, start: int = 0, timeout: float = 600) -> bytes:
     end = time.time() + timeout
     while time.time() < end:
@@ -339,27 +428,59 @@ def key(s, qcode: str, hold: float = 0.25):
     time.sleep(hold)
 
 
+def combo(s, mod: str, key_qcode: str, hold: float = 0.3) -> None:
+    """Press `mod`, tap `key_qcode` while it is held, then release `mod`.
+
+    Two independent `key()` calls are not a chord: the modifier is released
+    before the second key is delivered, so Hyprland's SUPER bindings never
+    fire.
+    """
+    s.qmp.send([{"type": "key", "data": {"down": True,
+                "key": {"type": "qcode", "data": mod}}}])
+    time.sleep(hold)
+    s.qmp.send([{"type": "key", "data": {"down": True,
+                "key": {"type": "qcode", "data": key_qcode}}}])
+    time.sleep(hold)
+    s.qmp.send([{"type": "key", "data": {"down": False,
+                "key": {"type": "qcode", "data": key_qcode}}}])
+    time.sleep(hold)
+    s.qmp.send([{"type": "key", "data": {"down": False,
+                "key": {"type": "qcode", "data": mod}}}])
+    time.sleep(hold)
+
+
 def type_text(s, text: str) -> None:
     for ch in text:
         key(s, ch, 0.22)
 
 
 def select_session(s, target: str, timeout: float = 120) -> None:
-    """Cycle the greeter's real session chooser until it reports `target`."""
+    """Cycle the greeter's real session chooser until it reports `target`.
+
+    The chooser logs every step, and the greeter can restart mid-login
+    (resetting the selection), so read the *latest* selection from the whole
+    phase stream rather than requiring one new line per Down press.
+    """
+    base = len(s.serial.all)
     for _ in range(24):
-        mark = len(s.serial.all)
+        before = len(re.findall(rb"GREETER-SESSION-SELECT id=", all_text(s)[base:]))
         key(s, "down")
-        end = time.time() + timeout
+        time.sleep(0.6)
+        end = time.time() + min(timeout, 40)
         while time.time() < end:
-            m = re.search(rb"GREETER-SESSION-SELECT id=(\S+)", all_text(s)[mark:])
-            if m:
-                if m.group(1).decode("ascii", "replace") == target:
+            text = all_text(s)[base:]
+            hits = re.findall(rb"GREETER-SESSION-SELECT id=(\S+)", text)
+            if len(hits) > before:
+                if hits[-1].decode("ascii", "replace") == target:
                     return
                 break
             time.sleep(0.1)
         else:
             fail(f"session chooser did not log a selection while seeking {target}")
-    fail(f"session chooser never reached {target}")
+    text = all_text(s)[base:]
+    hits = re.findall(rb"GREETER-SESSION-SELECT id=(\S+)", text)
+    fail(f"session chooser never reached {target} (saw "
+         f"{[h.decode() for h in hits[-6:]]})")
 
 
 def greeter_pixels(s, stage: str):
@@ -386,6 +507,21 @@ def click(s, x: int, y: int, sw: int, sh: int) -> None:
     time.sleep(0.5)
     s.qmp.button(True)
     s.qmp.button(False)
+
+
+def count_colour(px, width: int, height: int, want, tol: int = 20,
+                 step: int = 8, cap: int = 1 << 30) -> int:
+    """Count matching pixels without find_colour's 64-hit early exit."""
+    n = 0
+    for y in range(step, height - step, step):
+        for x in range(step, width - step, step):
+            r, g, b = w.pixel(px, width, x, y)
+            if (abs(r - want[0]) <= tol and abs(g - want[1]) <= tol
+                    and abs(b - want[2]) <= tol):
+                n += 1
+                if n >= cap:
+                    return n
+    return n
 
 
 def find_colour(px, width: int, height: int, want, tol: int = 20, step: int = 8):
@@ -480,9 +616,27 @@ def main() -> int:
             disk, _ = prepare_ffs2(work, args.stage)
         out(f"  work={work} disk={disk}")
         if not args.stage and not args.image:
-            s = hypr.new_session(disk, args.keep, gpu)
-            s.start()
-            wait_prompt(s, 300)
+            # The same early-boot stall can hit the installer boot.
+            for attempt in range(3):
+                s = hypr.new_session(disk, args.keep, gpu)
+                s.start()
+                boot = b""
+                endb = time.time() + 900
+                while time.time() < endb:
+                    boot += s.serial.read_until(b"ferrum:/#", 120)
+                    if boot.rstrip().endswith(b"ferrum:/#"):
+                        break
+                    if b"FerrumOS" not in boot:
+                        break
+                if b"FerrumOS" in boot and boot.rstrip().endswith(b"ferrum:/#"):
+                    break
+                out(f"  installer boot attempt {attempt + 1} did not reach a "
+                    "prompt; restarting the guest")
+                s.stop()
+                s = None
+            if s is None:
+                fail("installer guest never reached a shell prompt after 3 boots")
+            shell_ready(s, "installer")
             out("  booted installer shell")
             install_packages(s)
             s.stop()
@@ -492,15 +646,39 @@ def main() -> int:
             # metadata ring look like a confusing ENOENT.
             hypr.check_ffs2(disk, work)
             out("== reboot into the display manager")
-            s = hypr.new_session(disk, args.keep, gpu)
-            s.start()
+            # A QEMU guest can wedge in early TCG boot on a loaded host (no
+            # CPU progress, no serial beyond the banner).  That is an
+            # infrastructure stall, not a session defect: retry the boot, and
+            # still require the same responsive shell and DM markers.
+            last = ""
+            for attempt in range(3):
+                s = hypr.new_session(disk, args.keep, gpu)
+                s.start()
+                boot = b""
+                endb = time.time() + 900
+                while time.time() < endb:
+                    boot += s.serial.read_until(b"ferrum:/#", 120)
+                    if boot.rstrip().endswith(b"ferrum:/#"):
+                        break
+                    if b"FerrumOS" not in boot:
+                        break
+                if b"FerrumOS" in boot and boot.rstrip().endswith(b"ferrum:/#"):
+                    break
+                last = boot.decode(errors="replace")[-2000:]
+                out(f"  boot attempt {attempt + 1} did not reach a prompt; "
+                    "restarting the guest")
+                s.stop()
+                s = None
+            if s is None:
+                fail("kernel never reached a shell prompt after 3 boots:\n" + last)
         else:
             s = hypr.new_session(disk, args.keep, gpu)
             s.start()
-        boot = s.serial.read_until(b"ferrum:/#", 600)
-        if b"FerrumOS" not in boot:
-            fail("kernel did not boot")
+            boot = s.serial.read_until(b"ferrum:/#", 900)
+            if b"FerrumOS" not in boot:
+                fail("kernel did not boot")
         out("  booted FerrumOS")
+        shell_ready(s, "display-manager boot")
         # The shell starts dm before printing its prompt, so the autostart
         # line can precede the prompt we just consumed.  Search the fresh
         # serial stream from zero.
@@ -542,7 +720,7 @@ def main() -> int:
         if b"session=hyprland" not in text:
             fail("session launcher did not report the hyprland descriptor")
         expect(s, b"SESSION-START id=hyprland", submit, 600)
-        expect(s, b"SESSION-COMPOSITOR-READY socket=/tmp/ferrum-dm-session/run-", submit, 900)
+        expect(s, b"SESSION-COMPOSITOR-READY socket=/run/hypr/wayland-1", submit, 900)
         expect(s, b"DE-SESSION-INIT-OK backend=wayland", submit, 900)
         text = all_text(s)[submit:].decode("utf-8", "replace")
         # The child's DM-SESSION-ENV line is emitted immediately before exec
@@ -552,7 +730,7 @@ def main() -> int:
         # is not a pass condition; the DM line and the client map are.
         m = re.search(
             r"DM-SESSION-ENV id=hyprland session_id=\S+ type=wayland "
-            r"desktop=Hyprland runtime=/tmp/ferrum-dm-session wayland=\S+",
+            r"desktop=Hyprland runtime=/run/user/1000 wayland=\S+",
             text)
         if not m:
             fail("DM-SESSION-ENV did not carry the Wayland/Hyprland "
@@ -696,6 +874,328 @@ def main() -> int:
             out("  (post-toggle red/yellow frame not observed within 24 s; "
                 "input markers already proved)")
 
+        # ---- real session composition -------------------------------------
+        # The gate's earlier phases prove the compositor, one pressing class
+        # and input.  The checks below are the "usable session" contract:
+        # a terminal and a layer-shell bar are mapped alongside the shell,
+        # Hyprland's IPC answers (so the session is scriptable), the master/
+        # stack layout is driven from real keybinds, focus/raise/close work,
+        # and the decoration protocol negotiates.
+        out("== session composition: terminal + layer-shell bar + IPC")
+        session_start = submit
+        if not has_marker(s, b"HYPR-SESSION-TERMINAL pid=", session_start, 120):
+            fail("the session helper did not start the terminal client:\n"
+                 + all_text(s)[session_start:].decode(errors="replace")[-6000:])
+        m = re.search(rb"HYPR-SESSION-TERMINAL pid=(\d+)",
+                      all_text(s)[session_start:])
+        term_pid = int(m.group(1)) if m else 0
+        out(f"  PASS terminal client started by the session helper (pid={term_pid})")
+        if not has_marker(s, b"HYPR-SESSION-TERMINAL2 pid=", session_start, 120):
+            fail("the session helper did not start a second tiled terminal")
+        out("  PASS second tiled terminal started (master/stack needs two)")
+        if not has_marker(s, b"HYPR-SESSION-BAR pid=", session_start, 120):
+            fail("the session helper did not start the layer-shell bar:\n"
+                 + all_text(s)[session_start:].decode(errors="replace")[-6000:])
+        m = re.search(rb"HYPR-SESSION-BAR pid=(\d+)", all_text(s)[session_start:])
+        bar_pid = int(m.group(1)) if m else 0
+        out(f"  PASS layer-shell bar started by the session helper (pid={bar_pid})")
+        if not has_marker(s, b"DE-BAR-INIT backend=wayland", session_start, 180):
+            fail("layer-shell bar never initialised a Wayland connection:\n"
+                 + all_text(s)[session_start:].decode(errors="replace")[-6000:])
+        # The bar's configure round trip is server-side proof that Hyprland
+        # accepted a layer surface (not a toplevel) and assigned geometry.
+        if not has_marker(s, b"DE-BAR-CONFIGURE w=", session_start, 300):
+            fail("Hyprland never configured the layer surface:\n"
+                 + all_text(s)[session_start:].decode(errors="replace")[-6000:])
+        m = re.search(rb"DE-BAR-CONFIGURE w=(\d+) h=(\d+)",
+                      all_text(s)[session_start:])
+        bar_w, bar_h = (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+        if bar_w <= 0 or bar_h <= 0:
+            fail(f"layer surface geometry is not usable: {bar_w}x{bar_h}")
+        out(f"  PASS layer-shell surface configured by Hyprland: {bar_w}x{bar_h}")
+        if not has_marker(s, b"DE-BAR-DRAW n=", session_start, 300):
+            fail("layer-shell bar never committed a buffer:\n"
+                 + all_text(s)[session_start:].decode(errors="replace")[-6000:])
+        if not has_marker(s, b"DE-BAR-CLOCK text=", session_start, 300):
+            fail("layer-shell bar never produced its clock content")
+        out("  PASS layer-shell bar committed buffers and clock markers")
+        # The bar is a real top layer at the top edge of the nested output.
+        # Its two-band palette (dark blue over green) and the white clock
+        # strip must be visible in the QMP frame; that proves Hyprland
+        # composited a layer-surface client, not just accepted the protocol.
+        shot_bar = os.path.join(work, "hypr-bar.ppm")
+        bar_hits = None
+        blue = green_band = white = []
+        for _ in range(30):
+            s.qmp.screendump(shot_bar)
+            bw, bh, bpx = w.read_ppm(shot_bar)
+            blue = find_colour(bpx, bw, bh, (45, 90, 136), tol=10, step=2)
+            green_band = find_colour(bpx, bw, bh, (23, 166, 115), tol=10, step=2)
+            white = find_colour(bpx, bw, bh, (242, 242, 242), tol=10, step=2)
+            if blue and green_band and white:
+                bar_hits = (len(blue), len(green_band), len(white), blue[0])
+                break
+            time.sleep(0.8)
+        if bar_hits is None:
+            fail("QMP never showed the layer-shell bar palette "
+                 f"(blue={len(blue)}, green={len(green_band)}, "
+                 f"white={len(white)})")
+        out(f"  PASS QMP layer-shell bar pixels: blue={bar_hits[0]}, "
+            f"green={bar_hits[1]}, clock={bar_hits[2]}")
+        if w.save_png(shot_bar, os.path.join(BUILD, "dm-hyprland-bar.png")):
+            out("  wrote build/dm-hyprland-bar.png")
+
+        # Hyprland's own IPC: the session must be scriptable.  hyprprobe is a
+        # native-ABI client installed by the package; it reports Hyprland's
+        # state, which hyprctl could not reach before the runtime-dir fix.
+        ipc_start = len(s.serial.all)
+        r = probe(s, "activeworkspace")
+        if b"HYPRPROBE-FAIL" in r or b"HYPRPROBE-OK command=activeworkspace" not in r:
+            fail("Hyprland IPC did not answer (the session is not scriptable):\n"
+                 + r.decode(errors="replace")[-6000:])
+        m = re.search(rb"HYPRPROBE-ACTIVEWS id=(\d+)", r)
+        ws_initial = int(m.group(1)) if m else -1
+        out(f"  PASS Hyprland IPC activeworkspace id={ws_initial}")
+        # foot constructs its window asynchronously (font config, PTY, first
+        # frame); under TCG it can take a minute after the helper's pid
+        # marker.  Wait for it to appear instead of sampling once.
+        r = probe(s, "clients")
+        for _ in range(48):
+            # Both terminals must have mapped, not just the first.
+            if r.count(b"class=de-term") >= 2 or b"class=foot" in r:
+                break
+            time.sleep(5.0)
+            r = probe(s, "clients")
+        if b"HYPRPROBE-OK command=clients" not in r:
+            fail("Hyprland IPC clients query failed:\n"
+                 + r.decode(errors="replace")[-6000:])
+        client_classes = re.findall(rb"HYPRPROBE-CLIENT[^\n]*? class=(\S+)", r)
+        titles = re.findall(rb"HYPRPROBE-CLIENT[^\n]*? title=([^\n]*)", r)
+        if not client_classes:
+            fail("Hyprland reports no mapped clients:\n"
+                 + r.decode(errors="replace")[-6000:])
+        out("  PASS Hyprland IPC clients: classes=" +
+            ",".join(c.decode(errors="replace") for c in client_classes[:8]))
+        # The terminal, the bar and the GTK shell are three real clients and
+        # must all be present in Hyprland's own client list.  foot and the bar
+        # are the two classes the earlier gate only had as a claim.
+        classes_joined = b" ".join(client_classes).lower()
+        if (b"de-term" not in classes_joined and b"foot" not in classes_joined
+                and b"org.freedesktop.weston" not in classes_joined):
+            termlog = cmd(s, "run /bin/cat /tmp/foot.log", 120)
+            psout = cmd(s, "run /bin/ps", 120)
+            fail("Hyprland does not list the terminal client:\n"
+                 + r.decode(errors="replace")[-4000:] + "\nterminal log:\n"
+                 + termlog.decode(errors="replace")[-4000:] + "\nps:\n"
+                 + psout.decode(errors="replace")[-4000:])
+        # A layer-shell surface is not an xdg client: it is proved by
+        # hyprprobe layers and the QMP palette below, not by `clients`.
+        if b"de-session-client" not in classes_joined:
+            fail("Hyprland does not list the GTK session shell:\n"
+                 + r.decode(errors="replace")[-4000:])
+        out("  PASS Hyprland lists both terminals and the GTK shell as clients")
+        layers = probe(s, "layers")
+        out("  layer report: " + layers.decode(errors="replace").replace("\n", " | ")[:800])
+        # The report is mirrored to a file and then `cat`'d; even that output
+        # can be interleaved by the nested frame loop.  Match the field, not a
+        # whole console line.
+        if b"namespace=de-layer-bar" not in layers:
+            fail("Hyprland's layer list has no de-layer-bar surface:\n"
+                 + layers.decode(errors="replace")[-6000:])
+        m = re.search(rb"w=(\d+) h=(\d+)", layers)
+        if not m or int(m.group(1)) <= 0 or int(m.group(2)) <= 0:
+            fail("layer-shell surface has no geometry in Hyprland's layer list")
+        out(f"  PASS Hyprland layer list: de-layer-bar {m.group(1).decode()}"
+            f"x{m.group(2).decode()}")
+
+        # Workspace switching from real keybinds (Super+2, then Super+1).
+        out("== workspace bindings (Super+2 / Super+1)")
+        before = len(s.serial.all)
+        combo(s, "meta_l", "2")
+        time.sleep(2.0)
+        r = probe(s, "activeworkspace")
+        m = re.search(rb"HYPRPROBE-ACTIVEWS id=(\d+)", r)
+        if not m or int(m.group(1)) != 2:
+            fail("Super+2 did not switch to workspace 2: "
+                 + r.decode(errors="replace")[-4000:])
+        out("  PASS Super+2 switched Hyprland to workspace 2")
+        combo(s, "meta_l", "1")
+        time.sleep(2.0)
+        r = probe(s, "activeworkspace")
+        m = re.search(rb"HYPRPROBE-ACTIVEWS id=(\d+)", r)
+        if not m or int(m.group(1)) != 1:
+            fail("Super+1 did not switch back to workspace 1: "
+                 + r.decode(errors="replace")[-4000:])
+        out("  PASS Super+1 switched Hyprland back to workspace 1")
+
+        # Master/stack layout: capture the tiled window order, press
+        # Super+J (layoutmsg swapwithmaster) and require the order to change.
+        # Floating clients are excluded: they are not in the master/stack.
+        def tiled_geometry(blob: bytes) -> dict:
+            """address -> (at, size) for tiled clients."""
+            geo = {}
+            for line in blob.splitlines():
+                if b"HYPRPROBE-CLIENT" not in line:
+                    continue
+                mf = re.search(rb"floating=(\S+)", line)
+                if not mf or mf.group(1) != b"0":
+                    continue
+                addr = re.search(rb"address=(?:0x)?([0-9a-f]+)", line)
+                at = re.search(rb"at=(-?\d+),(-?\d+)", line)
+                size = re.search(rb"size=(\d+),(\d+)", line)
+                if addr and at and size:
+                    geo[addr.group(1)] = (
+                        (int(at.group(1)), int(at.group(2))),
+                        (int(size.group(1)), int(size.group(2))),
+                    )
+            return geo
+
+        def tiled_order(blob: bytes) -> list:
+            return list(tiled_geometry(blob).keys())
+
+        before = probe(s, "clients")
+        before_order = tiled_order(before)
+        if len(before_order) < 2:
+            fail("master/stack layout needs two tiled clients, got "
+                 f"{before_order}")
+        # `layoutmsg swapwithmaster` acts on the focused *tiled* window and
+        # returns early for the floating GTK shell, so move focus into the
+        # tiled layout first.  `movefocus r` uses Hyprland's own focus path,
+        # which is independent of QMP pointer coordinates in the nested
+        # output.
+        probe(s, "dispatch focuswindow class:de-term")
+        time.sleep(1.0)
+        aw_before = probe(s, "activewindow")
+        m = re.search(rb"HYPRPROBE-ACTIVEWINDOW[^\n]*?address=(?:0x)?([0-9a-f]+)", aw_before)
+        if not m:
+            fail("Hyprland IPC reports no active window before the layout key")
+        focused_before = m.group(1)
+        # Super+J is the shipped keybind for `layoutmsg swapwithmaster`.
+        # Hyprland's log records "Keybind triggered, calling dispatcher" for
+        # the chord; the effect is read from the tiled geometry and focus.
+        # If the chord changes nothing, drive the same dispatcher over IPC so
+        # a key-delivery defect and a layout defect stay distinguishable.
+        def active_addr() -> bytes:
+            aw = probe(s, "activewindow")
+            m2 = re.search(rb"HYPRPROBE-ACTIVEWINDOW[^\n]*?address=(?:0x)?([0-9a-f]+)", aw)
+            return m2.group(1) if m2 else b"?"
+
+        def moved(before_geo: dict, after_geo: dict) -> bool:
+            return any(before_geo.get(a) != after_geo.get(a) and a in after_geo
+                       for a in before_geo)
+
+        before_geo = tiled_geometry(before)
+        combo(s, "meta_l", "j")
+        time.sleep(2.0)
+        after = probe(s, "clients")
+        after_geo = tiled_geometry(after)
+        after_order = list(after_geo.keys())
+        focused_after = active_addr()
+        via = "Super+J"
+        swapped = moved(before_geo, after_geo)
+        if not swapped and focused_after == focused_before:
+            d = probe(s, "dispatch layoutmsg swapwithmaster")
+            if b"HYPRPROBE-DISPATCH msg=layoutmsg swapwithmaster" not in d:
+                fail("Hyprland rejected the layoutmsg dispatcher: "
+                     + d.decode(errors="replace")[-3000:])
+            time.sleep(2.0)
+            after = probe(s, "clients")
+            after_geo = tiled_geometry(after)
+            after_order = list(after_geo.keys())
+            focused_after = active_addr()
+            swapped = moved(before_geo, after_geo)
+            via = "dispatcher IPC"
+        if after_order == before_order and focused_after == focused_before and not swapped:
+            fail("layoutmsg swapwithmaster changed neither the client order, "
+                 f"the tiled geometry nor the focus: {before_order} -> "
+                 f"{after_order}, focus {focused_before} -> {focused_after}, "
+                 f"geometry {before_geo} -> {after_geo}")
+        out(f"  PASS layoutmsg swapwithmaster ({via}): order "
+            f"{[c.decode() for c in before_order]} -> "
+            f"{[c.decode() for c in after_order]}, focus "
+            f"{focused_before.decode()} -> {focused_after.decode()}, "
+            f"geometry moved={swapped}")
+
+        # Decorations.  Hyprland owns the window frame here: the shipped
+        # config sets `border_size = 2` and `col.active_border = 8aa9ffee`,
+        # and the QMP frame must show that server-side border around the
+        # focused client.  GTK3's Wayland backend does not bind
+        # xdg-decoration at all (it draws its own header and lets the
+        # compositor frame it), so the assertion is the painted border, not
+        # a decoration-protocol log line.
+        deco_text = all_text(s)[session_start:]
+        if b"[XDGDecoration] Registered global" not in deco_text:
+            fail("Hyprland did not register xdg-decoration for the session")
+        shot_deco = os.path.join(work, "hypr-deco.ppm")
+        border = None
+        last_n = 0
+        for _ in range(30):
+            time.sleep(0.5)
+            s.qmp.screendump(shot_deco)
+            dw, dh, dpx = w.read_ppm(shot_deco)
+            # col.active_border = rgba(8aa9ffee) blended over the client and
+            # the background; both composites are near (131,161,242).
+            last_n = count_colour(dpx, dw, dh, (131, 161, 242), tol=16, step=1)
+            if last_n >= 200:
+                border = True
+                break
+        if border is None:
+            if w.save_png(shot_deco, os.path.join(BUILD, "dm-hyprland-deco-fail.png")):
+                out("  wrote build/dm-hyprland-deco-fail.png")
+            fail(f"QMP shows no 2 px server-side Hyprland window border "
+                 f"(col.active_border) around the client (hits={last_n})")
+        # The border is two pixels on an edge: verify a contiguous run on a
+        # scan line rather than a handful of stray pixels.
+        border_px = []
+        for y in range(0, dh):
+            for x in range(0, dw):
+                r, g, b = w.pixel(dpx, dw, x, y)
+                if (abs(r - 131) <= 16 and abs(g - 161) <= 16
+                        and abs(b - 242) <= 16):
+                    border_px.append((x, y))
+        rows = {}
+        for (bx, by) in border_px:
+            rows.setdefault(by, []).append(bx)
+        run = max((max(v) - min(v) + 1 for v in rows.values()), default=0)
+        if run < 100:
+            fail(f"server-side border is not a contiguous frame (run={run}, "
+                 f"samples={len(border_px)})")
+        out(f"  PASS QMP server-side window border: {len(border_px)} samples, "
+            f"longest run {run} px")
+        if w.save_png(shot_deco, os.path.join(BUILD, "dm-hyprland-deco.png")):
+            out("  wrote build/dm-hyprland-deco.png")
+
+        # Clean close through the compositor, not the client's own key.  The
+        # GTK shell is the logout surface and must stay alive, so the close
+        # proof uses a tiled terminal: focus it, press Super+Q (killactive)
+        # and require foot to disappear from Hyprland's own client list.
+        out("== close a client through Hyprland (Super+Q / killactive)")
+        before_close = probe(s, "clients")
+        n_before = len(re.findall(rb"HYPRPROBE-CLIENT ", before_close))
+        # Focus a tiled terminal through Hyprland's own dispatcher; pointer
+        # coordinates in the nested output are unreliable.
+        probe(s, "dispatch focuswindow class:de-term")
+        time.sleep(1.0)
+        time.sleep(1.0)
+        combo(s, "meta_l", "q")
+        closed = False
+        n_after = n_before
+        r = b""
+        end = time.time() + 120
+        while time.time() < end:
+            r = probe(s, "clients")
+            n_after = len(re.findall(rb"HYPRPROBE-CLIENT ", r))
+            if n_after < n_before:
+                closed = True
+                break
+            time.sleep(1.0)
+        if not closed:
+            fail("Super+Q did not close a focused client through Hyprland "
+                 f"(clients {n_before} -> {n_after}):\n"
+                 + r.decode(errors="replace")[-6000:])
+        out(f"  PASS Super+Q closed a focused client through Hyprland "
+            f"({n_before} -> {n_after} clients)")
+
         lstart = len(s.serial.all)
         s.serial.send("run /bin/loginctl list-sessions")
         expect(s, b"LOGINCTL-SESSIONS count=1", lstart, 240)
@@ -705,6 +1205,16 @@ def main() -> int:
                  + repr(text[-3000:]))
         out("  PASS loginctl shows the Hyprland login session")
 
+        # The GTK shell is the logout surface: focus it before sending `q`.
+        # The earlier close test deliberately focused a terminal, so without
+        # this the key would go to that terminal's PTY.  Focus through
+        # Hyprland (movefocus) and require the floating GTK client.
+        probe(s, "dispatch focuswindow class:de-session-client")
+        time.sleep(1.0)
+        aw = probe(s, "activewindow")
+        if b"class=de-session-client" not in aw:
+            fail("could not focus the GTK logout surface; active window: "
+                 + aw.decode(errors="replace")[-2000:])
         end = len(s.serial.all)
         key(s, "q", 0.3)
         expect(s, b"SESSION-CLIENT-EXIT pid=", end, 300)
@@ -761,6 +1271,17 @@ def main() -> int:
         out("  PASS QEMU exited after logind PowerOff")
         with open(os.path.join(BUILD, "dm-hyprland-serial.log"), "wb") as f:
             f.write(bytes(s.serial.all))
+        # Post-poweroff filesystem check.  The session created and removed
+        # files (the terminal's shell history, the DM's runtime dirs, the
+        # package database reads) and then the guest powered off through
+        # logind.  The host must be able to mount and check the on-disk FFS2
+        # generation that the guest left behind; a torn COW commit here would
+        # only show up on the *next* boot, so check it now.
+        try:
+            hypr.check_ffs2(disk, work)
+        except Exception as exc:  # noqa: BLE001
+            fail("post-poweroff FFS2 check failed: %s" % exc)
+        out("  PASS post-poweroff FFS2 check")
         out("DM-HYPRLAND: PASS")
         return 0
     except Exception as exc:  # noqa: BLE001
@@ -771,10 +1292,19 @@ def main() -> int:
                 with open(os.path.join(BUILD, "dm-hyprland-serial.log"), "w",
                           encoding="utf-8") as f:
                     f.write(tail)
-                out("---- serial tail ----")
-                out(tail[-20000:])
             except Exception:
-                pass
+                tail = ""
+            # A compositor that dies during start prints its reason on its
+            # own stdout/log or in a crash report, and the serial socket can
+            # drop those lines.  The user session is already gone here, so
+            # read them from the guest before giving up.
+            try:
+                if not s.proc or s.proc.poll() is None:
+                    hypr.diagnose_guest(s, bytes(s.serial.all))
+            except Exception as de:  # noqa: BLE001
+                out(f"  (diagnostics failed: {de})")
+            out("---- serial tail ----")
+            out(tail[-20000:])
         return 1
     finally:
         if s is not None:

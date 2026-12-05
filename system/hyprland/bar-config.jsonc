@@ -1,0 +1,20 @@
+{
+  // de-layer-bar does not read this file.  It is installed so a future real
+  // waybar can share the same path; the compact bar's palette and geometry
+  // are compiled in (dark blue / green bands, a white clock strip) so the
+  // session gate can assert exact colours.  Keeping the file documents the
+  // layer-shell contract: top bar, 32 px exclusive zone, full width.
+  "layer": "top",
+  "position": "top",
+  "height": 32,
+  "modules-left": ["custom/ferrum"],
+  "custom/ferrum": {
+    "format": "FERRUM",
+    "tooltip": false
+  },
+  "modules-right": ["clock"],
+  "clock": {
+    "format": "%Y-%m-%dT%H:%M:%S",
+    "tooltip": false
+  }
+}

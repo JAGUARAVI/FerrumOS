@@ -1,7 +1,7 @@
 [Desktop Entry]
 Name=Hyprland
 Comment=Hyprland 0.42 + Aquamarine nested on the native wl_shm compositor
-Exec=/disk/bin/de-session-client
+Exec=/disk/bin/hypr-session
 TryExec=/disk/bin/Hyprland
 Type=Application
 DesktopNames=Hyprland
@@ -10,6 +10,7 @@ X-Ferrum-Parent-Compositor=/disk/bin/wayland-native --socket /run/wayland-0 --wi
 X-Ferrum-Parent-Compositor-Abi=native
 X-Ferrum-Parent-Socket=/run/wayland-0
 X-Ferrum-Runtime-Dir=/run/hypr
+X-Ferrum-Per-User-Runtime=true
 X-Ferrum-Compositor=/disk/bin/Hyprland --i-am-really-stupid -c /disk/etc/hypr/hyprland.conf
 X-Ferrum-Compositor-Abi=linux
 X-Ferrum-Session-Bus=/disk/bin/dbusd --session --address /run/dbus/session_bus_socket --max-clients 64
