@@ -952,6 +952,15 @@ def main() -> int:
         bar_hits = None
         blue = green_band = white = []
         for _ in range(30):
+            # The nested compositor commits a new wl_shm buffer only when its
+            # own scene changes.  A layer-surface commit under a stationary
+            # pointer is not always forwarded as a parent-frame commit, so the
+            # QMP scanout can keep the pre-bar frame.  Nudge the pointer to
+            # force a parent present before judging the pixels.
+            s.qmp.abs(40, 40)
+            time.sleep(0.15)
+            s.qmp.abs(60, 60)
+            time.sleep(0.25)
             s.qmp.screendump(shot_bar)
             bw, bh, bpx = w.read_ppm(shot_bar)
             blue = find_colour(bpx, bw, bh, (45, 90, 136), tol=10, step=2)
@@ -962,6 +971,8 @@ def main() -> int:
                 break
             time.sleep(0.8)
         if bar_hits is None:
+            if w.save_png(shot_bar, os.path.join(BUILD, "dm-hyprland-bar-fail.png")):
+                out("  wrote build/dm-hyprland-bar-fail.png")
             fail("QMP never showed the layer-shell bar palette "
                  f"(blue={len(blue)}, green={len(green_band)}, "
                  f"white={len(white)})")
