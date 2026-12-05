@@ -414,6 +414,7 @@ $(AUTH_ETC_FILES): $(AUTH_ETC_STAMP)
 $(FFS2_IMG): tools/mkffs2.py $(FFS2_TOOLS_STAMP) $(JS_ELF) \
              $(SYSTEM_FONT_FILES) $(SYSTEM_FONT_LICENSES) \
              system/fonts/fonts.conf system/fonts/README.md \
+             tests/x11/min.xkb \
              $(wildcard system/sessions/*/*.desktop) \
              $(USER_STAMP) $(WEBVIEW_ELF) $(AUTH_ETC_STAMP) $(PAM_STAMP) $(DM_STAMP)
 	@mkdir -p $(BUILD)
@@ -516,6 +517,7 @@ $(FFS2_IMG): tools/mkffs2.py $(FFS2_TOOLS_STAMP) $(JS_ELF) \
 	    --put $(BUILD)/pam/libpam_faildelay.so /lib/libpam_faildelay.so \
 	    --put $(BUILD)/pam/libpam_mkhomedir.so /lib/libpam_mkhomedir.so \
 	    --put $(BUILD)/pam/pamtest /bin/pamtest \
+	    --put tests/x11/min.xkb /share/xkb/us.xkb \
 	    $(foreach f,$(SYSTEM_FONT_FILES),--put $(f) /fonts/$(notdir $(f))) \
 	    $(foreach f,$(SYSTEM_FONT_LICENSES),--put $(f) /fonts/licenses/$(notdir $(f)))
 
