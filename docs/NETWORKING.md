@@ -499,7 +499,41 @@ upload with `netem on 20 5 15 4`, checks the delivered byte count and the
 injector's dropped/reordered counters, repeats it with `netem off`, and runs
 the Linux-ABI socket-option and UDP-ICMP probes. `make test-net-ab` measures
 small-request latency and 2 MiB throughput against a host server for a
-before/after table (see [PERFORMANCE.md](PERFORMANCE.md)).
+before/after table.
+
+### Measured before/after (QEMU TCG, e1000, slirp; 2026-12-05)
+
+`tests/net/net_ab_bench.py --runs 3` boots the pre-change artifact tree
+(`build/ab-before/`, copied from a main build) and this kernel against the
+same host server and guest probe.  One boot per measurement; the after row is
+the median of three.  TCG is noisy (single-boot download varied 5,793 to
+10,485 KiB/s), so the median and the raw runs in
+`tests/perf/results/net-ab-net-full-3.json` are both kept.
+
+| Metric | Before | After | Delta |
+|---|---|---|---|
+| small-request mean latency (200 requests) | 13 ms | 8 ms | -5 ms |
+| small-request p95 latency | 26 ms | 13 ms | -13 ms |
+| 2 MiB download | 4,946 KiB/s | 6,721 KiB/s | +35.9% |
+| 2 MiB upload | 1,736 KiB/s | 6,472 KiB/s | +272.8% |
+
+The upload gain is the intended effect of removing the per-segment 1.2 KiB
+stack copy (payload now goes to the NIC from the send ring), plus Nagle no
+longer being forced off by the probe's 16 KiB write pattern.  These are
+**test-bench numbers on TCG with slirp**, not hardware line-rate or Linux
+comparison claims.
+
+### Zero-copy status
+
+The TX path no longer copies TCP payload twice: `tcp_emit` checksums and
+frames directly from the two send-ring slices (wrapped case included) and the
+driver copies the frame once into a TX descriptor.  RX still copies the frame
+from the driver ring into a per-batch buffer and again into the socket ring;
+a true RX zero-copy path would need the socket to hold descriptors or the
+NIC to DMA into per-socket pages, which needs an IOMMU-free buffer-ownership
+scheme this stack does not have.  e1000/e1000e are the only NICs with checksum
+offload; virtio-net negotiates no offloads.  No receive zero-copy or
+scatter-gather socket buffer is claimed.
 
 Evidence: `kernel/src/net.rs` (`SOCK_RX`, `TCP_RCV_SCALE`,
 `TCP_UNSCALED_WINDOW`, `TCP_SNDBUF`, `TCP_MSS`, congestion and TIME_WAIT
@@ -1065,11 +1099,11 @@ TCG in this workspace (no `/dev/kvm`).
 | `make test-ping` | BIOS e1000: `/bin/ping` reply/no-fabricated-TTL, 4000-byte fragmentation, bounded loss, `/etc/hosts` name resolution for `localhost` with no DNS, a real A lookup for `google.com` (or the specific lookup error when the sandbox has no host DNS), `NXDOMAIN` for a `.invalid` name with exit 2 and no statistics line, `::1` ICMPv6, and the numeric/`-6` usage paths. |
 | `make test-net-vlan` | BIOS+UEFI two e1000/e1000e NICs on separate user-net subnets: per-interface DHCP/ARP/ICMP/TCP/HTTP, `net route` on-link/default-gateway selection and n0-down failover, per-NIC filter-dump proof of zero cross-interface ARP. Second boot with one NIC on a QEMU socket netdev and a bounded Python L2 peer (DHCP/ARP/ICMP, untagged 10.0.9.0/24 + VID 100 10.0.100.0/24): tag insertion/stripping, per-VLAN DHCP/ARP/ping, 1480-byte tagged frame, 2 tagged-frame drops, 8-VLAN bound, and no reply to untagged-to-VLAN, tagged-to-untagged, VID 200 or VID 4095 probes. |
 | `make test-virtio-net` | BIOS+UEFI modern virtio-net: features, queues via QMP, DHCP, ICMP, HTTP, IPv6 loopback regression. |
-| `make test-net-sockets`, `test-tcp-server`, `test-linux` | Linux poll/select and `getaddrinfo`; guest listener/UDP matrix and host→guest HTTP through `hostfwd`; broader Linux ABI socket regression. |
+| `make test-net-sockets`, `test-tcp-server`, `test-linux` | Linux poll/select and `getaddrinfo`; guest listener/UDP matrix, a successful second `SO_REUSEPORT` bind, and host→guest HTTP through `hostfwd`; broader Linux ABI socket regression. |
 | `make test-tcp-m4` | Window scaling, 8 KiB scaled transfer, TIME_WAIT 2MSL expiry, duplicate FIN, reuse rules. |
 | `make test-net-maturity` | `netselftest` (SACK negotiation, Nagle/cork, keepalive values, option matrix, UDP ICMP error, PMTU need-frag, netem ratios), a 512 KiB upload through 20% loss/5% dup/15% reorder, `netem off` repeat, Linux-ABI option round-trip and UDP ECONNREFUSED probe, `ipv6status` counters. |
 | `make test-net-ab` | Small-request mean/p95 latency and 2 MiB download/upload throughput against a host server, before/after table. |
-| `make test-ipv6` | BIOS e1000/slirp: link-local, RS/RA SLAAC, DAD, `ping6 ::1`/`fe80::2`/`fec0::2`, `ipv6selftest`, AF_INET6 and netlink probes, external TCP against a host IPv6 server (or labelled fallback). |
+| `make test-ipv6` | BIOS e1000/slirp: link-local, RS/RA SLAAC, DAD, `ping6 ::1`/`fe80::2`/`fec0::2`, `ipv6selftest`, AF_INET6 and netlink probes, external TCP against a host IPv6 server (or labelled fallback), and the updated Linux V6ONLY (default 0, both setsockopt values, mapped-loopback ECONNREFUSED) assertions. |
 | `tests/wifi/run.sh` | Host-only AR9271 parser/framing tests and vendored-firmware SHA-256/license check; no hardware. |
 | `wifi selftest` | In-kernel pure USB-config/HTC/WMI/802.11/RSN/CCMP bounds matrix; no device or RF. |
 

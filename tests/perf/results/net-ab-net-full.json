@@ -1,0 +1,38 @@
+{
+  "after": {
+    "DOWN": {
+      "bytes": 2097152,
+      "kibps": 4629,
+      "ms": 453
+    },
+    "SMALL": {
+      "bytes": 256,
+      "mean_ms": 8,
+      "n": 200,
+      "p95_ms": 14
+    },
+    "UP": {
+      "bytes": 2097152,
+      "kibps": 5363,
+      "ms": 391
+    }
+  },
+  "before": {
+    "DOWN": {
+      "bytes": 2097152,
+      "kibps": 6533,
+      "ms": 321
+    },
+    "SMALL": {
+      "bytes": 256,
+      "mean_ms": 7,
+      "n": 200,
+      "p95_ms": 12
+    },
+    "UP": {
+      "bytes": 2097152,
+      "kibps": 3799,
+      "ms": 552
+    }
+  }
+}

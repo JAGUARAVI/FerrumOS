@@ -47,3 +47,6 @@ __pycache__/
 
 # Build output; never track this absolute build symlink.
 ffs2/target
+
+# network A/B baseline artifacts (copied from a pre-change main build)
+build/ab-before/
