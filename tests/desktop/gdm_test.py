@@ -262,7 +262,18 @@ def run(image: str, keep: bool) -> tuple[bool, str, bytes]:
             geom[name] = full.rect(s, pat, name)
         power = geom["power"]
         pstart = len(s.serial.all)
-        full.click(s, power[0] + power[2] // 2, power[1] + power[3] // 2, sw, sh)
+        # A restarted greeter starts with no pointer focus; move through the
+        # centre first, then click the button, retrying if the first motion
+        # was consumed by re-focusing the new surface.
+        for attempt in range(6):
+            s.qmp.abs(sw // 2 * 32767 // max(sw - 1, 1),
+                      sh // 2 * 32767 // max(sh - 1, 1))
+            time.sleep(0.3)
+            full.click(s, power[0] + power[2] // 2, power[1] + power[3] // 2, sw, sh)
+            if b"GDM-GREETER-POWER action=poweroff" in bytes(s.serial.all)[pstart:]:
+                break
+            time.sleep(1.0)
+        full.expect(s, b"GDM-GREETER-POWER action=poweroff", pstart, 180)
         full.expect(s, b"GDM-POWER-CAN action=PowerOff result=yes", pstart, 300)
         full.expect(s, b"GDM-POWER action=PowerOff", pstart, 300)
         full.expect(s, b"LOGIND-POWER action=poweroff", pstart, 300)
