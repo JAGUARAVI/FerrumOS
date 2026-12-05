@@ -260,6 +260,18 @@ fn trim(s: &[u8]) -> &[u8] {
 /// `key: value` at the start of a trimmed line.  The colon must follow the
 /// exact key, so `initialClass` cannot satisfy `class`.
 fn plain_field<'a>(line: &'a [u8], key: &str) -> Option<&'a [u8]> {
+    // `address`: the client header is "Window <addr> -> <title>:".
+    if key == "address" {
+        let head = b"Window ";
+        if line.len() > head.len() && &line[..head.len()] == head {
+            let rest = &line[head.len()..];
+            let end = rest.iter().position(|&b| b == b' ').unwrap_or(rest.len());
+            if end > 0 {
+                return Some(&rest[..end]);
+            }
+        }
+        return None;
+    }
     // Hyprland's plain workspace header is "workspace ID <n> (<name>) on
     // monitor <m>:"; `id` is the numeric run after "workspace ID ".
     if key == "id" {
@@ -385,13 +397,13 @@ fn run(runtime: &str, argv: *const *const u8, argc: usize, first: usize) -> i32 
                                      &["Monitor", "width", "height", "scale"], &mut buf),
         b"clients" => plain_objects(runtime, "clients", "CLIENT",
                                     &["Window", "mapped", "at", "size", "workspace",
-                                      "class", "floating", "title", "focusHistoryID"], &mut buf),
+                                      "address", "class", "floating", "title"], &mut buf),
         b"workspaces" => plain_objects(runtime, "workspaces", "WORKSPACE",
                                        &["id", "windows", "lastwindow"], &mut buf),
         b"activeworkspace" => plain_objects(runtime, "activeworkspace", "ACTIVEWS",
                                             &["id", "windows", "lastwindow"], &mut buf),
         b"activewindow" => plain_objects(runtime, "activewindow", "ACTIVEWINDOW",
-                                         &["class", "floating", "title", "mapped"], &mut buf),
+                                         &["address", "class", "floating", "title"], &mut buf),
         b"layers" => {
             // Plain layers reply, one line per surface:
             //   "\t\tLayer <addr>: xywh: x y w h, namespace: <ns>"
