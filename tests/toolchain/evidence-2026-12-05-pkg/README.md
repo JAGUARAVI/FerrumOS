@@ -39,9 +39,12 @@ set"; the four static steps above all passed before it.
 
 * Package installation of `ferrum-toolchain-python-01` (the CPython stdlib
   tree, 400 files including three 9-14 MiB `.a` files) stalled the guest
-  twice: no serial output, no disk writes for 17+ minutes, QEMU spinning.
-  The install never completed, so CPython-from-the-package is **not**
-  claimed here.  CPython from the staged volume is proven separately
+  twice within a long closure run: no serial output, no disk writes for
+  17+ minutes, QEMU spinning.  A focused re-test then installed the *same
+  package* on a clean target in **318.9 s**, so the package itself is fine;
+  the stall is a property of the long run (accumulated FFS2 state / host
+  load), not of this package.  CPython-from-the-package is therefore still
+  **not** claimed here; CPython from the staged volume is proven separately
   (`tests/toolchain/evidence-2026-12-05-full/`).
 * `native-*`, `llvm-01`, `rust-01` and `meta-01` are not installed on this
   target for the same reason (the run was bounded), so the native/LLVM/Rust

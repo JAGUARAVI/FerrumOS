@@ -1,0 +1,19 @@
+put: /ferrum-toolchain-base-01-1.0.0-x86_64.fpkg (124080955 bytes, inode 5)
+commit: generation 5 (50 metadata blocks, 7 freed, 231535 free)
+put: /ferrum-toolchain-python-01-1.0.0-x86_64.fpkg (49643660 bytes, inode 6)
+commit: generation 6 (66 metadata blocks, 50 freed, 219398 free)
+pkg: empty target /home/ubuntu/ferrum-worktrees/toolchain-full/build/toolchain-pkg-target.img + repo /home/ubuntu/ferrum-worktrees/toolchain-full/build/toolchain-pkg-repo.img (2 packages)
+>>> install 1/2: ferrum-toolchain-base-01-1.0.0-x86_64.fpkg
+    414.6s
+>>> install 2/2: ferrum-toolchain-python-01-1.0.0-x86_64.fpkg
+    318.9s
+>>> gcc-c
+pkg: transcript /home/ubuntu/ferrum-worktrees/toolchain-full/build/toolchain-pkg-install.log
+PKG-INSTALL: FAIL: command failed (127): linux /disk/bin/dash /disk/tc/wrap/gcc -O2 -o /disk/tc/out/gcchello /disk/tc/src/hello.c
+linux /disk/bin/dash /disk/tc/wrap/gcc -O2 -o /disk/tc/out/gcchello /disk/tc/src/hello.c
+linux: build_stack enter argc=6 envc=1 argv0_len=14
+linux: build_stack exit sp=0x7fffd4158c90
+linux: pid 2 started (/disk/bin/dash)
+/disk/tc/wrap/gcc: 3: exec: /disk/tc/gcc/bin/x86_64-pc-linux-gnu-gcc-13.3.0: not found
+linux: pid 2 exited (127)
+ferrum:/# 
