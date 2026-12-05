@@ -30552,8 +30552,22 @@ const FUTEX_WAIT: u32 = 0;
 const FUTEX_WAKE: u32 = 1;
 const FUTEX_REQUEUE: u32 = 2;
 const FUTEX_CMP_REQUEUE: u32 = 3;
+const FUTEX_WAKE_OP: u32 = 5;
 const FUTEX_WAIT_BITSET: u32 = 9;
 const FUTEX_WAKE_BITSET: u32 = 10;
+
+// FUTEX_WAKE_OP operand encoding (Linux futex.h): FUTEX_OP(op, oparg, cmp, cmparg).
+const FUTEX_OP_SET: u32 = 0;
+const FUTEX_OP_ADD: u32 = 1;
+const FUTEX_OP_OR: u32 = 2;
+const FUTEX_OP_ANDN: u32 = 3;
+const FUTEX_OP_XOR: u32 = 4;
+const FUTEX_OP_CMP_EQ: u32 = 0;
+const FUTEX_OP_CMP_NE: u32 = 1;
+const FUTEX_OP_CMP_LT: u32 = 2;
+const FUTEX_OP_CMP_LE: u32 = 3;
+const FUTEX_OP_CMP_GT: u32 = 4;
+const FUTEX_OP_CMP_GE: u32 = 5;
 const FUTEX_CMD_MASK: u32 = 0x7f;
 const FUTEX_PRIVATE_FLAG: u32 = 0x80;
 const FUTEX_MAX_WAITERS: usize = 256;
@@ -30842,6 +30856,79 @@ unsafe fn futex_requeue(
     woken as i64
 }
 
+/// `FUTEX_WAKE_OP`: apply an encoded atomic operation to `uaddr2`, then wake
+/// up to `nr_wake` waiters on `uaddr`, plus up to `nr_wake` on `uaddr2` when
+/// the old `uaddr2` value satisfied the comparison.
+///
+/// Linux's encoding is
+/// `FUTEX_OP(op, oparg, cmp, cmparg) = (op << 28) | (cmp << 24) |
+///  ((oparg & 0xfff) << 12) | (cmparg & 0xfff)`.
+/// The operation is a userspace-visible read-modify-write, so it is performed
+/// with interrupts disabled (Linux tasks are BSP-pinned, which is the
+/// exclusion existing futex waiters already rely on) and published before any
+/// wake, matching Linux's ordering.
+unsafe fn futex_wake_op(
+    pml4: u64,
+    addr: u64,
+    nr_wake: i32,
+    uaddr2: u64,
+    op: u32,
+    shared: bool,
+) -> i64 {
+    if uaddr2 & 3 != 0 {
+        return EINVAL as i64;
+    }
+    let cmd = op >> 28;
+    let cmp = (op >> 24) & 0xf;
+    let oparg_raw = (op >> 12) & 0xfff;
+    let cmparg_raw = op & 0xfff;
+    if cmd > FUTEX_OP_XOR || cmp > FUTEX_OP_CMP_GE {
+        return ENOSYS as i64;
+    }
+    // Both fields are signed 12-bit values.
+    let oparg = ((oparg_raw << 20) as i32 >> 20) as u32;
+    let cmparg = ((cmparg_raw << 20) as i32 >> 20) as u32;
+
+    let flags = cpu::save_and_disable();
+    let old = match read_user_u32(pml4, uaddr2) {
+        Ok(v) => v,
+        Err(e) => {
+            cpu::restore_flags(flags);
+            return e as i64;
+        }
+    };
+    let new = match cmd {
+        FUTEX_OP_SET => oparg,
+        FUTEX_OP_ADD => old.wrapping_add(oparg),
+        FUTEX_OP_OR => old | oparg,
+        FUTEX_OP_ANDN => old & !oparg,
+        FUTEX_OP_XOR => old ^ oparg,
+        _ => old,
+    };
+    let cmp_ok = match cmp {
+        FUTEX_OP_CMP_EQ => old == cmparg,
+        FUTEX_OP_CMP_NE => old != cmparg,
+        FUTEX_OP_CMP_LT => (old as i32) < (cmparg as i32),
+        FUTEX_OP_CMP_LE => (old as i32) <= (cmparg as i32),
+        FUTEX_OP_CMP_GT => (old as i32) > (cmparg as i32),
+        FUTEX_OP_CMP_GE => (old as i32) >= (cmparg as i32),
+        _ => false,
+    };
+    // The encoded op is a *signed* 32-bit word in the caller's address space.
+    let bytes = new.to_le_bytes();
+    if write_user(pml4, uaddr2, &bytes).is_err() {
+        cpu::restore_flags(flags);
+        return EFAULT as i64;
+    }
+    cpu::restore_flags(flags);
+
+    let mut woken = futex_wake_addr(pml4, addr, nr_wake, u32::MAX, shared);
+    if cmp_ok {
+        woken += futex_wake_addr(pml4, uaddr2, nr_wake, u32::MAX, shared);
+    }
+    woken
+}
+
 fn sys_futex(r: &LinuxRegs) -> i64 {
     unsafe {
         let pml4 = (*sched::current()).pml4;
@@ -30896,6 +30983,16 @@ fn sys_futex(r: &LinuxRegs) -> i64 {
                 }
                 futex_requeue(pml4, addr, r.rdx as i32, r.r10 as i32, r.r8,
                               shared, shared)
+            }
+            FUTEX_WAKE_OP => {
+                // `val` is the wake count for the first word, `uaddr2` the
+                // word the encoded operation mutates, and `val3` the
+                // FUTEX_OP encoding.  glibc's pthread_cond and Qt's
+                // QSemaphore both use this to wake while adjusting a
+                // waiter count; returning ENOSYS loses the wake-up and the
+                // waiter sleeps forever.
+                futex_wake_op(pml4, addr, r.rdx as i32, r.r8, r.r9 as u32,
+                              shared)
             }
             _ => ENOSYS as i64,
         }

@@ -61,7 +61,10 @@ static char *const ENV[] = {
     "FONTCONFIG_FILE=/disk/etc/fonts/fonts.conf",
     "FONTCONFIG_PATH=/disk/etc/fonts",
     "XKB_CONFIG_ROOT=/disk/share/X11/xkb",
-    "QS_LOGGING_RULES=quickshell.wayland=true;qt.qpa.wayland=true;qt.scenegraph.general=true",
+    /* QuickShell parses QT_LOGGING_RULES itself (QS_LOGGING_RULES is not a
+     * Qt variable); `scene` covers ShellRoot/proxy window creation, which is
+     * what a stall after the log header is inside. */
+    "QT_LOGGING_RULES=*=true",
     NULL,
 };
 
