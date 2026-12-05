@@ -196,24 +196,6 @@ unsafe extern "C" fn open_session(
     args: *mut *const c_char,
 ) -> c_int {
     let envfile = arg(args, b"envfile").unwrap_or(b"/etc/environment");
-    // User overrides are read first so an administrator file can still win,
-    // matching pam_env's documented order (the module applies files in the
-    // order listed and a later entry wins).
-    if !has_arg(args, b"noupenv") && !has_arg(args, b"user_readenv") {
-        // A user's own `~/.pam_environment` is only honoured when the account
-        // is known and its home exists; there is no `~user` expansion.
-        if let Some(user) = user(pamh) {
-            let mut home = [0u8; 160];
-            if let Some((n, _, _)) = home_for(user, &mut home) {
-                let mut p = [0u8; 192];
-                if n + 16 < p.len() {
-                    p[..n].copy_from_slice(&home[..n]);
-                    p[n..n + 16].copy_from_slice(b"/.pam_environment");
-                    let _ = apply_environment(pamh, &p[..n + 16]);
-                }
-            }
-        }
-    }
     if !has_arg(args, b"readenv") || arg(args, b"readenv") != Some(&b"0"[..]) {
         let mut path = [0u8; 128];
         if envfile.len() < path.len() {
@@ -232,6 +214,22 @@ unsafe extern "C" fn open_session(
         let _ = apply_conf(pamh, &cpath[..conf.len()]);
         if eq(conf, b"/etc/security/pam_env.conf") {
             let _ = apply_conf(pamh, b"/disk/etc/security/pam_env.conf");
+        }
+    }
+    // The account's own `~/.pam_environment` is applied last, so a user value
+    // overrides an administrator default — the documented pam_env order.
+    if !has_arg(args, b"noupenv") && !has_arg(args, b"user_readenv") {
+        if let Some(user) = user(pamh) {
+            let mut home = [0u8; 160];
+            if let Some((n, _, _)) = home_for(user, &mut home) {
+                const SUFFIX: &[u8] = b"/.pam_environment";
+                let mut p = [0u8; 192];
+                if n + SUFFIX.len() < p.len() {
+                    p[..n].copy_from_slice(&home[..n]);
+                    p[n..n + SUFFIX.len()].copy_from_slice(SUFFIX);
+                    let _ = apply_environment(pamh, &p[..n + SUFFIX.len()]);
+                }
+            }
         }
     }
     PAM_SUCCESS

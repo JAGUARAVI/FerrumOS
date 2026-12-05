@@ -1,0 +1,15 @@
+# pamjump: control-flow semantics that only a correct dispatcher can pass.
+#
+# auth `[success=1 default=ignore]` on pam_unix must skip exactly the pam_deny
+# on the next line, so a good password reaches `+` and a bad one falls into
+# pam_deny.  `[default=die]` on the failure-recording line must stop the stack
+# immediately.  The account stack proves `reset` clears a prior failure and
+# `[success=ok ...]` folds into the next module.
+auth     required   pam_permit.so
+auth     [success=1 default=ignore] pam_unix.so
+auth     required   pam_deny.so
+auth     required   pam_permit.so
+
+account  required   pam_permit.so
+account  [success=reset default=bad] pam_unix.so
+account  required   pam_permit.so

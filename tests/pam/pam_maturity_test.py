@@ -61,6 +61,7 @@ SERVICES = [
     "common-auth", "common-account", "common-password", "common-session",
     "gdm-password", "sddm", "polkit-1", "pamaccess", "pamtime",
     "pamgroup", "pamhomedir", "pamdelay", "pamknown",
+    "pamjump", "pamjumpbad", "pamsubstack", "pamhist",
 ]
 
 
@@ -240,9 +241,6 @@ def run_one(mode: str, work: str, keep: bool) -> tuple[bool, str, bytes]:
         # shared gdm-password loop.  Change to a fresh token, back to `ferrum`
         # (allowed while the old one is only current), then to the fresh token
         # again (must be rejected: it is in history).
-        cmd(s, "cp /etc/pam.d/pamtest /etc/pam.d/pamhist", b"ferrum:/# ", 60)
-        cmd(s, "sed -i 's#password required   pam_unix.so#password required   pam_unix.so remember=2#' /etc/pam.d/pamhist",
-            b"ferrum:/# ", 60)
         out = cmd(s, "run /disk/bin/pamtest chauthtok pamhist ferrum ferrum Hist-Pass-77",
                   b"PAMTEST-RESULT", 1800)
         transcript += out
@@ -268,6 +266,40 @@ def run_one(mode: str, work: str, keep: bool) -> tuple[bool, str, bytes]:
         expect(out, b"PAMTEST-CHAUTHTOK rc=20", 0, 10)
         expect(out, b"Cannot repeat", 0, 10) if b"Cannot repeat" in out else None
         print(f"  {tag}: PASS pam_pwquality maxrepeat/difok", flush=True)
+
+        # ---- control flow: jumps, done, reset, substack ----------------
+        # pamjump: a good password must skip exactly one entry and reach the
+        # trailing permit; a bad one must fall into pam_deny.
+        out = cmd(s, "run /disk/bin/pamtest auth pamjump ferrum ferrum",
+                  b"PAMTEST-RESULT", 1200)
+        transcript += out
+        expect(out, b"PAMTEST-AUTH-OK", 0, 10)
+        out = cmd(s, "run /disk/bin/pamtest bad pamjump ferrum wrong",
+                  b"PAMTEST-RESULT", 1200)
+        transcript += out
+        expect(out, b"PAMTEST-AUTH-DENIED code=7", 0, 10)
+        # pamjump's account stack: unix succeeds but `success=reset` clears
+        # the impression, then the trailing permit decides success.
+        out = cmd(s, "run /disk/bin/pamtest acct pamjump ferrum",
+                  b"PAMTEST-RESULT", 300)
+        transcript += out
+        expect(out, b"PAMTEST-ACCT rc=0", 0, 10)
+        # pamjumpbad: `success=9` past the end must be a stack error.
+        out = cmd(s, "run /disk/bin/pamtest auth pamjumpbad ferrum ferrum",
+                  b"PAMTEST-RESULT", 300)
+        transcript += out
+        expect(out, b"PAMTEST-AUTH rc=6", 0, 10)
+        # pamsubstack: the inner stack's success folds through the outer
+        # control and must not fall into pam_deny.
+        out = cmd(s, "run /disk/bin/pamtest auth pamsubstack ferrum ferrum",
+                  b"PAMTEST-RESULT", 1200)
+        transcript += out
+        expect(out, b"PAMTEST-AUTH-OK", 0, 10)
+        out = cmd(s, "run /disk/bin/pamtest bad pamsubstack ferrum wrong",
+                  b"PAMTEST-RESULT", 1200)
+        transcript += out
+        expect(out, b"PAMTEST-AUTH-DENIED code=7", 0, 10)
+        print(f"  {tag}: PASS jump/done/reset/substack control flow", flush=True)
 
         text = all_text(s)
         for bad in (b"NATIVEDYN-FAIL", b"kernel panic", b"Kernel panic",

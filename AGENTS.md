@@ -88,10 +88,14 @@ The user's explicit steering for this repository:
   `make test-browser-native-abi`, `make test-webview`, `make test-net-e1000e`,
   `make test-browser-img`, `make test-auth` (host auth primitives +
   credprobe/shadowprobe/login/su/passwd/prompts on BIOS and UEFI),
-  `make test-pam` (native libpam.so.0 + sixteen module DSOs + a real dynamically
-  linked C client, including a shadow password change), `make test-pam-session`
+  `make test-pam` (native libpam.so.0 + twenty-one module DSOs + a real
+  dynamically linked C client, including a shadow password change),
+  `make test-pam-session`
   (the same client against a GNOME-shaped stack plus the real DM and logind on
-  BIOS and UEFI), `make test-dm`
+  BIOS and UEFI), `make test-pam-maturity`
+  (pam_access/pam_time/pam_group/pam_mkhomedir/pam_faildelay/pam_faillock
+  unlock and pam_unix `remember=N` through the same real C client on BIOS and
+  UEFI), `make test-dm`
   (boot-time greeter -> PAM -> kernel/logind session -> desktop ->
   `loginctl` -> logout, QMP pixels/keys), `make test-dm-hyprland`
   (a real `ferrum-hyprland` `.fpkg` installed by the guest `pkg` manager into

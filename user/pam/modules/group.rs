@@ -193,6 +193,12 @@ unsafe extern "C" fn open_session(
     let Some(user) = user(pamh) else {
         return PAM_USER_UNKNOWN;
     };
+    // Linux-PAM's pam_group is reached from either the session or the
+    // credential phase, depending on the distribution's stack.  A marker in
+    // the PAM environment makes a second phase idempotent.
+    if getenv(pamh, b"PAM_GROUP_ADDED").is_some() {
+        return PAM_SUCCESS;
+    }
     let conffile = arg(args, b"conffile").unwrap_or(b"/etc/security/group.conf");
     let mut buf = [0u8; MAX_CONFIG];
     let conf = if eq(conffile, b"/etc/security/group.conf") {
@@ -329,7 +335,9 @@ unsafe extern "C" fn ok(
 pub static FERRUM_PAM_MODULE_GROUP: PamModule = PamModule {
     name: b"pam_group\0".as_ptr() as *const c_char,
     authenticate: Some(ok),
-    setcred: Some(ok),
+    // pam_group is a credential/session module: granting during setcred is
+    // the Linux-PAM shape, and open_session covers stacks that list it there.
+    setcred: Some(open_session),
     acct_mgmt: Some(ok),
     open_session: Some(open_session),
     close_session: Some(ok),

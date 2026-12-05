@@ -153,27 +153,34 @@ Implemented and covered by `make test-auth` plus the existing Linux probes:
   `pam_end`, `pam_authenticate`, `pam_setcred`, `pam_acct_mgmt`,
   `pam_open_session`, `pam_close_session`, `pam_chauthtok`, items,
   conversation, `pam_get_user`, `pam_get_authtok`, `pam_strerror`,
-  `pam_getenv`/`pam_putenv` and fixed-message `pam_error`/`pam_info`.  The
-  item layer follows Linux-PAM where it is observable: `PAM_AUTHTOK` and
-  `PAM_OLDAUTHTOK` are module-private (an application gets `PAM_BAD_ITEM`),
-  clearing `PAM_CONV` is `PAM_PERM_DENIED`, `pam_putenv("NAME")` unsets,
-  `pam_set_item(PAM_SERVICE)` lower-cases and reloads the service, and a
-  missing result pointer is `PAM_PERM_DENIED`.  The allocating
-  `pam_getenvlist` remains unimplemented (returns NULL) because the native ABI
-  has no shared `free(3)`; the native `pam_ferrum_getenvlist` returns
-  handle-owned pointers and is what `dm-auth` uses to forward the complete PAM
-  environment.  The configuration parser accepts
+  `pam_getenv`/`pam_putenv`, fixed-message `pam_error`/`pam_info`, and
+  Linux-PAM's module-private `pam_get_data`/`pam_set_data` (cleanup runs at
+  `pam_end` in reverse registration order).  The item layer follows Linux-PAM
+  where it is observable: `PAM_AUTHTOK` and `PAM_OLDAUTHTOK` are
+  module-private (an application gets `PAM_BAD_ITEM`), clearing `PAM_CONV` is
+  `PAM_PERM_DENIED`, `pam_putenv("NAME")` unsets, `pam_set_item(PAM_SERVICE)`
+  lower-cases and reloads the service, `PAM_FAIL_DELAY` is exposed only to a
+  running module, and a missing result pointer is `PAM_PERM_DENIED`.  The
+  allocating `pam_getenvlist` remains unimplemented (returns NULL) because the
+  native ABI has no shared `free(3)`; the native `pam_ferrum_getenvlist`
+  returns handle-owned pointers and is what `dm-auth` uses to forward the
+  complete PAM environment.  The configuration parser accepts
   `type control module [args]`,
   `required`/`requisite`/`sufficient`/`optional`, Linux-PAM bracketed controls
   such as `[success=done new_authtok_reqd=done default=ignore]` (ignore/ok/
   done/bad/die/reset and numeric jumps), `@include`, `type include` and
   `type substack` with type filtering, module paths under `/lib`/`/disk/lib`,
   and reports an unregistered module as `PAM_MODULE_UNKNOWN` instead of
-  skipping it.  Sixteen native module DSOs are DT_NEEDED dependencies:
+  skipping it.  `done` terminates the management group, `die` stops it with
+  the accumulated status, `reset` clears a prior impression and a numeric jump
+  past the last entry is `PAM_PERM_DENIED` like Linux-PAM's "bad jump in
+  stack".  Twenty-one native module DSOs are DT_NEEDED dependencies:
   `pam_unix`, `pam_permit`, `pam_deny`, `pam_limits`, `pam_env`,
   `pam_nologin`, `pam_systemd`, `pam_loginuid`, `pam_securetty`, `pam_motd`,
-  `pam_mail`, `pam_umask`, `pam_faillock`, `pam_pwquality`, `pam_keyinit` and
-  `pam_gnome_keyring`.  The last two are honest no-ops: FerrumOS has no
+  `pam_mail`, `pam_umask`, `pam_faillock`, `pam_pwquality`, `pam_keyinit`,
+  `pam_gnome_keyring`, `pam_access`, `pam_time`, `pam_group`,
+  `pam_faildelay` and `pam_mkhomedir`.  `pam_keyinit` and
+  `pam_gnome_keyring` are honest no-ops: FerrumOS has no
   kernel keyring and no gnome-keyring-daemon, so they return `PAM_IGNORE` and
   publish `PAM_KEYINIT=unavailable` / `PAM_GNOME_KEYRING=unavailable` rather
   than fabricating an unlocked keyring.  Debian/Ubuntu-shaped
@@ -183,7 +190,9 @@ Implemented and covered by `make test-auth` plus the existing Linux probes:
   service exercises include/substack/bracketed controls against the real
   modules.  `pam_unix` uses the same Argon2id shadow database and strict
   nine-field parser as native `login`/`su`/`passwd`, handles
-  account/password expiry and a text `/var/log/lastlog`; `pam_nologin` checks
+  account/password expiry and a text `/var/log/lastlog`, and implements
+  `remember=N` reuse rejection through a root-only `opasswd`-shaped PHC
+  history file (the plaintext is never stored).  `pam_nologin` checks
   the target account, so a root greeter cannot bypass the maintenance lock.
   `pam_systemd` creates a real `org.freedesktop.login1` session over the
   native D-Bus broker and a kernel `SYS_SESSION`, publishes
@@ -196,17 +205,27 @@ Implemented and covered by `make test-auth` plus the existing Linux probes:
   environment to `ferrum-session`.  `pam_loginuid` publishes the immutable
   kernel Principal `audit_id` and appends a kernel audit record;
   `pam_securetty` restricts root to `/etc/securetty`; `pam_faillock` keeps a
-  bounded, persistent failure tally with `deny`/`unlock_time` lockout; and
-  `pam_pwquality` enforces length/class/credit/difok/dictionary policy before
-  any token write.  A real dynamically linked C client (`/bin/pamtest`)
+  bounded, persistent failure tally with `deny`/`unlock_time` (including
+  `unlock_time=never`, `root_unlock_time`, `dir=` and `admin_group=`) lockout,
+  and an expired lock resets the failure window instead of extending it;
+  `pam_pwquality` enforces length/class/credit/`difok` (multiset edit
+  distance)/`maxrepeat`/`maxclassrepeat`/`gecoscheck`/dictionary policy
+  before any token write; `pam_access` and `pam_time` read their real
+  `/etc/security` policy files (the former fail-closed, first match decides);
+  `pam_group` performs a real supplementary-group grant through native
+  `CRED_SET_GROUPS`; `pam_faildelay` sets a real `PAM_FAIL_DELAY` that
+  `pam_authenticate` honours after a failure; and `pam_mkhomedir` creates and
+  owns the account home directory with a bounded `/etc/skel` copy.
+  A real dynamically linked C client (`/bin/pamtest`)
   exercises the API, including a password change, failed-auth lockout,
   expired accounts, root-on-TTY policy, session registration visible through
   `loginctl`, and motd/mail/umask/keyring-marker effects.
-  `make test-pam-session` runs that client and the real DM on BIOS and UEFI.
+  `make test-pam-session` runs that client and the real DM on BIOS and UEFI;
+  `make test-pam-maturity` covers the module-policy surfaces above.
   There is no `dlopen`: the module set is fixed and loaded by the native
   dynamic loader, not discovered by name at runtime.  The parser/loader does
   not implement Linux PAM's `.so`/`pam_sm_*` module ABI, `pam_exec`,
-  SELinux/`pam_mkhomedir`, allocating `pam_getenvlist`, or the variadic
+  SELinux or the variadic
   `pam_prompt`/conversation `free(3)` contract.
 - **Native D-Bus policy M1** (`dbusd --system|--session`): the broker derives
   caller uid/gid from `SO_PEERCRED` and supplementary groups from the live
@@ -246,8 +265,9 @@ Implemented and covered by `make test-auth` plus the existing Linux probes:
   node and select virgl.  The greeter and session clients are separate
   unprivileged clients, but this is not GDM's per-session compositor
   isolation.
-  `pam_limits` parses `limits.conf` and publishes `PAM_LIMITS_*` in the PAM
-  environment; the native ABI has no `setrlimit`, so it reports
+  `pam_limits` parses `limits.conf` (and `limits.d/*.conf` in lexical order)
+  and publishes `PAM_LIMITS_*` in the PAM environment; the native ABI has no
+  `setrlimit`, so it reports
   `PAM_LIMITS_ENFORCE=0` rather than claiming enforcement.  The greeter has
   no lock screen, VT switching, remote login, concurrent multi-user
   sessions, or compositor peer-credential sandbox.
@@ -289,9 +309,20 @@ Implemented and covered by `make test-auth` plus the existing Linux probes:
   image has no `/run` tmpfs.  The kernel login identity is immutable, so
   `pam_loginuid` publishes/audits it rather than writing a Linux
   `/proc/self/loginuid`.  `pam_faillock` uses a bounded FerrumOS text record,
-  not the Linux tally binary format.  `pam_pwquality` is not
-  libcrack/libpwquality.  `pam_limits` still publishes `PAM_LIMITS_*` and
-  `PAM_LIMITS_ENFORCE=0`; the native scheduler has no per-task rlimits.
+  not the Linux tally binary format.  `pam_pwquality` implements the
+  libpwquality rule set but is not libcrack/libpwquality binary ABI and does
+  not ship cracklib's dictionary.  `pam_access` and `pam_time` implement the
+  documented Linux-PAM grammar, but netgroup lookups (`(host,user,domain)`)
+  are not supported — a netgroup token matches nothing.  `pam_group` grants
+  only when the caller is already privileged (`uid 0`), because the kernel's
+  `CRED_SET_GROUPS` rejects a non-root group change; an unprivileged session
+  worker gets `PAM_IGNORE` instead of a fabricated group list.  `pam_limits`
+  still publishes `PAM_LIMITS_*` and `PAM_LIMITS_ENFORCE=0`; the native
+  scheduler has no per-task rlimits.  `pam_mkhomedir` copies one level of
+  `/etc/skel` (16 files, 64 KiB each), not a recursive tree, and `pam_mail`
+  understands mbox plus a bounded Maildir `new/` check, not the full Maildir
+  index.  `pam_systemd` is a native logind/kernel-session implementation, not
+  systemd's setuid helper.
   `gdm-password`/`sddm`/`polkit-1` are PAM policy fixtures, not GDM, SDDM or
   PolicyKit binaries.  A PAM conversation function must keep response
   storage alive until `pam_end`.

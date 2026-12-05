@@ -140,6 +140,9 @@ AUTH_ETC_FILES := $(AUTH_ETC)/etc/passwd $(AUTH_ETC)/etc/group \
                   $(AUTH_ETC)/etc/pam.d/pamaccess $(AUTH_ETC)/etc/pam.d/pamtime \
                   $(AUTH_ETC)/etc/pam.d/pamgroup $(AUTH_ETC)/etc/pam.d/pamhomedir \
                   $(AUTH_ETC)/etc/pam.d/pamdelay $(AUTH_ETC)/etc/pam.d/pamknown \
+                  $(AUTH_ETC)/etc/pam.d/pamjump $(AUTH_ETC)/etc/pam.d/pamjumpbad \
+                  $(AUTH_ETC)/etc/pam.d/pamsubstack \
+                  $(AUTH_ETC)/etc/pam.d/pamhist \
                   $(AUTH_ETC)/var/mail/ferrum $(AUTH_ETC)/var/log/lastlog
 
 # Use KVM only when the device node is actually usable.  `-cpu host` is
@@ -430,6 +433,10 @@ $(FFS2_IMG): tools/mkffs2.py $(FFS2_TOOLS_STAMP) $(JS_ELF) \
 	    --put-mode $(AUTH_ETC)/etc/pam.d/pamhomedir /etc/pam.d/pamhomedir 0644 \
 	    --put-mode $(AUTH_ETC)/etc/pam.d/pamdelay /etc/pam.d/pamdelay 0644 \
 	    --put-mode $(AUTH_ETC)/etc/pam.d/pamknown /etc/pam.d/pamknown 0644 \
+	    --put-mode $(AUTH_ETC)/etc/pam.d/pamjump /etc/pam.d/pamjump 0644 \
+	    --put-mode $(AUTH_ETC)/etc/pam.d/pamjumpbad /etc/pam.d/pamjumpbad 0644 \
+	    --put-mode $(AUTH_ETC)/etc/pam.d/pamsubstack /etc/pam.d/pamsubstack 0644 \
+	    --put-mode $(AUTH_ETC)/etc/pam.d/pamhist /etc/pam.d/pamhist 0644 \
 	    --put-mode $(AUTH_ETC)/etc/security/access.conf /etc/security/access.conf 0644 \
 	    --put-mode $(AUTH_ETC)/etc/security/time.conf /etc/security/time.conf 0644 \
 	    --put-mode $(AUTH_ETC)/etc/security/group.conf /etc/security/group.conf 0644 \

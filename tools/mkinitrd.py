@@ -753,6 +753,16 @@ def print_table(entries: list[EntryInfo], blob: bytes) -> None:
 
 
 def write_image(path: str, blob: bytes) -> None:
+    # An unchanged image must keep its old mtime: `build/kernel.bin` depends on
+    # the initrd (it is embedded), so rewriting identical bytes on every make
+    # would force a full kernel relink each time.  Comparing first makes the
+    # build idempotent.
+    try:
+        with open(path, "rb") as fh:
+            if fh.read() == blob:
+                return
+    except OSError:
+        pass
     parent = os.path.dirname(os.path.abspath(path))
     if parent:
         os.makedirs(parent, exist_ok=True)

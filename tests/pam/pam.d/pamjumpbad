@@ -1,0 +1,4 @@
+# pamjumpbad: a jump past the end of the group must be a configuration error,
+# not a silent success.  `success=9` on a two-entry stack is invalid.
+auth     [success=9 default=die] pam_permit.so
+auth     required   pam_deny.so
