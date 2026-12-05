@@ -165,6 +165,8 @@ def run_boot(disk: str, transcript: list[bytes]) -> list[str]:
             b"ALSA-MMAP-FILL ok=",
             b"ALSA-MMAP-REWINDABLE frames=",
             b"ALSA-MMAP-REWIND-OK frames=2048",
+            b"ALSA-MMAP-AVAIL after-rewind",
+            b"ALSA-MMAP-STATE before-rewrite=3",
             b"ALSA-MMAP-REWRITE-OK frames=2048",
             b"ALSA-MMAP-FORWARDABLE frames=",
             b"ALSA-MMAP-FORWARD-OK frames=2048",
@@ -174,6 +176,25 @@ def run_boot(disk: str, transcript: list[bytes]) -> list[str]:
                 failures.append(f"mmap: rewind run missing {marker.decode()}")
         if not re.search(rb"linux-dyn: pid \d+ exited \(0\)", out):
             failures.append("mmap: rewind probe did not exit 0")
+
+        # Period/buffer negotiation: every requested pair must come back as a
+        # whole-period buffer the kernel actually programmed, and a one-period
+        # write must drain at each size.
+        out = run("linux-dyn /disk/bin/mmap-probe hwparams",
+                  b"ALSA-MMAP-HWPARAMS-OK")
+        for marker in (
+            b"ALSA-MMAP-NEGOTIATED want=1024/8192",
+            b"ALSA-MMAP-NEGOTIATED want=2048/16384",
+            b"ALSA-MMAP-NEGOTIATED want=2048/32768",
+            b"ALSA-MMAP-NEGOTIATED want=4096/32768",
+            b"ALSA-MMAP-HWPARAMS-OK cases=4",
+        ):
+            if marker not in out:
+                failures.append(f"mmap: negotiation missing {marker.decode()}")
+        if out.count(b"ALSA-MMAP-NEGOTIATED-WRITE") != 4:
+            failures.append("mmap: negotiation did not write at every size")
+        if not re.search(rb"linux-dyn: pid \d+ exited \(0\)", out):
+            failures.append("mmap: hwparams probe did not exit 0")
 
         s.serial.send("shutdown")
         try:

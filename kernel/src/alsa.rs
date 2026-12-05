@@ -1539,13 +1539,10 @@ fn pcm_rewind(n: u64) -> i64 {
             return 0;
         }
         if p.mmap_armed {
+            // On the mmap path the client owns appl_ptr in the shared control
+            // page and has already moved it back before calling REWIND.
+            // Rewriting it here would apply the rewind twice.
             p.appl_ptr = p.appl_ptr.saturating_sub(done as u64);
-            if (*addr_of_mut!(MMAP_PAGES)).control_pa != 0 {
-                // The control page is the authority on the mmap path; publish
-                // the rewound pointer so the client's next commit starts there.
-                let c = mmap_control();
-                c.appl_ptr = p.appl_ptr;
-            }
         }
         done as i64
     }
@@ -1586,10 +1583,10 @@ fn pcm_forward(n: u64) -> i64 {
         if committed == 0 {
             return 0;
         }
-        p.appl_ptr = p.appl_ptr.saturating_add(committed);
-        if (*addr_of_mut!(MMAP_PAGES)).control_pa != 0 {
-            let c = mmap_control();
-            c.appl_ptr = p.appl_ptr;
+        if p.mmap_armed {
+            // The client already advanced appl_ptr in the shared control page
+            // before calling FORWARD; only mirror it, do not publish again.
+            p.appl_ptr = p.appl_ptr.saturating_add(committed);
         }
         if p.state == ST_PREPARED {
             p.state = ST_RUNNING;

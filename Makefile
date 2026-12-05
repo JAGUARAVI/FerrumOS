@@ -188,7 +188,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         sdk sdk-musl sdk-tcc sdk-rust test-sdk test-sdk-guest test-sdk-shipped test-sdk-cc test-sdk-rust-std test-sdk-full-runtime test-sdk-full test-farm kernel-remote \
         toolchain-image test-toolchain toolchain-pkg test-toolchain-pkg \
         test-toolchain-full \
-        bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-nativedyn test-nativefork test-wayland test-libwayland test-wayland-native test-wayland-tiling test-wayland-clipboard test-desktop test-gui-shell test-settings-gui test-audio test-audio-session test-x11 x11-artifacts test-de \
+        bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-nativedyn test-nativefork test-wayland test-libwayland test-wayland-native test-wayland-tiling test-wayland-clipboard test-desktop test-gui-shell test-settings-gui test-audio test-audio-alsa test-audio-mmap test-audio-session test-x11 x11-artifacts test-de \
         test-gnome-pkg test-webview test-gnome-gpu \
         test-gnome-nested-gpu test-x11-apps \
         test-blitz test-blitz-host test-blitz-guest test-blitz-uefi test-browser-native test-browser-native-abi \
@@ -2493,6 +2493,7 @@ help:
 	@echo "  make test-gl-clients  real Xwayland GLX glxinfo/glxgears + GTK3/4 GL (QMP)"
 	@echo "  make test-audio    Intel HDA mixer: 3 clients, ioctls + QEMU WAV capture"
 	@echo "  make test-audio-alsa  /dev/snd ALSA UAPI + real libasound + WAV volume check"
+	@echo "  make test-audio-mmap  ALSA mmap playback: snd_pcm_mmap_writei + REWIND/FORWARD"
 	@echo "  make test-audio-session  DM -> PAM/logind uid 1000, libpulse+libasound, WAV"
 	@echo "  make test-pulse    native PulseAudio server + real libpulse + WAV check"
 	@echo "  make test-dbus     native D-Bus M1 broker/CLI/service/selftest (BIOS/UEFI)"
