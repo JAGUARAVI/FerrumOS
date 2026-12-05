@@ -1,0 +1,747 @@
+{
+  "tag": "paired-abi2",
+  "pairs": [
+    {
+      "before": {
+        "NATIVE/getpid": {
+          "n": 20000,
+          "total": 2915118,
+          "cpo100": 14575
+        },
+        "NATIVE/gettid": {
+          "n": 20000,
+          "total": 382532202,
+          "cpo100": 1912661
+        },
+        "NATIVE/clock_gettime": {
+          "n": 20000,
+          "total": 565217780,
+          "cpo100": 2826088
+        },
+        "NATIVE/clock_vdso": {
+          "n": 20000,
+          "total": 2803062,
+          "cpo100": 14015
+        },
+        "NATIVE/uname": {
+          "n": 20000,
+          "total": 33769428,
+          "cpo100": 168847
+        },
+        "NATIVE/open_close": {
+          "n": 20000,
+          "total": 12826246324,
+          "cpo100": 64131231
+        },
+        "NATIVE/stat_path": {
+          "n": 20000,
+          "total": 7182615422,
+          "cpo100": 35913077
+        },
+        "NATIVE/fstat": {
+          "n": 20000,
+          "total": 422528624,
+          "cpo100": 2112643
+        },
+        "NATIVE/read1": {
+          "n": 4000,
+          "total": 13419102,
+          "cpo100": 335477
+        },
+        "NATIVE/write8": {
+          "n": 4000,
+          "total": 228129760,
+          "cpo100": 5703244
+        },
+        "NATIVE/dup_close": {
+          "n": 20000,
+          "total": 624914442,
+          "cpo100": 3124572
+        },
+        "NATIVE/manyfd_512x4": {
+          "n": 2048,
+          "total": 2134649546,
+          "cpo100": 104230934
+        },
+        "NATIVE/mmap4k": {
+          "n": 1000,
+          "total": 262665290,
+          "cpo100": 26266529
+        },
+        "NATIVE/pipe_pingpong": {
+          "n": 200,
+          "total": 349106400,
+          "cpo100": 174553200
+        },
+        "NATIVE/futex_wake": {
+          "n": 10000,
+          "total": 835822582,
+          "cpo100": 8358225
+        },
+        "NATIVE/ring_read_batch16": {
+          "n": 2560,
+          "total": 8055842,
+          "cpo100": 314681
+        }
+      },
+      "after": {
+        "NATIVE/getpid": {
+          "n": 20000,
+          "total": 512230,
+          "cpo100": 2561
+        },
+        "NATIVE/gettid": {
+          "n": 20000,
+          "total": 758224,
+          "cpo100": 3791
+        },
+        "NATIVE/clock_gettime": {
+          "n": 20000,
+          "total": 228364648,
+          "cpo100": 1141823
+        },
+        "NATIVE/clock_vdso": {
+          "n": 20000,
+          "total": 5719524,
+          "cpo100": 28597
+        },
+        "NATIVE/uname": {
+          "n": 20000,
+          "total": 161283798,
+          "cpo100": 806418
+        },
+        "NATIVE/open_close": {
+          "n": 20000,
+          "total": 10173259894,
+          "cpo100": 50866299
+        },
+        "NATIVE/stat_path": {
+          "n": 20000,
+          "total": 8606586786,
+          "cpo100": 43032933
+        },
+        "NATIVE/fstat": {
+          "n": 20000,
+          "total": 237589736,
+          "cpo100": 1187948
+        },
+        "NATIVE/read1": {
+          "n": 4000,
+          "total": 21860784,
+          "cpo100": 546519
+        },
+        "NATIVE/write8": {
+          "n": 4000,
+          "total": 203060324,
+          "cpo100": 5076508
+        },
+        "NATIVE/dup_close": {
+          "n": 20000,
+          "total": 250878032,
+          "cpo100": 1254390
+        },
+        "NATIVE/manyfd_512x4": {
+          "n": 2048,
+          "total": 794321008,
+          "cpo100": 38785205
+        },
+        "NATIVE/mmap4k": {
+          "n": 1000,
+          "total": 778771182,
+          "cpo100": 77877118
+        },
+        "NATIVE/pipe_pingpong": {
+          "n": 200,
+          "total": 31949424,
+          "cpo100": 15974712
+        },
+        "NATIVE/futex_wake": {
+          "n": 10000,
+          "total": 141782878,
+          "cpo100": 1417828
+        },
+        "NATIVE/ring_read_batch16": {
+          "n": 2560,
+          "total": 9497044,
+          "cpo100": 370978
+        }
+      }
+    },
+    {
+      "after": {
+        "NATIVE/getpid": {
+          "n": 20000,
+          "total": 10281022,
+          "cpo100": 51405
+        },
+        "NATIVE/gettid": {
+          "n": 20000,
+          "total": 741972,
+          "cpo100": 3709
+        },
+        "NATIVE/clock_gettime": {
+          "n": 20000,
+          "total": 1747512540,
+          "cpo100": 8737562
+        },
+        "NATIVE/clock_vdso": {
+          "n": 20000,
+          "total": 4779656,
+          "cpo100": 23898
+        },
+        "NATIVE/uname": {
+          "n": 20000,
+          "total": 634615078,
+          "cpo100": 3173075
+        },
+        "NATIVE/open_close": {
+          "n": 20000,
+          "total": 7600929234,
+          "cpo100": 38004646
+        },
+        "NATIVE/stat_path": {
+          "n": 20000,
+          "total": 6806230000,
+          "cpo100": 34031150
+        },
+        "NATIVE/fstat": {
+          "n": 20000,
+          "total": 399608250,
+          "cpo100": 1998041
+        },
+        "NATIVE/read1": {
+          "n": 4000,
+          "total": 772061084,
+          "cpo100": 19301527
+        },
+        "NATIVE/write8": {
+          "n": 4000,
+          "total": 363107472,
+          "cpo100": 9077686
+        },
+        "NATIVE/dup_close": {
+          "n": 20000,
+          "total": 848059986,
+          "cpo100": 4240299
+        },
+        "NATIVE/manyfd_512x4": {
+          "n": 2048,
+          "total": 589912988,
+          "cpo100": 28804345
+        },
+        "NATIVE/mmap4k": {
+          "n": 1000,
+          "total": 209708122,
+          "cpo100": 20970812
+        },
+        "NATIVE/pipe_pingpong": {
+          "n": 200,
+          "total": 159906438,
+          "cpo100": 79953219
+        },
+        "NATIVE/futex_wake": {
+          "n": 10000,
+          "total": 27744948,
+          "cpo100": 277449
+        },
+        "NATIVE/ring_read_batch16": {
+          "n": 2560,
+          "total": 6990040,
+          "cpo100": 273048
+        }
+      },
+      "before": {
+        "NATIVE/getpid": {
+          "n": 20000,
+          "total": 980242,
+          "cpo100": 4901
+        },
+        "NATIVE/gettid": {
+          "n": 20000,
+          "total": 169372992,
+          "cpo100": 846864
+        },
+        "NATIVE/clock_gettime": {
+          "n": 20000,
+          "total": 389953612,
+          "cpo100": 1949768
+        },
+        "NATIVE/clock_vdso": {
+          "n": 20000,
+          "total": 5766920,
+          "cpo100": 28834
+        },
+        "NATIVE/uname": {
+          "n": 20000,
+          "total": 197403134,
+          "cpo100": 987015
+        },
+        "NATIVE/open_close": {
+          "n": 20000,
+          "total": 11828454456,
+          "cpo100": 59142272
+        },
+        "NATIVE/stat_path": {
+          "n": 20000,
+          "total": 9153230862,
+          "cpo100": 45766154
+        },
+        "NATIVE/fstat": {
+          "n": 20000,
+          "total": 1959737948,
+          "cpo100": 9798689
+        },
+        "NATIVE/read1": {
+          "n": 4000,
+          "total": 23025128,
+          "cpo100": 575628
+        },
+        "NATIVE/write8": {
+          "n": 4000,
+          "total": 46169994,
+          "cpo100": 1154249
+        },
+        "NATIVE/dup_close": {
+          "n": 20000,
+          "total": 470806438,
+          "cpo100": 2354032
+        },
+        "NATIVE/manyfd_512x4": {
+          "n": 2048,
+          "total": 1940020758,
+          "cpo100": 94727576
+        },
+        "NATIVE/mmap4k": {
+          "n": 1000,
+          "total": 176411488,
+          "cpo100": 17641148
+        },
+        "NATIVE/pipe_pingpong": {
+          "n": 200,
+          "total": 28546192,
+          "cpo100": 14273096
+        },
+        "NATIVE/futex_wake": {
+          "n": 10000,
+          "total": 1939538726,
+          "cpo100": 19395387
+        },
+        "NATIVE/ring_read_batch16": {
+          "n": 2560,
+          "total": 3778252,
+          "cpo100": 147587
+        }
+      }
+    },
+    {
+      "before": {
+        "NATIVE/getpid": {
+          "n": 20000,
+          "total": 8543860,
+          "cpo100": 42719
+        },
+        "NATIVE/gettid": {
+          "n": 20000,
+          "total": 195748648,
+          "cpo100": 978743
+        },
+        "NATIVE/clock_gettime": {
+          "n": 20000,
+          "total": 1337664366,
+          "cpo100": 6688321
+        },
+        "NATIVE/clock_vdso": {
+          "n": 20000,
+          "total": 8029008,
+          "cpo100": 40145
+        },
+        "NATIVE/uname": {
+          "n": 20000,
+          "total": 611629744,
+          "cpo100": 3058148
+        },
+        "NATIVE/open_close": {
+          "n": 20000,
+          "total": 13630270420,
+          "cpo100": 68151352
+        },
+        "NATIVE/stat_path": {
+          "n": 20000,
+          "total": 7810307200,
+          "cpo100": 39051536
+        },
+        "NATIVE/fstat": {
+          "n": 20000,
+          "total": 592201554,
+          "cpo100": 2961007
+        },
+        "NATIVE/read1": {
+          "n": 4000,
+          "total": 205766808,
+          "cpo100": 5144170
+        },
+        "NATIVE/write8": {
+          "n": 4000,
+          "total": 798417744,
+          "cpo100": 19960443
+        },
+        "NATIVE/dup_close": {
+          "n": 20000,
+          "total": 189122222,
+          "cpo100": 945611
+        },
+        "NATIVE/manyfd_512x4": {
+          "n": 2048,
+          "total": 882509832,
+          "cpo100": 43091300
+        },
+        "NATIVE/mmap4k": {
+          "n": 1000,
+          "total": 54930064,
+          "cpo100": 5493006
+        },
+        "NATIVE/pipe_pingpong": {
+          "n": 200,
+          "total": 323873254,
+          "cpo100": 161936627
+        },
+        "NATIVE/futex_wake": {
+          "n": 10000,
+          "total": 1600527700,
+          "cpo100": 16005277
+        },
+        "NATIVE/ring_read_batch16": {
+          "n": 2560,
+          "total": 3610304,
+          "cpo100": 141027
+        }
+      },
+      "after": {
+        "NATIVE/getpid": {
+          "n": 20000,
+          "total": 567620,
+          "cpo100": 2838
+        },
+        "NATIVE/gettid": {
+          "n": 20000,
+          "total": 750350,
+          "cpo100": 3751
+        },
+        "NATIVE/clock_gettime": {
+          "n": 20000,
+          "total": 237809650,
+          "cpo100": 1189048
+        },
+        "NATIVE/clock_vdso": {
+          "n": 20000,
+          "total": 8062466,
+          "cpo100": 40312
+        },
+        "NATIVE/uname": {
+          "n": 20000,
+          "total": 603678516,
+          "cpo100": 3018392
+        },
+        "NATIVE/open_close": {
+          "n": 20000,
+          "total": 7598044070,
+          "cpo100": 37990220
+        },
+        "NATIVE/stat_path": {
+          "n": 20000,
+          "total": 5951775848,
+          "cpo100": 29758879
+        },
+        "NATIVE/fstat": {
+          "n": 20000,
+          "total": 218185594,
+          "cpo100": 1090927
+        },
+        "NATIVE/read1": {
+          "n": 4000,
+          "total": 22133688,
+          "cpo100": 553342
+        },
+        "NATIVE/write8": {
+          "n": 4000,
+          "total": 182428960,
+          "cpo100": 4560724
+        },
+        "NATIVE/dup_close": {
+          "n": 20000,
+          "total": 420505368,
+          "cpo100": 2102526
+        },
+        "NATIVE/manyfd_512x4": {
+          "n": 2048,
+          "total": 544565660,
+          "cpo100": 26590120
+        },
+        "NATIVE/mmap4k": {
+          "n": 1000,
+          "total": 219942480,
+          "cpo100": 21994248
+        },
+        "NATIVE/pipe_pingpong": {
+          "n": 200,
+          "total": 28611368,
+          "cpo100": 14305684
+        },
+        "NATIVE/futex_wake": {
+          "n": 10000,
+          "total": 143327112,
+          "cpo100": 1433271
+        },
+        "NATIVE/ring_read_batch16": {
+          "n": 2560,
+          "total": 8162430,
+          "cpo100": 318844
+        }
+      }
+    }
+  ],
+  "medians": {
+    "clock_gettime": {
+      "before": [
+        28260.889,
+        19497.6806,
+        66883.2183
+      ],
+      "after": [
+        11418.2324,
+        87375.627,
+        11890.4825
+      ],
+      "before_median": 28260.889,
+      "after_median": 11890.4825
+    },
+    "clock_vdso": {
+      "before": [
+        140.1531,
+        288.346,
+        401.4504
+      ],
+      "after": [
+        285.9762,
+        238.9828,
+        403.1233
+      ],
+      "before_median": 288.346,
+      "after_median": 285.9762
+    },
+    "dup_close": {
+      "before": [
+        31245.7221,
+        23540.3219,
+        9456.1111
+      ],
+      "after": [
+        12543.9016,
+        42402.9993,
+        21025.2684
+      ],
+      "before_median": 23540.3219,
+      "after_median": 21025.2684
+    },
+    "fstat": {
+      "before": [
+        21126.4312,
+        97986.8974,
+        29610.0777
+      ],
+      "after": [
+        11879.4868,
+        19980.4125,
+        10909.2797
+      ],
+      "before_median": 29610.0777,
+      "after_median": 11879.4868
+    },
+    "futex_wake": {
+      "before": [
+        83582.2582,
+        193953.8726,
+        160052.77
+      ],
+      "after": [
+        14178.2878,
+        2774.4948,
+        14332.7112
+      ],
+      "before_median": 160052.77,
+      "after_median": 14178.2878
+    },
+    "getpid": {
+      "before": [
+        145.7559,
+        49.0121,
+        427.193
+      ],
+      "after": [
+        25.6115,
+        514.0511,
+        28.381
+      ],
+      "before_median": 145.7559,
+      "after_median": 28.381
+    },
+    "gettid": {
+      "before": [
+        19126.6101,
+        8468.6496,
+        9787.4324
+      ],
+      "after": [
+        37.9112,
+        37.0986,
+        37.5175
+      ],
+      "before_median": 9787.4324,
+      "after_median": 37.5175
+    },
+    "manyfd_512x4": {
+      "before": [
+        1042309.3486328125,
+        947275.7607421875,
+        430913.00390625
+      ],
+      "after": [
+        387852.0546875,
+        288043.451171875,
+        265901.201171875
+      ],
+      "before_median": 947275.7607421875,
+      "after_median": 288043.451171875
+    },
+    "mmap4k": {
+      "before": [
+        262665.29,
+        176411.488,
+        54930.064
+      ],
+      "after": [
+        778771.182,
+        209708.122,
+        219942.48
+      ],
+      "before_median": 176411.488,
+      "after_median": 219942.48
+    },
+    "open_close": {
+      "before": [
+        641312.3162,
+        591422.7228,
+        681513.521
+      ],
+      "after": [
+        508662.9947,
+        380046.4617,
+        379902.2035
+      ],
+      "before_median": 641312.3162,
+      "after_median": 380046.4617
+    },
+    "pipe_pingpong": {
+      "before": [
+        1745532.0,
+        142730.96,
+        1619366.27
+      ],
+      "after": [
+        159747.12,
+        799532.19,
+        143056.84
+      ],
+      "before_median": 1619366.27,
+      "after_median": 159747.12
+    },
+    "read1": {
+      "before": [
+        3354.7755,
+        5756.282,
+        51441.702
+      ],
+      "after": [
+        5465.196,
+        193015.271,
+        5533.422
+      ],
+      "before_median": 5756.282,
+      "after_median": 5533.422
+    },
+    "ring_read_batch16": {
+      "before": [
+        3146.81328125,
+        1475.8796875,
+        1410.275
+      ],
+      "after": [
+        3709.7828125,
+        2730.484375,
+        3188.44921875
+      ],
+      "before_median": 1475.8796875,
+      "after_median": 3188.44921875
+    },
+    "stat_path": {
+      "before": [
+        359130.7711,
+        457661.5431,
+        390515.36
+      ],
+      "after": [
+        430329.3393,
+        340311.5,
+        297588.7924
+      ],
+      "before_median": 390515.36,
+      "after_median": 340311.5
+    },
+    "uname": {
+      "before": [
+        1688.4714,
+        9870.1567,
+        30581.4872
+      ],
+      "after": [
+        8064.1899,
+        31730.7539,
+        30183.9258
+      ],
+      "before_median": 9870.1567,
+      "after_median": 30183.9258
+    },
+    "write8": {
+      "before": [
+        57032.44,
+        11542.4985,
+        199604.436
+      ],
+      "after": [
+        50765.081,
+        90776.868,
+        45607.24
+      ],
+      "before_median": 57032.44,
+      "after_median": 50765.081
+    }
+  },
+  "ratios": {
+    "clock_gettime": 2.376765534956214,
+    "clock_vdso": 1.0082867035788292,
+    "dup_close": 1.1196205181380703,
+    "fstat": 2.4925384571326767,
+    "futex_wake": 11.28858239145068,
+    "getpid": 5.135685846164687,
+    "gettid": 260.87645498767245,
+    "manyfd_512x4": 3.2886557805369088,
+    "mmap4k": 0.802080107489922,
+    "open_close": 1.6874576685474771,
+    "pipe_pingpong": 10.137060812113546,
+    "read1": 1.040275258239838,
+    "ring_read_batch16": 0.462883234526973,
+    "stat_path": 1.1475232544301324,
+    "uname": 0.32700042948025004,
+    "write8": 1.1234580715039144
+  }
+}

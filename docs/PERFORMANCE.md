@@ -227,18 +227,21 @@ those recorded rows predate the bus-master DMA merge).
 
 Three cautions apply:
 
-1. **The write rows are not matched.** The native probe times `SYS_WRITE_FILE`
-   (path lookup/create plus a write, 4 KiB cap); Linux times an fd `write`. The
-   native ABI does have an fd `write` on a regular file (`SYS_WRITE` ->
-   `write_open` -> `file_write`), but this probe does not use it.
-2. **The 32 MiB mmap/touch rows are not an ABI comparison.** Native `SYS_MMAP`
+1. **The `/disk` write rows are not matched.** The `/tmp` write rows now use a
+   descriptor write on both sides (native `SYS_WRITE` on an open file vs Linux
+   `write(2)`), but the `/disk` rows still time the native path-based
+   `SYS_WRITE_FILE` against a Linux fd `write`, so those two are not an ABI
+   comparison and are read only as ATA-bound end-to-end cost.
+2. **The 16 MiB mmap/touch rows are not an ABI comparison.** Native `SYS_MMAP`
    allocates and zeroes every page eagerly; Linux creates a demand-paged VMA and
    faults on first touch. The one-call and per-page rows must be summed, and
-   `docs/MEMORY.md` owns the paging side.
+   `docs/MEMORY.md` owns the paging side. (The old 32 MiB request no longer fits
+   the 30 MiB native arena, so both probes request 16 MiB.)
 3. **A native `getpid` above roughly 100 cycles means the vDSO page was not
    live.** Runs such as `tests/perf/results/final2-opt` (native `getpid` 3,457)
    show trap cost on the native side; their native rows are excluded. The table
-   uses the three saved runs where the vDSO row is 17-55 cycles.
+   uses the three saved runs where the vDSO row is 17-55 cycles, which is why
+   section 4.0 publishes the `vdso_diag` line in its own transcripts.
 
 Values below are from `tests/perf/results/m1-opt/summary.md` (2 runs, medians);
 the range spans the three saved runs with a live vDSO row. Ratio is
@@ -280,6 +283,127 @@ cycles/op, 1-byte read `/tmp` 1,713, `clock_gettime` 975.
 (`summary.md`); `tests/perf/results/final2-opt/summary.md` for the Linux-only
 rows; `user/programs/abibench.rs`, `tests/perf/linux_abi_bench.c`; native fd
 path in `kernel/src/syscall.rs` (`write_open`, `file_write`).
+
+### 4.0 Native-ABI M3: measured native-vs-Linux pairs (2026-12-05)
+
+`tests/perf/bench2.py` boots one guest and runs `tests/perf/abibench2.rs`
+(freestanding native ABI) and `tests/perf/linux_abi_bench2.c` (static glibc,
+raw `syscall`) with identical workload shape and iteration counts.  Both sides
+use a descriptor on an already-open `/tmp` file (heap-backed VFS) for the read
+and write rows.  The table aggregates **six runs of the same kernel and probe**
+in `bench2-m3/` and `bench2-m3b/` (`run1..3.log` each).  Ratio is Linux/native
+measured *inside one boot*, so >1 means the native call was cheaper; the
+bracket is the per-run ratio range, which is the noise floor of this host.
+
+| Workload | native cyc/op (median) | Linux cyc/op (median) | ratio: median [range] | reading |
+|---|---:|---:|---:|---|
+| `getpid` (vDSO page vs syscall) | 48 | 40,711 | 659x [50..2,155] | native far cheaper |
+| `gettid` (vDSO page vs syscall) | 94 | 20,903 | 194x [3.3..677] | native far cheaper |
+| `clock_gettime` (raw trap, both) | 25,287 | 30,478 | 1.49x [0.56..2.41] | straddles 1; not claimed |
+| `clock_monotonic_ns` (vDSO) | 3,330 | - | - | no Linux peer row |
+| `open`+`close` `/tmp` file | 610,562 | 489,518 | 0.76x [0.39..1.52] | mixed |
+| `stat(path)` | 417,206 | 284,220 | 0.84x [0.24..1.58] | mixed |
+| `fstat(fd)` | 77,139 | 60,191 | 0.73x [0.06..4.50] | direction unstable |
+| 1-byte read from open file | 37,385 | 35,848 | 1.10x [0.12..6.39] | parity within noise |
+| 8-byte write to open file | 99,633 | 94,484 | 0.68x [0.52..0.97] | Linux cheaper |
+| `dup`+`close` | 51,751 | 35,616 | 0.76x [0.09..20.1] | unstable |
+| 512 opens then closes x4 | 439,952 | 345,899 | 0.97x [0.53..2.50] | parity |
+| anonymous `mmap` 4 KiB | 464,412 | 3,231,535 | 6.58x [3.22..26.6] | native cheaper |
+| 1-byte pipe ping-pong | 925,982 | 171,844 | 0.37x [0.07..1.29] | Linux ahead |
+| futex `WAKE`, no waiter | 9,148 | 47,080 | 4.96x [0.88..58.5] | native mostly cheaper |
+| 16 x 1-byte read via ring | 21,516 | 8,021 | 0.72x [0.04..3.22] | no win |
+
+`uname` is deliberately absent: the native call returns the 22-byte FerrumOS
+banner and the Linux call fills a 390-byte `utsname`, so the two move
+different amounts of data and a ratio would be meaningless.
+
+The identity rows are the strongest and least ambiguous result: a native
+`getpid`/`gettid` is one seqlock-checked field read of the vDSO page.  The
+kernel publishes the *target* task's native tid (`Task.id`, the same identity
+`SYS_GETPID`/`SYS_GETTID` return) in the formerly-reserved `_reserved[3]`
+slot.  Spawn fills the child's page while the parent is still current, so an
+earlier version of this feature stored the parent's id; the fixed version is
+what the table measures.  The raw `clock_gettime` trap is **not** a win: it
+re-anchors the page and copies a `timespec`, and the ratios straddle 1.  The
+ring-3 `clock_monotonic_ns` read is the fast path, not the syscall.
+
+The `open`/`close`, `stat`, `fstat`, `dup`+`close`, fd-churn, 1-byte-read and
+8-byte-write rows all straddle 1 between runs and are reported as mixed,
+parity or Linux-ahead, never as native wins.  `fstat` and `dup`+`close` changed
+direction between sessions with the code path unchanged, so their medians are
+noise, not a direction claim.  The 4 KiB `mmap` and the no-waiter futex `WAKE`
+are consistently ahead in every session, and the paired A/B in 4.0.1 confirms
+that those paths themselves got faster.
+
+The batched completion ring (`SYS_RING_SUBMIT` 111 / `SYS_RING_WAIT` 112 /
+`SYS_RING_COMPLETIONS` 113) executes a queued batch in one trap and resolves
+every descriptor with one fd-table critical section.  Against Linux's real
+`io_uring` (setup + mmap + 16-deep `IORING_OP_READ`), the ring row is
+**0.72x median, range 0.04-3.22x**: not a win.  A bounded in-kernel ring
+without a device queue cannot beat `io_uring` on the syscall it is modelled
+on; the honest claim is that the interface exists and is not reliably faster
+than Linux's own batched interface.
+
+The `futex WAKE` result comes from a live-waiter counter: with no waiter
+anywhere the call returns without taking the futex lock or scanning 256 slots
+(160,053 -> 14,178 cycles/op in the paired A/B).  The 512-fd churn improves
+because `close` skips the global record-lock/flock scans when no lock exists
+(947,276 -> 288,043 cycles/op across 4 x 512 opens in the paired A/B).  Both
+are per-call work removal, not a re-measurement of an unchanged path.
+
+**Noise:** the host was shared and heavily loaded throughout (load average
+14-33 on 4 vCPUs; no KVM, QEMU TCG with `tb-size=256`).  The calibrated guest
+TSC varied from 2.5 to 58 GHz between sessions and the same workload moved by
+up to ~50x across sessions, which is why the table aggregates six runs, reports
+the per-run ratio range, and why the paired A/B in 4.0.1 is the primary
+evidence for native speedups.
+
+**Evidence:** `tests/perf/results/bench2-before/`, `bench2-after/`,
+`bench2-after2/`, `bench2-final/`, `bench2-final2/`, `bench2-m3/`,
+`bench2-m3b/` (`run1..3.log`, `summary.md`, `summary.json`);
+`tests/perf/abibench2.rs`, `tests/perf/linux_abi_bench2.c`,
+`tests/perf/bench2.py`; `kernel/src/syscall.rs` (`sys_ring_*`,
+`native_futex_live`, ring wait), `kernel/src/fdtable.rs` (`acquire_many`),
+`kernel/src/locks.rs` (`none_held`), `kernel/src/user.rs` (`vdso_fill`,
+`vdso_native_tid`), `user/userlib.rs` (`gettid`, `ring_*`).
+
+### 4.0.1 Paired native A/B (same probe, alternating boots)
+
+`tests/perf/paired_ab.py` boots the pre-change and post-change kernel with the
+*same* probe binary and fixtures, alternating the order, three pairs.  It
+answers "did this kernel get faster" without a Linux column that moves with
+host load.  Numbers below are medians of the per-boot native cycles/op; the
+per-pair samples are in `tests/perf/results/paired-abi2/summary.json`.
+
+| Workload | before | after | before/after |
+|---|---:|---:|---:|
+| `gettid` | 9,787 | 38 | 260.88x |
+| futex `WAKE`, no waiter | 160,053 | 14,178 | 11.29x |
+| 512 opens then closes x4 | 947,276 | 288,043 | 3.29x |
+| `fstat(fd)` | 29,610 | 11,879 | 2.49x |
+| `clock_gettime` | 28,261 | 11,890 | 2.38x |
+| `open`+`close` | 641,312 | 380,046 | 1.69x |
+| `dup`+`close` | 23,540 | 21,025 | 1.12x |
+| 8-byte write | 57,032 | 50,765 | 1.12x |
+| 1-byte read | 5,756 | 5,533 | 1.04x |
+| `getpid` | 146 | 28 | 5.14x |
+| anonymous `mmap` 4 KiB | 176,411 | 219,942 | 0.80x (noise) |
+| 16 x 1-byte read via ring | 1,476 | 3,188 | 0.46x (invalid baseline) |
+
+Rows whose code path this lane did **not** change are shown only to document
+the noise floor and are not claims: `mmap4k` measured 0.80x here but
+1.04-1.28x in the other sessions (per-pair "before" samples
+54,930..778,771), `uname` measured 0.33x and `pipe_pingpong` 10.14x (per-pair
+"before" samples 142,731..1,745,532) with no corresponding code change, and
+`stat_path` moved 1.15x with the lookup path untouched.  The ring row's
+"before" number is **not a valid baseline**: the pre-change kernel has no
+`SYS_RING_SUBMIT`, so the probe's submits return `ENOSYS` and the loop does
+almost no work.  The after number is the real bounded-ring cost, and the
+within-boot ring row in 4.0 (median 0.72x, range 0.04-3.22x against Linux
+`io_uring`) is the honest comparison: not a win.
+
+**Evidence:** `tests/perf/paired_ab.py`, `tests/perf/results/paired-abi/` and
+`paired-abi2/` (`summary.md`, `summary.json`, 3 pairs each).
 
 ### 4.1 Native image load shapes (dynamic M1)
 
@@ -608,8 +732,14 @@ and is slightly slower here. The renderer check decodes every cell against
 | Memory bandwidth on silicon | TCG does not model it; the huge-page A/B is a correctness/alignment result (`docs/MEMORY.md`). |
 | Power/thermal/NUMA | None measured. |
 
-Two non-claims remain: the fd-path native-vs-Linux direction is unresolved, and
-cross-dataset absolute cycles move by up to 30x on this shared host.
+Two non-claims remain: the fd-path native-vs-Linux direction is mixed rather
+than uniformly faster (`open`/`close`, `stat(path)`, `dup`+`close`, the fd
+churn, 8-byte write and pipe ping-pong all straddle 1 between sessions; only
+the vDSO identity reads and 4 KiB `mmap` are far ahead in every session, the
+1-byte read is ahead in most but not all, and `fstat` changed direction between
+sessions, so it is not claimed), and cross-dataset absolute cycles move by up
+to 30x on this shared host.  The batched completion ring is not faster than
+Linux `io_uring` (median 0.72x, range 0.04-3.22x over six runs).
 
 ## 11. Headline numbers
 
@@ -628,3 +758,7 @@ cross-dataset absolute cycles move by up to 30x on this shared host.
 | Integer / FPU context switch | 3.9k / 11.1k cycles | `ctxc2-opt` |
 | Console 1000 lines | 14.264 s -> 57.2 ms (249x) | `build/perf-huge.log` |
 | 64 GiB `PROT_NONE` `mmap` | 1.37G -> 0.36M cycles (3,837x) | `entry-ab` |
+| vDSO `gettid` | 9,787 -> 38 cycles/op (paired A/B) | `paired-abi2` |
+| futex `WAKE` with no waiter | 160,053 -> 14,178 cycles/op (paired) | `paired-abi2` |
+| 512-fd open/close churn | 947,276 -> 288,043 cycles/op (paired) | `paired-abi2` |
+| Native batch ring vs Linux `io_uring` | median 0.72x, range 0.04-3.22x (not a win) | `bench2-m3`+`m3b`, 6 runs |

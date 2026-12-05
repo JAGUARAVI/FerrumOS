@@ -1,0 +1,255 @@
+{
+  "tag": "final2",
+  "tsc_hz": 52633000000,
+  "runs": 3,
+  "stats": {
+    "LINUX/clock_gettime_linuxonly": {
+      "median_cycles_per_op": 21484.5342,
+      "min_cycles_per_op": 18233.5364,
+      "max_cycles_per_op": 40157.6774,
+      "median_ns_per_op": 1222.4559330289192,
+      "runs": 3
+    },
+    "LINUX/futex_eagain_linuxonly": {
+      "median_cycles_per_op": 20750.1288,
+      "min_cycles_per_op": 2723.0212,
+      "max_cycles_per_op": 38591.72,
+      "median_ns_per_op": 631.6629771689497,
+      "runs": 3
+    },
+    "LINUX/futex_wake_linuxonly": {
+      "median_cycles_per_op": 40654.9148,
+      "min_cycles_per_op": 23556.3454,
+      "max_cycles_per_op": 60353.0108,
+      "median_ns_per_op": 1837.2301613394216,
+      "runs": 3
+    },
+    "LINUX/getpid": {
+      "median_cycles_per_op": 26129.80858,
+      "min_cycles_per_op": 19822.73778,
+      "max_cycles_per_op": 45742.86918,
+      "median_ns_per_op": 869.0910489616781,
+      "runs": 3
+    },
+    "LINUX/getppid": {
+      "median_cycles_per_op": 51941.36758,
+      "min_cycles_per_op": 37772.30636,
+      "max_cycles_per_op": 60379.3064,
+      "median_ns_per_op": 1149.8418983257232,
+      "runs": 3
+    },
+    "LINUX/mmap32": {
+      "median_cycles_per_op": 232056.0,
+      "min_cycles_per_op": 171418.0,
+      "max_cycles_per_op": 268434.0,
+      "median_ns_per_op": 5218.20395738204,
+      "runs": 3
+    },
+    "LINUX/mmap4k": {
+      "median_cycles_per_op": 7019930.77,
+      "min_cycles_per_op": 6586567.922,
+      "max_cycles_per_op": 9592202.775,
+      "median_ns_per_op": 292000.08447488584,
+      "runs": 3
+    },
+    "LINUX/open_close_disk": {
+      "median_cycles_per_op": 518113.624,
+      "min_cycles_per_op": 399465.49,
+      "max_cycles_per_op": 899903.768,
+      "median_ns_per_op": 27394.33083713851,
+      "runs": 3
+    },
+    "LINUX/open_close_tmp": {
+      "median_cycles_per_op": 694910.807,
+      "min_cycles_per_op": 224363.267,
+      "max_cycles_per_op": 1296167.317,
+      "median_ns_per_op": 24626.514107119106,
+      "runs": 3
+    },
+    "LINUX/read1_tmp": {
+      "median_cycles_per_op": 7184.2145,
+      "min_cycles_per_op": 6710.15,
+      "max_cycles_per_op": 48788.9125,
+      "median_ns_per_op": 640.4755727912989,
+      "runs": 3
+    },
+    "LINUX/read64_disk": {
+      "median_cycles_per_op": 165326.502,
+      "min_cycles_per_op": 149690.254,
+      "max_cycles_per_op": 375449.048,
+      "median_ns_per_op": 7133.33931183858,
+      "runs": 3
+    },
+    "LINUX/touch32": {
+      "median_cycles_per_op": 587414.57421875,
+      "min_cycles_per_op": 545991.703125,
+      "max_cycles_per_op": 622514.9760742188,
+      "median_ns_per_op": 18950.227582167998,
+      "runs": 3
+    },
+    "LINUX/write1_disk": {
+      "median_cycles_per_op": 455952203.26,
+      "min_cycles_per_op": 348539895.16,
+      "max_cycles_per_op": 1310185013.24,
+      "median_ns_per_op": 24892843.14479509,
+      "runs": 3
+    },
+    "LINUX/write1_tmp": {
+      "median_cycles_per_op": 156412.557,
+      "min_cycles_per_op": 75403.3154,
+      "max_cycles_per_op": 196769.6302,
+      "median_ns_per_op": 3738.52203370509,
+      "runs": 3
+    },
+    "LINUX/write64_disk": {
+      "median_cycles_per_op": 699860694.4,
+      "min_cycles_per_op": 655749525.46,
+      "max_cycles_per_op": 1796103991.84,
+      "median_ns_per_op": 34125054.46848935,
+      "runs": 3
+    },
+    "LINUX/write64_tmp": {
+      "median_cycles_per_op": 124890.5882,
+      "min_cycles_per_op": 117524.8278,
+      "max_cycles_per_op": 139592.4128,
+      "median_ns_per_op": 3577.6203287671233,
+      "runs": 3
+    },
+    "LINUX/yield": {
+      "median_cycles_per_op": 1858932.1978,
+      "min_cycles_per_op": 1580966.5642,
+      "max_cycles_per_op": 2076010.1178,
+      "median_ns_per_op": 56588.499171993906,
+      "runs": 3
+    },
+    "LINUX/yield2": {
+      "median_cycles_per_op": 324130292.26,
+      "min_cycles_per_op": 205782179.98,
+      "max_cycles_per_op": 383398295.64,
+      "median_ns_per_op": 7284370.939144643,
+      "runs": 3
+    },
+    "NATIVE/getpid": {
+      "median_cycles_per_op": 97.08592,
+      "min_cycles_per_op": 41.65934,
+      "max_cycles_per_op": 186.1151,
+      "median_ns_per_op": 3.713946688062762,
+      "runs": 3
+    },
+    "NATIVE/getppid": {
+      "median_cycles_per_op": 31.87102,
+      "min_cycles_per_op": 20.97142,
+      "max_cycles_per_op": 108.84932,
+      "median_ns_per_op": 1.8696104127663364,
+      "runs": 3
+    },
+    "NATIVE/mmap32": {
+      "median_cycles_per_op": 3639717524.0,
+      "min_cycles_per_op": 2465365690.0,
+      "max_cycles_per_op": 4612202640.0,
+      "median_ns_per_op": 87629484.16392757,
+      "runs": 3
+    },
+    "NATIVE/mmap4k": {
+      "median_cycles_per_op": 239112.281,
+      "min_cycles_per_op": 107996.129,
+      "max_cycles_per_op": 813080.52,
+      "median_ns_per_op": 21316.954711598464,
+      "runs": 3
+    },
+    "NATIVE/open_close_disk": {
+      "median_cycles_per_op": 393981.347,
+      "min_cycles_per_op": 308617.431,
+      "max_cycles_per_op": 695846.545,
+      "median_ns_per_op": 13220.727395360327,
+      "runs": 3
+    },
+    "NATIVE/open_close_tmp": {
+      "median_cycles_per_op": 705378.097,
+      "min_cycles_per_op": 378777.589,
+      "max_cycles_per_op": 809985.679,
+      "median_ns_per_op": 21472.697016742768,
+      "runs": 3
+    },
+    "NATIVE/read1_tmp": {
+      "median_cycles_per_op": 85217.1125,
+      "min_cycles_per_op": 5073.109,
+      "max_cycles_per_op": 89990.919,
+      "median_ns_per_op": 1619.081422301598,
+      "runs": 3
+    },
+    "NATIVE/read64_disk": {
+      "median_cycles_per_op": 639704.862,
+      "min_cycles_per_op": 588395.618,
+      "max_cycles_per_op": 2055370.136,
+      "median_ns_per_op": 39050.97820758839,
+      "runs": 3
+    },
+    "NATIVE/touch32": {
+      "median_cycles_per_op": 4574.3564453125,
+      "min_cycles_per_op": 1567.54052734375,
+      "max_cycles_per_op": 8249.43701171875,
+      "median_ns_per_op": 139.7468598862218,
+      "runs": 3
+    },
+    "NATIVE/write1_disk": {
+      "median_cycles_per_op": 506374461.66,
+      "min_cycles_per_op": 312569532.54,
+      "max_cycles_per_op": 906202343.34,
+      "median_ns_per_op": 17217379.654209338,
+      "runs": 3
+    },
+    "NATIVE/write1_tmp": {
+      "median_cycles_per_op": 60718.2948,
+      "min_cycles_per_op": 56707.7,
+      "max_cycles_per_op": 103280.2614,
+      "median_ns_per_op": 1962.2719852563982,
+      "runs": 3
+    },
+    "NATIVE/write64_disk": {
+      "median_cycles_per_op": 507495477.6,
+      "min_cycles_per_op": 421638196.14,
+      "max_cycles_per_op": 1084079792.76,
+      "median_ns_per_op": 20596959.944521498,
+      "runs": 3
+    },
+    "NATIVE/write64_tmp": {
+      "median_cycles_per_op": 80144.579,
+      "min_cycles_per_op": 73080.4518,
+      "max_cycles_per_op": 157973.6702,
+      "median_ns_per_op": 3001.4186954952215,
+      "runs": 3
+    },
+    "NATIVE/yield": {
+      "median_cycles_per_op": 1714435.1036,
+      "min_cycles_per_op": 1643240.095,
+      "max_cycles_per_op": 2344424.8216,
+      "median_ns_per_op": 50022.529528158295,
+      "runs": 3
+    },
+    "NATIVE/yield2": {
+      "median_cycles_per_op": 246190626.7,
+      "min_cycles_per_op": 244000140.02,
+      "max_cycles_per_op": 697480833.4,
+      "median_ns_per_op": 13251778.036593013,
+      "runs": 3
+    }
+  },
+  "ratios": {
+    "getpid": 269.14107194946496,
+    "getppid": 1629.7365939339247,
+    "open_close_tmp": 0.9851607385535252,
+    "write1_tmp": 2.5760367203197543,
+    "write64_tmp": 1.5583161051978325,
+    "read1_tmp": 0.08430483372691136,
+    "mmap4k": 29.358302888675134,
+    "mmap32": 6.375659607369025e-05,
+    "touch32": 128.41469204278863,
+    "yield": 1.084282626911093,
+    "yield2": 1.3165825872606223,
+    "open_close_disk": 1.3150714569235684,
+    "write1_disk": 0.9004249577778756,
+    "write64_disk": 1.3790481399158776,
+    "read64_disk": 0.25844184063744075
+  }
+}

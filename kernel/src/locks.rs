@@ -12,6 +12,7 @@
 
 #![deny(unsafe_code)]
 
+use core::sync::atomic::{AtomicUsize, Ordering};
 use crate::sync::IrqLock;
 
 pub const LCK_READ: u8 = 0;
@@ -81,6 +82,34 @@ const EMPTY_TABLES: Tables = Tables {
 
 static TABLES: IrqLock<Tables> = IrqLock::new(EMPTY_TABLES);
 
+/// Live entries in either table.  Every release path decrements it, and every
+/// insertion increments it, so the hot `close`/`dup` paths can skip the global
+/// `TABLES` lock entirely while no lock exists in the system (the normal
+/// case).  An atomic counter is far cheaper than taking an IRQ spin lock and
+/// scanning two arrays on every `close`, and the only cost is a conservative
+/// extra scan when a lock really is held somewhere.
+static LIVE_LOCKS: AtomicUsize = AtomicUsize::new(0);
+
+/// True when no record or BSD lock is held by anybody.  Callers use this to
+/// skip `release_node`/`release_open`; a stale true only happens if an
+/// insertion raced with the read, and both callers run on the calling task's
+/// behalf with the table untouched by an interrupt context.
+#[inline]
+pub fn none_held() -> bool {
+    LIVE_LOCKS.load(Ordering::Relaxed) == 0
+}
+
+/// Recount both tables and publish the exact total.  Called with `TABLES`
+/// held at the end of every mutation, so `none_held()` never reports a false
+/// zero: the only way to go from zero to one entry runs this before releasing
+/// the lock.
+fn recount_locked(t: &Tables) {
+    let n = t.records.iter().filter(|r| r.used).count()
+        + t.flocks.iter().filter(|f| f.used).count();
+    LIVE_LOCKS.store(n, Ordering::Relaxed);
+}
+
+
 fn range_end(start: u64, len: u64) -> u64 {
     if len == 0 {
         u64::MAX
@@ -148,11 +177,13 @@ pub fn set(node: u32, pid: u32, typ: u8, start: u64, len: u64) -> i64 {
     let end = range_end(start, len);
     let mut t = TABLES.lock();
     if typ == LCK_UNLOCK {
-        return if trim_owner(&mut t, node, pid, start, end) {
+        let r = if trim_owner(&mut t, node, pid, start, end) {
             0
         } else {
             ENOLCK
         };
+        recount_locked(&t);
+        return r;
     }
     for r in t.records.iter() {
         if r.used
@@ -165,13 +196,16 @@ pub fn set(node: u32, pid: u32, typ: u8, start: u64, len: u64) -> i64 {
         }
     }
     if !trim_owner(&mut t, node, pid, start, end) {
+        recount_locked(&t);
         return ENOLCK;
     }
-    if add_record(&mut t, node, pid, typ, start, end) {
+    let r = if add_record(&mut t, node, pid, typ, start, end) {
         0
     } else {
         ENOLCK
-    }
+    };
+    recount_locked(&t);
+    r
 }
 
 /// First conflicting lock for `F_GETLK`, as `(typ, start, len, pid)`.
@@ -192,21 +226,32 @@ pub fn get(node: u32, pid: u32, start: u64, len: u64) -> Option<(u8, u64, u64, u
 }
 
 pub fn release_task(pid: u32) {
+    if none_held() {
+        return;
+    }
     let mut t = TABLES.lock();
     for r in t.records.iter_mut() {
         if r.used && r.pid == pid {
             *r = EMPTY_RECORD;
         }
     }
+    recount_locked(&t);
 }
 
+/// POSIX `close` drops the caller's record locks on that file.  A native
+/// `close` runs this on every descriptor, so the `none_held` check removes a
+/// global lock take/scan on the common path (no record locks anywhere).
 pub fn release_node(pid: u32, node: u32) {
+    if none_held() {
+        return;
+    }
     let mut t = TABLES.lock();
     for r in t.records.iter_mut() {
         if r.used && r.pid == pid && r.node == node {
             *r = EMPTY_RECORD;
         }
     }
+    recount_locked(&t);
 }
 
 /// Try a BSD flock operation.  `typ` is `LCK_READ`/`LCK_WRITE`/`LCK_UNLOCK`.
@@ -218,6 +263,7 @@ pub fn flock_try(open: u64, file: u64, typ: u8) -> i64 {
                 *f = EMPTY_FLOCK;
             }
         }
+        recount_locked(&t);
         return 0;
     }
     for f in t.flocks.iter() {
@@ -238,19 +284,25 @@ pub fn flock_try(open: u64, file: u64, typ: u8) -> i64 {
                 file,
                 typ,
             };
+            recount_locked(&t);
             return 0;
         }
     }
+    recount_locked(&t);
     ENOLCK
 }
 
 pub fn release_open(open: u64) {
+    if none_held() {
+        return;
+    }
     let mut t = TABLES.lock();
     for f in t.flocks.iter_mut() {
         if f.used && f.open == open {
             *f = EMPTY_FLOCK;
         }
     }
+    recount_locked(&t);
 }
 
 /// Test hook: number of live record locks owned by `pid` (0 when none).

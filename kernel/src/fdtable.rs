@@ -1142,6 +1142,48 @@ pub unsafe fn is_valid(t: *mut FdTable, fd: i32) -> bool {
     entry_valid(entry_locked(t, fdu))
 }
 
+/// Resolve `fds.len()` descriptors under **one** table critical section,
+/// writing `*mut OpenFile` (or null) into `out` and taking one reference on
+/// each success.  The caller owns every non-null result and must `open_put`
+/// it.  This is the batched form `SYS_RING_WAIT` uses: a 16-operation batch
+/// pays one fd-table lock instead of 16, which is the per-op cost a scalar
+/// `read`/`write` cannot avoid.
+pub unsafe fn acquire_many(
+    t: *mut FdTable,
+    fds: &[i32],
+    out: &mut [*mut OpenFile],
+) {
+    for o in out.iter_mut() {
+        *o = ptr::null_mut();
+    }
+    if t.is_null() {
+        return;
+    }
+    let _g = (*t).lock.lock();
+    if (*t).magic != TABLE_MAGIC {
+        return;
+    }
+    let n = fds.len().min(out.len());
+    for i in 0..n {
+        let fd = fds[i];
+        if fd < 0 {
+            continue;
+        }
+        let fdu = fd as u32;
+        if fdu >= FD_HARD_MAX {
+            continue;
+        }
+        let e = entry_locked(t, fdu);
+        if !entry_valid(e) {
+            continue;
+        }
+        let open = (*e).open;
+        (*open).refs.fetch_add(1, Ordering::Relaxed);
+        STAT_ACQUIRE.fetch_add(1, Ordering::Relaxed);
+        out[i] = open;
+    }
+}
+
 /// Close one descriptor.  `close(2)` is not idempotent: an unused slot is
 /// `EBADF`, matching Linux.
 pub unsafe fn close(t: *mut FdTable, fd: i32) -> FdResult<()> {

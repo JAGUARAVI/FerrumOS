@@ -1486,6 +1486,12 @@ pub fn spawn_ex_flags(
     unsafe { syscall1(SYS_SPAWN_EX, &mut req as *mut SpawnReq as usize) }
 }
 
+/// `dup`: duplicate `oldfd` to the lowest free descriptor.  Both descriptors
+/// share one open-file description (offset, flags, refcount).
+pub fn dup(oldfd: usize) -> isize {
+    unsafe { syscall1(SYS_DUP, oldfd) }
+}
+
 /// `dup2`: duplicate `oldfd` onto `newfd`, closing the previous occupant.
 pub fn dup2(oldfd: usize, newfd: usize) -> isize {
     unsafe { syscall2(SYS_DUP2, oldfd, newfd) }
@@ -3614,6 +3620,10 @@ pub const SYS_ACCEPT: usize = 71;
 pub const SYS_SENDMSG: usize = 72;
 pub const SYS_RECVMSG: usize = 73;
 pub const SYS_MEMFD_CREATE: usize = 74;
+pub const SYS_RING_SUBMIT: usize = 111;
+pub const SYS_RING_WAIT: usize = 112;
+pub const SYS_RING_COMPLETIONS: usize = 113;
+pub const SYS_DUP: usize = 114;
 pub const SYS_MMAP_FD: usize = 75;
 pub const SYS_POLL: usize = 76;
 /// `clock_gettime(clockid, struct Timespec*)`; added in native ABI M1.
@@ -3669,8 +3679,35 @@ pub fn fork() -> isize {
     unsafe { syscall0(SYS_FORK) }
 }
 
+/// `gettid()`: the vDSO v3 page publishes the calling task's unique tid in a
+/// formerly-reserved slot (`user.rs::VDSO_OFF_TID`), so the common case is one
+/// seqlock-free field load.  Zero means "this kernel did not publish it" (every
+/// pre-existing v3 page left the slot zero), so the wrapper falls back to the
+/// `SYS_GETTID` trap.  The value is written under the page seqlock, so read it
+/// only when `seq` is even and re-read if it changed; the kernel only writes
+/// this field while the seqlock is odd.
 pub fn gettid() -> isize {
-    unsafe { syscall0(SYS_GETTID) }
+    let p = vdso_ptr();
+    unsafe {
+        if vdso_present() {
+            for _ in 0..4 {
+                let s1 = core::ptr::read_volatile(core::ptr::addr_of!((*p).seq));
+                if s1 & 1 != 0 {
+                    continue;
+                }
+                let tid = core::ptr::read_volatile(core::ptr::addr_of!((*p)._reserved[3]));
+                let s2 = core::ptr::read_volatile(core::ptr::addr_of!((*p).seq));
+                if s1 != s2 {
+                    continue;
+                }
+                if tid != 0 {
+                    return tid as isize;
+                }
+                break;
+            }
+        }
+        syscall0(SYS_GETTID)
+    }
 }
 
 /// Install the caller's IA32_FS_BASE.  TLS data is user-owned; the kernel only
@@ -4203,6 +4240,62 @@ pub fn mmap_fd(fd: usize, len: usize, prot: u32, flags: u32, offset: u64) -> isi
             prot as usize,
             flags as usize,
             offset as usize,
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Native ABI M3: bounded batched completion ring (syscalls 111-113)
+// ---------------------------------------------------------------------------
+//
+// `ring_submit` queues one small operation; `ring_wait` executes the whole
+// batch in one trap and returns how many completions are ready; the results
+// are collected with `ring_completions`.  The caller's buffer for a
+// READ/WRITE operation must stay mapped until `ring_wait` returns.  The ring
+// is per-task: a `fork`/`spawn` child starts with an empty ring.
+
+/// Ring operation: `read(fd, buf, len)`.
+pub const RING_OP_READ: usize = 1;
+/// Ring operation: `write(fd, buf, len)`.
+pub const RING_OP_WRITE: usize = 2;
+/// Ring operation: copy the 16-byte native `FsStat` for `fd` into `buf`.
+pub const RING_OP_FSTAT: usize = 3;
+
+/// One completion record; mirrors the kernel's `NativeCompl`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RingCompl {
+    pub token: u64,
+    pub result: i64,
+}
+
+/// Queue one operation. `token` is echoed back in the completion.
+pub fn ring_submit(fd: usize, op: usize, buf: &mut [u8], token: u64) -> isize {
+    unsafe {
+        syscall5(
+            SYS_RING_SUBMIT,
+            fd,
+            op,
+            buf.as_mut_ptr() as usize,
+            buf.len(),
+            token as usize,
+        )
+    }
+}
+
+/// Execute the queued batch.  Returns the number of completions ready, or a
+/// negative errno.  `min_complete` is reserved for the blocking form.
+pub fn ring_wait(min_complete: usize, timeout_ms: u32) -> isize {
+    unsafe { syscall2(SYS_RING_WAIT, min_complete, timeout_ms as usize) }
+}
+
+/// Collect up to `out.len()` completions; returns how many were written.
+pub fn ring_completions(out: &mut [RingCompl]) -> isize {
+    unsafe {
+        syscall2(
+            SYS_RING_COMPLETIONS,
+            out.as_mut_ptr() as usize,
+            out.len(),
         )
     }
 }

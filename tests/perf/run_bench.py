@@ -170,13 +170,14 @@ def parse_lines(blob: bytes):
     return out
 
 
-def run_once(hostfs: str, work: str, mode: str, timeout: float, kernel: str):
+def run_once(hostfs: str, work: str, mode: str, timeout: float, kernel: str,
+             boot_timeout: float = 90):
     disk = make_disk(hostfs, work, kernel)
     q = Qemu(disk)
     transcript = []
     try:
         q.start()
-        boot = q.read_until(PROMPT, 90)
+        boot = q.read_until(PROMPT, boot_timeout)
         transcript.append(boot)
         if b"FerrumOS" not in boot:
             raise RuntimeError("kernel did not reach the shell prompt")
@@ -197,7 +198,7 @@ def run_once(hostfs: str, work: str, mode: str, timeout: float, kernel: str):
         command(f"linux /disk/bin/abi-bench-linux {mode}")
 
         if mode != "quick":
-            # A fresh address space is required for the 32 MiB mapping; the
+            # A fresh address space is required for the large mapping; the
             # 4 KiB loop above deliberately leaves the bump cursor advanced.
             command("run /bin/abibench mmap32")
             command("linux /disk/bin/abi-bench-linux mmap32")
@@ -277,8 +278,8 @@ def summarize(tsc_hz: int, runs, outdir: str, tag: str):
         ("write64_tmp", "write 64 bytes to open /tmp file"),
         ("read1_tmp", "read 1 byte from open /tmp file"),
         ("mmap4k", "anonymous mmap 4 KiB (syscall only)"),
-        ("mmap32", "anonymous mmap 32 MiB (one call)"),
-        ("touch32", "touch one byte per page, 32 MiB"),
+        ("mmap32", "anonymous mmap (one call; 16 MiB on both ABIs)"),
+        ("touch32", "touch one byte per page (same 16 MiB mapping)"),
         ("yield", "sched_yield, one runnable task"),
         ("yield2", "sched_yield, two runnable tasks (100 iters)"),
         ("open_close_disk", "open+close /disk/abibench.tmp (ATA-bound)"),
@@ -324,12 +325,13 @@ def summarize(tsc_hz: int, runs, outdir: str, tag: str):
         md.append(f"| {name} | {s['median_cycles_per_op']:.1f} | "
                   f"{s['min_cycles_per_op']:.1f}..{s['max_cycles_per_op']:.1f} |")
     md.append("")
-    md.append("The `/disk` rows include FFS2 + ATA PIO latency (one "
-              "write_file sync costs tens of ms under TCG) and are not "
-              "ABI-dominated; `/tmp` rows are heap-backed.  The native "
-              "write is path-based SYS_WRITE_FILE because the native ABI has "
-              "no fd write for regular files, so write rows compare different "
-              "APIs.  See docs/PERFORMANCE.md for the full caveats.")
+    md.append("The `/disk` rows include FFS2 + ATA latency (one write sync "
+              "costs tens of ms under TCG) and are not ABI-dominated; `/tmp` "
+              "rows are heap-backed.  The `/tmp` write rows are descriptor "
+              "writes on both sides (native SYS_WRITE on an open file vs "
+              "Linux write(2)); the `/disk` write rows use the native "
+              "path-based SYS_WRITE_FILE, so those two are not matched.  See "
+              "docs/PERFORMANCE.md for the full caveats.")
     md.append("")
     text = "\n".join(md) + "\n"
     with open(os.path.join(outdir, "summary.md"), "w") as f:
@@ -350,6 +352,9 @@ def main() -> int:
     ap.add_argument("--timeout", type=float, default=900.0)
     ap.add_argument("--kernel", default=KERNEL,
                     help="kernel.bin to boot (default build/kernel.bin)")
+    ap.add_argument("--boot-timeout", type=float, default=90.0,
+                    help="seconds allowed for the boot prompt (TCG under a "
+                         "shared host can take far longer than 90 s)")
     ap.add_argument("--summarize", default=None,
                     help="summarize an existing results directory and exit")
     args = ap.parse_args()
@@ -395,12 +400,14 @@ def main() -> int:
             return 1
         work = tempfile.mkdtemp(prefix="ferrum-perf-work-")
         try:
-            tsc_hz, rows, blob = run_once(hostfs, work, mode, args.timeout, args.kernel)
+            tsc_hz, rows, blob = run_once(hostfs, work, mode, args.timeout,
+                                              args.kernel, args.boot_timeout)
         except Exception as e:  # one retry per failed run
             print(f"run {attempt} failed: {e}")
             work2 = tempfile.mkdtemp(prefix="ferrum-perf-work-")
             try:
-                tsc_hz, rows, blob = run_once(hostfs, work2, mode, args.timeout, args.kernel)
+                tsc_hz, rows, blob = run_once(hostfs, work2, mode, args.timeout,
+                                                  args.kernel, args.boot_timeout)
             except Exception as e2:
                 print(f"run {attempt} retry failed: {e2}")
                 return 1
