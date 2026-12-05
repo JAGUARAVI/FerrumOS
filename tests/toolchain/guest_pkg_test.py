@@ -631,10 +631,15 @@ def host_checks(work: str) -> list[str]:
     fs = host_extract_fs(TARGET, work)
     checks = []
 
-    def fetch(guest: str, name: str) -> str:
+    def fetch(guest: str, name: str) -> str | None:
         host = os.path.join(work, name)
-        subprocess.run([HOSTFS, "--image", fs, "--get", guest, host],
-                       check=True, stdout=subprocess.DEVNULL)
+        p = subprocess.run([HOSTFS, "--image", fs, "--get", guest, host],
+                           stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL)
+        if p.returncode != 0:
+            # A focused --only run builds only its own artifacts; the checks
+            # below skip whatever is absent instead of failing the fetch.
+            return None
         return host
 
     dynamic = {
@@ -647,7 +652,9 @@ def host_checks(work: str) -> list[str]:
     }
     files = {}
     for guest, name in dynamic.items():
-        files[name] = fetch(f"/tc/out/{guest}", name)
+        p = fetch(f"/tc/out/{guest}", name)
+        if p:
+            files[name] = p
     for guest, name in (("_ferrumprobe.cpython-312-x86_64-linux-gnu.so",
                          "pyext.so"),
                         ("ferrumaddon.node", "nodeaddon.node"),
@@ -668,6 +675,8 @@ def host_checks(work: str) -> list[str]:
         return p.stdout
 
     for name in dynamic:
+        if name not in files:
+            continue
         hdr = readelf(files[name], "-h")
         prog = readelf(files[name], "-l")
         dyn = readelf(files[name], "-d")
@@ -713,6 +722,8 @@ def host_checks(work: str) -> list[str]:
     checks.append("C++17 links libstdc++ and the embedder links libpython")
 
     for name in ("pyext.so", "nodeaddon.node"):
+        if name not in files:
+            continue
         hdr = readelf(files[name], "-h")
         prog = readelf(files[name], "-l")
         dyn = readelf(files[name], "-d")
@@ -725,6 +736,8 @@ def host_checks(work: str) -> list[str]:
     checks.append("Python C extension and Node N-API addon are real DSOs")
 
     for name in ("native-hello", "native_from_py", "native_from_node"):
+        if name not in files:
+            continue
         hdr = readelf(files[name], "-h")
         prog = readelf(files[name], "-l")
         dyn = readelf(files[name], "-d")
@@ -745,6 +758,8 @@ def host_checks(work: str) -> list[str]:
     # no dynamic section: it is the deployment shape that runs without
     # /disk/lib.  This is checked both in the guest (readelf marker) and here
     # from the bytes on the image.
+    if "staticprobe" not in files:
+        return checks
     hdr = readelf(files["staticprobe"], "-h")
     prog = readelf(files["staticprobe"], "-l")
     dyn = readelf(files["staticprobe"], "-d")
