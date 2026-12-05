@@ -448,7 +448,6 @@ impl Runner {
                 let st = self.writer.state_mut();
                 st.quota_set(subject, soft_bytes, hard_bytes, soft_inodes, hard_inodes)?;
                 st.refresh_quota_usage();
-                drop(st);
                 self.after_mutation()?;
             }
             "quota-remove" => {
