@@ -1018,6 +1018,35 @@ fn start_session(session_in: &Desktop, dry_run: bool, no_parent: bool, no_compos
             owned.display = owned.compositor_socket.clone();
         }
     }
+    // Hyprland derives BOTH its nested Wayland socket and its IPC socket from
+    // XDG_RUNTIME_DIR, and the IPC path is
+    // "<dir>/hypr/<65-byte signature>/.socket.sock" against a 108-byte
+    // sun_path.  The per-login /tmp/ferrum-dm-session/run-<pid> directory
+    // (29) plus that suffix is 110, so the compositor logs "IPC will not
+    // work".  Give the compositor /run/hypr and point the launcher's wait
+    // path and the clients' WAYLAND_DISPLAY at the socket it will create.
+    let mut compositor_runtime = String::new();
+    if !owned.socket_dir.is_empty() {
+        compositor_runtime = if owned.socket_dir.len() <= 24 {
+            owned.socket_dir.clone()
+        } else {
+            "/run/hypr".to_string()
+        };
+    }
+    if !compositor_runtime.is_empty() && !owned.compositor_socket.is_empty() {
+        let name = owned
+            .compositor_socket
+            .rsplit('/')
+            .next()
+            .unwrap_or("wayland-1");
+        let mut cs = compositor_runtime.clone();
+        cs.push('/');
+        cs.push_str(name);
+        owned.compositor_socket = cs;
+        // A nested compositor is the client's display; the parent
+        // compositor is only the nested compositor's own output.
+        owned.display = owned.compositor_socket.clone();
+    }
     let session = &owned;
     let (ok, why) = available(session);
     if !ok {

@@ -547,7 +547,7 @@ def main() -> int:
         if b"session=hyprland" not in text:
             fail("session launcher did not report the hyprland descriptor")
         expect(s, b"SESSION-START id=hyprland", submit, 600)
-        expect(s, b"SESSION-COMPOSITOR-READY socket=/tmp/ferrum-dm-session/run-", submit, 900)
+        expect(s, b"SESSION-COMPOSITOR-READY socket=/run/hypr/wayland-1", submit, 900)
         expect(s, b"DE-SESSION-INIT-OK backend=wayland", submit, 900)
         text = all_text(s)[submit:].decode("utf-8", "replace")
         # The child's DM-SESSION-ENV line is emitted immediately before exec

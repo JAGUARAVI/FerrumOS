@@ -706,7 +706,7 @@ def main() -> int:
                        (marker, transcript[-14000:]))
         for needle in ("FERRUM-SESSION-EXEC session=hyprland",
                        "SESSION-START id=hyprland",
-                       "SESSION-COMPOSITOR-READY socket=/tmp/ferrum-dm-session/run-",
+                       "SESSION-COMPOSITOR-READY socket=/run/hypr/wayland-1",
                        "New aquamarine output with name WAYLAND-1",
                        "DE-SESSION-MAP-OK"):
             if needle not in transcript:
