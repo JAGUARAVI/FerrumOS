@@ -24,6 +24,7 @@
 #include <unistd.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <time.h>
 
 #define TERMINAL "/disk/bin/foot"
 #define TERM_TITLE "FERRUM TERMINAL"
@@ -81,20 +82,22 @@ int main(void)
         (char *)"-a", (char *)"foot",
         (char *)"-w", (char *)"600x360",
         (char *)"-H",
+        (char *)"-d", (char *)"info",
         (char *)"/disk/bin/sh", (char *)"-c", (char *)"sleep 3600; true",
         NULL,
     };
-    spawn(term1, "TERMINAL", TERM_SHELL);
+    pid_t term1_pid = spawn(term1, "TERMINAL", TERM_SHELL);
     char *term2[] = {
         (char *)TERMINAL,
         (char *)"-T", (char *)"FERRUM TERMINAL 2",
         (char *)"-a", (char *)"foot",
         (char *)"-w", (char *)"600x360",
         (char *)"-H",
+        (char *)"-d", (char *)"info",
         (char *)"/disk/bin/sh", (char *)"-c", (char *)"sleep 3600; true",
         NULL,
     };
-    spawn(term2, "TERMINAL2", TERM_SHELL);
+    pid_t term2_pid = spawn(term2, "TERMINAL2", TERM_SHELL);
 
     if (access(BAR, X_OK) == 0) {
         char *bar[] = {
@@ -106,6 +109,29 @@ int main(void)
         spawn(bar, "BAR", (const char *)0);
     } else {
         printf("HYPR-SESSION-SKIP bar=%s\n", BAR);
+        fflush(stdout);
+    }
+
+    /* Give the freshly started clients a moment, then report which are still
+     * alive: a terminal that exits immediately is a session defect the gate
+     * must see, not something to hide.  This is bounded and does not gate the
+     * session. */
+    {
+        struct timespec ts = { .tv_sec = 3, .tv_nsec = 0 };
+        nanosleep(&ts, NULL);
+        for (int i = 0; i < 2; i++) {
+            pid_t p = i == 0 ? term1_pid : term2_pid;
+            if (p <= 0)
+                continue;
+            int status = 0;
+            pid_t r = waitpid(p, &status, WNOHANG);
+            if (r == p)
+                printf("HYPR-SESSION-EXITED what=TERMINAL%d status=%d\n",
+                       i + 1, WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+            else
+                printf("HYPR-SESSION-ALIVE what=TERMINAL%d pid=%d\n",
+                       i + 1, (int)p);
+        }
         fflush(stdout);
     }
 
