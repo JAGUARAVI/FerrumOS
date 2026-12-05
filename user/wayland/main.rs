@@ -365,8 +365,7 @@ fn main() {
             poll(
                 polled.as_mut_ptr(),
                 polled.len(),
-                // libc::poll takes c_int; the native poll() takes i64.
-                server.poll_timeout_ms() as c_int,
+                server.poll_timeout_c(),
             )
         };
         if n < 0 {

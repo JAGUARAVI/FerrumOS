@@ -95,7 +95,7 @@ const MAX_CONSTRAINTS: usize = 4;
 const COMPOSITOR_VERSION: u32 = 4;
 const SHM_VERSION: u32 = 1;
 const SEAT_VERSION: u32 = 5;
-const OUTPUT_VERSION: u32 = 3;
+const OUTPUT_VERSION: u32 = 4;
 /// xdg-shell stable version advertised to clients.
 ///
 /// The implementation is protocol-complete through v5:
@@ -1212,6 +1212,14 @@ struct LayerSurfaceState {
     /// Assigned output index once mapped.
     mapped_output: Option<usize>,
     closed: bool,
+    /// True once a configure has been emitted for the current requests.
+    configure_issued: bool,
+}
+
+impl LayerSurfaceState {
+    fn configure_sent(&self) -> bool {
+        self.configure_issued
+    }
 }
 
 impl Default for LayerSurfaceState {
@@ -1230,6 +1238,7 @@ impl Default for LayerSurfaceState {
             output_obj: 0,
             mapped_output: None,
             closed: false,
+            configure_issued: false,
         }
     }
 }
@@ -1396,6 +1405,9 @@ pub struct Server {
     // ---- desktop protocol objects ---------------------------------------
     layer_surfaces: Vec<(usize, u32)>,
     primary_selection: Option<PrimarySelection>,
+    /// MIME lists registered per `zwp_primary_selection_source_v1` object,
+    /// accumulated before the source is made the selection.
+    primary_source_mimes: Vec<(SourceKey, Vec<String>)>,
     activation_tokens: Vec<ActivationRequest>,
     activation_seq: u32,
     foreign_handles: Vec<ForeignHandle>,
@@ -1543,6 +1555,7 @@ impl Server {
             stats_flip_requests: 0,
             layer_surfaces: Vec::new(),
             primary_selection: None,
+            primary_source_mimes: Vec::new(),
             activation_tokens: Vec::new(),
             activation_seq: 0,
             foreign_handles: Vec::new(),
@@ -1905,6 +1918,55 @@ impl Server {
             self.cancel_dnd("icon-client-gone", true);
         }
         self.invalidate_offers_from(ci);
+        // Desktop protocol objects owned by the dying client.  Each of these
+        // is a bounded server-side resource; leaving one behind would keep a
+        // dead client's surface flagged (an exclusive zone, a constraint or
+        // an imported timeline) forever.
+        let gone_layers: Vec<u32> = self
+            .layer_surfaces
+            .iter()
+            .filter(|(c, _)| *c == ci)
+            .map(|(_, o)| *o)
+            .collect();
+        for layer in gone_layers {
+            let sid = match client.objects.get(&layer) {
+                Some(Obj::LayerSurface { surface }) => *surface,
+                _ => continue,
+            };
+            self.destroy_layer_surface(ci, sid);
+        }
+        if self.primary_selection.as_ref().and_then(|s| s.source).map(|k| k.client) == Some(ci) {
+            self.primary_selection = None;
+            self.broadcast_primary_null();
+            logline!("WAYLAND-PRIMARY-CLEAR reason=client-gone client={}", ci);
+        }
+        self.primary_source_mimes.retain(|(k, _)| k.client != ci);
+        self.activation_tokens.retain(|t| t.surface.map(|(c, _)| c) != Some(ci));
+        if self.locked_pointer.map(|(c, _, _, _)| c) == Some(ci) {
+            if let Some((_, lid, _, _)) = self.locked_pointer {
+                let mut w = Writer::new(lid, 1);
+                self.emit(ci, &mut w);
+            }
+            self.locked_pointer = None;
+        }
+        if self.confined_pointer.map(|(c, _, _, _)| c) == Some(ci) {
+            if let Some((_, cid, _, _)) = self.confined_pointer {
+                let mut w = Writer::new(cid, 1);
+                self.emit(ci, &mut w);
+            }
+            self.confined_pointer = None;
+        }
+        self.constraints.retain(|(c, _)| *c != ci);
+        self.idle_inhibitors.retain(|(c, _)| *c != ci);
+        self.foreign_handles.retain(|h| h.client != ci);
+        for t in self.timelines.iter().filter(|t| t.client == ci) {
+            crate::sys::close(t.fd);
+        }
+        self.timelines.retain(|t| t.client != ci);
+        for o in self.outputs.iter_mut() {
+            o.xdg_outputs.retain(|(c, _)| *c != ci);
+            o.gamma_controls.retain(|(c, _)| *c != ci);
+        }
         for fd in client.pending_fds.drain(..) {
             crate::sys::close(fd);
         }
@@ -8323,7 +8385,8 @@ impl Server {
         while off + crate::drm::EVENT_BYTES <= total {
             let ev = &buf[off..off + crate::drm::EVENT_BYTES];
             let type_ = u32::from_le_bytes([ev[0], ev[1], ev[2], ev[3]]);
-            let seq = u32::from_le_bytes([ev[8], ev[9], ev[10], ev[11]]) as u64;
+            // struct drm_event_vblank: user_data u64 @8, sequence u32 @16.
+            let seq = u32::from_le_bytes([ev[16], ev[17], ev[18], ev[19]]) as u64;
             if type_ == crate::drm::EVENT_FLIP_COMPLETE && seq > self.frame_seq {
                 self.frame_seq = seq;
                 self.frame_completed = self.frame_completed.wrapping_add(1);
@@ -8388,8 +8451,9 @@ impl Server {
                 self.stats_damage_only += 1;
             }
         }
-        self.last_present_ms = now.max(1);
-        self.last_frame_us = self.now_ms().wrapping_sub(started) as u64 * 1000;
+        let finished = self.now_ms();
+        self.last_present_ms = finished.max(1);
+        self.last_frame_us = finished.wrapping_sub(started) as u64 * 1000;
     }
 
     fn peek_damage_rect(&self) -> (i32, i32, i32, i32) {
@@ -8447,54 +8511,24 @@ impl Server {
         } else {
             None
         };
-        let Some(buffer_id) = surface.buffer else {
-            let was_mapped = surface.mapped;
-            logline!("WAYLAND-UNMAP client={} surface={} was_mapped={}",
-                     ci, sid, was_mapped);
-            if let Some(Obj::Surface(s)) = self
-                .clients
-                .get_mut(ci)
-                .and_then(|c| c.as_mut())
-                .and_then(|c| c.objects.get_mut(&sid))
-            {
-                s.mapped = false;
-                s.retained = None;
-            }
-            if let Some(pid) = surface.popup {
-                if let Some(Obj::XdgPopup(p)) = self
-                    .clients
-                    .get_mut(ci)
-                    .and_then(|c| c.as_mut())
-                    .and_then(|c| c.objects.get_mut(&pid))
-                {
-                    p.mapped = false;
-                }
-            }
-            if was_mapped {
-                // An unmap (attach NULL + commit, or a closed menu layer)
-                // must remove the old pixels immediately, and the surface
-                // leaves its outputs.
-                self.redraw_full();
-                self.surface_leave_outputs(ci, sid);
-            }
-            if surface.xdg_surface.is_some() {
-                self.maybe_configure_surface(ci, sid);
-            }
-            self.apply_pending_subsurface_state(ci, sid, 0);
-            return;
-        };
         // Layer-shell surfaces are configured by the compositor before their
         // first buffer maps.  A commit that beats the configure gets one
         // sent now; the client acks and commits again.  Unmapped layer
         // surfaces also never take part in toplevel focus or tiling.
         let layer_role = surface.layer.is_some();
         if layer_role {
+            // A layer surface is placed once (before its first buffer) and
+            // re-placed only when a request changes its anchor/size/zone.
+            // The configure carries the compositor's chosen size; the
+            // client's buffer size is not a configure trigger, so an acked
+            // configure must never be re-sent just because the first buffer
+            // commit arrives with surface.width still zero.
             let needs_configure = surface
                 .layer
                 .as_ref()
-                .map(|l| !l.configured || l.configured_size != (surface.width.max(1) as u32, surface.height.max(1) as u32))
+                .map(|l| !l.configured && !l.configure_sent())
                 .unwrap_or(false);
-            if !surface.mapped || needs_configure {
+            if !surface.mapped && needs_configure {
                 self.place_layer_surface(ci, sid);
             }
             if let Some(Obj::Surface(s)) = self
@@ -8506,8 +8540,14 @@ impl Server {
                 if let Some(l) = s.layer.as_mut() {
                     if !l.configured {
                         // A buffer before the configure ack is dropped; the
-                        // protocol forbids mapping it.
-                        
+                        // protocol forbids mapping it.  Log once so a client
+                        // that ignores the configure is visible.
+                        logline!(
+                            "WAYLAND-LAYER-UNACKED client={} surface={} serial={}",
+                            ci,
+                            sid,
+                            l.configure_serial
+                        );
                         return;
                     }
                 }
@@ -8544,6 +8584,42 @@ impl Server {
                 }
             }
         }
+        let Some(buffer_id) = surface.buffer else {
+            let was_mapped = surface.mapped;
+            logline!("WAYLAND-UNMAP client={} surface={} was_mapped={}",
+                     ci, sid, was_mapped);
+            if let Some(Obj::Surface(s)) = self
+                .clients
+                .get_mut(ci)
+                .and_then(|c| c.as_mut())
+                .and_then(|c| c.objects.get_mut(&sid))
+            {
+                s.mapped = false;
+                s.retained = None;
+            }
+            if let Some(pid) = surface.popup {
+                if let Some(Obj::XdgPopup(p)) = self
+                    .clients
+                    .get_mut(ci)
+                    .and_then(|c| c.as_mut())
+                    .and_then(|c| c.objects.get_mut(&pid))
+                {
+                    p.mapped = false;
+                }
+            }
+            if was_mapped {
+                // An unmap (attach NULL + commit, or a closed menu layer)
+                // must remove the old pixels immediately, and the surface
+                // leaves its outputs.
+                self.redraw_full();
+                self.surface_leave_outputs(ci, sid);
+            }
+            if surface.xdg_surface.is_some() {
+                self.maybe_configure_surface(ci, sid);
+            }
+            self.apply_pending_subsurface_state(ci, sid, 0);
+            return;
+        };
         let Some(buf) = self.buffer_meta(ci, buffer_id) else {
             return;
         };
@@ -8980,6 +9056,11 @@ impl Server {
             self.stats_flip_requests = self.stats_flip_requests.wrapping_add(1);
         }
         logline!("WAYLAND-FRAME n={}", self.present_count);
+        // Periodic frame-clock/perf summary so a gate can read it without
+        // waiting for compositor shutdown.
+        if self.present_count % 60 == 0 {
+            self.log_frame_stats();
+        }
     }
 
     fn release_lease_inner(
@@ -11991,10 +12072,13 @@ impl Server {
         if h == 0 {
             h = lh.max(1) as u32;
         }
-        // Anchor-based placement inside the work area (exclusive zones of
-        // *other* surfaces are already applied; this surface's own zone is
-        // excluded from its parent area by the protocol).
-        let (wx, wy, ww, wh) = self.work_area(out_idx);
+        // Anchor-based placement inside the *output* rectangle.  Layer
+        // surfaces are edge-anchored to the physical output (that is the whole
+        // point of a panel/background), so the compositor's 48 px floating
+        // panel strip and other layer surfaces' exclusive zones do not move
+        // them.  Exclusive zones only shrink the work area offered to
+        // ordinary floating/tiled toplevels.
+        let (wx, wy, ww, wh) = (o.x, o.y, lw.max(1), lh.max(1));
         let left_anch = anchor & protocols::LAYER_ANCHOR_LEFT != 0;
         let right_anch = anchor & protocols::LAYER_ANCHOR_RIGHT != 0;
         let top_anch = anchor & protocols::LAYER_ANCHOR_TOP != 0;
@@ -12075,6 +12159,7 @@ impl Server {
                 l.configure_serial = serial;
                 l.configured_size = (w, h);
                 l.mapped_output = Some(out_idx);
+                l.configure_issued = true;
             }
         }
         // A layer surface with exclusive keyboard interactivity takes focus;
@@ -12097,13 +12182,70 @@ impl Server {
     }
 
     // ---- zxdg_decoration_manager_v1 (server-side fallback) ---------------
-    fn req_decoration_manager(&mut self, _ci: usize, id: u32, opcode: u16, r: &mut Reader) -> PResult<bool> {
+    fn req_decoration_manager(&mut self, ci: usize, id: u32, opcode: u16, r: &mut Reader) -> PResult<bool> {
         match opcode {
             0 => {
                 if !r.done() {
                     return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "decoration manager destroy trailing data"));
                 }
                 Ok(false)
+            }
+            1 => {
+                let new_id = r.u32()?;
+                let toplevel = r.u32()?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "get_toplevel_decoration trailing data"));
+                }
+                // The target must be a live xdg_toplevel, and a toplevel may
+                // have at most one decoration object.
+                let surface = match self
+                    .clients
+                    .get(ci)
+                    .and_then(|c| c.as_ref())
+                    .and_then(|c| c.objects.get(&toplevel))
+                {
+                    Some(Obj::XdgToplevel(t)) => t.surface,
+                    _ => {
+                        return Err(ProtoError::new(
+                            id,
+                            DISPLAY_INVALID_OBJECT,
+                            "decoration for an unknown xdg_toplevel",
+                        ))
+                    }
+                };
+                let already = self.clients.get(ci).and_then(|c| c.as_ref()).map_or(false, |c| {
+                    c.objects.values().any(|o| match o {
+                        Obj::XdgToplevelDecoration { toplevel: t, .. } => *t == toplevel,
+                        _ => false,
+                    })
+                });
+                if already {
+                    return Err(ProtoError::new(
+                        id,
+                        protocols::XDG_DECORATION_ERR_ALREADY_CONSTRUCTED,
+                        "toplevel already has a decoration",
+                    ));
+                }
+                self.add_object(
+                    ci,
+                    new_id,
+                    Obj::XdgToplevelDecoration { toplevel, mode: 0, configured: false },
+                )?;
+                if let Some(Obj::Surface(s)) = self
+                    .clients
+                    .get_mut(ci)
+                    .and_then(|c| c.as_mut())
+                    .and_then(|c| c.objects.get_mut(&surface))
+                {
+                    s.decoration = Some(new_id);
+                }
+                logline!(
+                    "WAYLAND-DECORATION-NEW client={} object={} toplevel={}",
+                    ci,
+                    new_id,
+                    toplevel
+                );
+                Ok(true)
             }
             _ => Err(ProtoError::new(id, DISPLAY_INVALID_METHOD, "unknown zxdg_decoration_manager_v1 request")),
         }
@@ -12705,36 +12847,39 @@ impl Server {
     }
 
     // ---- zwp_primary_selection_device_manager_v1 -------------------------
-    fn req_primary_selection_manager(&mut self, _ci: usize, id: u32, opcode: u16, r: &mut Reader) -> PResult<bool> {
+    fn req_primary_selection_manager(&mut self, ci: usize, id: u32, opcode: u16, r: &mut Reader) -> PResult<bool> {
+        // Protocol order: create_source=0, get_device=1, destroy=2.  (The
+        // manager object's destroy is the last request, not the first.)
         match opcode {
             0 => {
-                if !r.done() {
-                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "primary manager destroy trailing data"));
-                }
-                Ok(false)
-            }
-            1 => {
                 let new_id = r.u32()?;
                 if !r.done() {
                     return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "primary create_source trailing data"));
                 }
-                self.add_object(_ci, new_id, Obj::PrimarySelectionSource)?;
+                self.add_object(ci, new_id, Obj::PrimarySelectionSource)?;
                 Ok(true)
             }
-            2 => {
+            1 => {
                 let new_id = r.u32()?;
                 let seat = r.u32()?;
                 if !r.done() {
                     return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "primary get_device trailing data"));
                 }
                 if !matches!(
-                    self.clients.get(_ci).and_then(|c| c.as_ref()).and_then(|c| c.objects.get(&seat)),
+                    self.clients.get(ci).and_then(|c| c.as_ref()).and_then(|c| c.objects.get(&seat)),
                     Some(Obj::Seat { .. })
                 ) {
                     return Err(ProtoError::new(id, DISPLAY_INVALID_OBJECT, "primary device needs a wl_seat"));
                 }
-                self.add_object(_ci, new_id, Obj::PrimarySelectionDevice { seat })?;
+                self.add_object(ci, new_id, Obj::PrimarySelectionDevice { seat })?;
+                logline!("WAYLAND-PRIMARY-DEVICE client={} object={} seat={}", ci, new_id, seat);
                 Ok(true)
+            }
+            2 => {
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "primary manager destroy trailing data"));
+                }
+                Ok(false)
             }
             _ => Err(ProtoError::new(id, DISPLAY_INVALID_METHOD, "unknown zwp_primary_selection_device_manager_v1 request")),
         }
@@ -12750,9 +12895,20 @@ impl Server {
                 if mime.as_bytes().len() > MAX_MIME_LEN {
                     return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "primary mime too long"));
                 }
-                if let Some(sel) = self.primary_selection.as_mut() {
-                    if sel.mimes.len() < MAX_PRIMARY_MIMES && !sel.mimes.iter().any(|m| m == &mime) {
-                        sel.mimes.push(mime.clone());
+                let key = SourceKey { client: _ci, object: id };
+                if let Some(entry) = self.primary_source_mimes.iter_mut().find(|(k, _)| *k == key) {
+                    if entry.1.len() < MAX_PRIMARY_MIMES && !entry.1.iter().any(|m| m == &mime) {
+                        entry.1.push(mime.clone());
+                    }
+                } else if self.primary_source_mimes.len() < MAX_CLIENTS * 4 {
+                    self.primary_source_mimes.push((key, alloc::vec![mime.clone()]));
+                }
+                // A source that is already the selection grows its list too.
+                if self.primary_selection.as_ref().and_then(|s| s.source) == Some(key) {
+                    if let Some(sel) = self.primary_selection.as_mut() {
+                        if sel.mimes.len() < MAX_PRIMARY_MIMES && !sel.mimes.iter().any(|m| m == &mime) {
+                            sel.mimes.push(mime.clone());
+                        }
                     }
                 }
                 logline!("WAYLAND-PRIMARY-MIME client={} source={} mime=\"{}\"", _ci, id, mime);
@@ -12783,7 +12939,7 @@ impl Server {
                 {
                     return Err(ProtoError::new(id, DISPLAY_INVALID_OBJECT, "primary set_selection unknown source"));
                 }
-                self.set_primary_selection(ci, source, serial);
+                self.set_primary_selection(ci, source, serial, id);
                 Ok(true)
             }
             1 => {
@@ -12825,7 +12981,7 @@ impl Server {
         }
     }
 
-    fn set_primary_selection(&mut self, ci: usize, source: u32, serial: u32) {
+    fn set_primary_selection(&mut self, ci: usize, source: u32, serial: u32, self_dev: u32) {
         if source == 0 {
             self.primary_selection = None;
             self.broadcast_primary_null();
@@ -12833,13 +12989,19 @@ impl Server {
             return;
         }
         let key = SourceKey { client: ci, object: source };
+        let mimes = self
+            .primary_source_mimes
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, m)| m.clone())
+            .unwrap_or_default();
         self.primary_selection = Some(PrimarySelection {
             source: Some(key),
-            mimes: Vec::new(),
+            mimes,
             serial,
         });
         logline!("WAYLAND-PRIMARY-SET client={} source={} serial={}", ci, source, serial);
-        self.broadcast_primary_offer(ci, key);
+        self.broadcast_primary_offer(ci, key, self_dev);
     }
 
     fn broadcast_primary_null(&mut self) {
@@ -12868,7 +13030,31 @@ impl Server {
         }
     }
 
-    fn broadcast_primary_offer(&mut self, owner: usize, key: SourceKey) {
+    fn broadcast_primary_offer(&mut self, owner: usize, key: SourceKey, self_dev: u32) {
+        // The device object that triggered set_selection is removed from the
+        // object table for the duration of its own dispatch; re-insert a
+        // placeholder so this client is included in the broadcast.
+        let placeholder = self_dev != 0
+            && !self
+                .clients
+                .get(owner)
+                .and_then(|c| c.as_ref())
+                .map(|c| c.objects.contains_key(&self_dev))
+                .unwrap_or(false);
+        if placeholder {
+            let seat = self
+                .clients
+                .get(owner)
+                .and_then(|c| c.as_ref())
+                .and_then(|c| {
+                    c.objects.values().find_map(|o| match o {
+                        Obj::PrimarySelectionDevice { seat } => Some(*seat),
+                        _ => None,
+                    })
+                })
+                .unwrap_or(0);
+            let _ = self.add_object(owner, self_dev, Obj::PrimarySelectionDevice { seat });
+        }
         let mimes = self
             .primary_selection
             .as_ref()
@@ -12892,6 +13078,7 @@ impl Server {
                     .unwrap_or_default()
             })
             .collect();
+        logline!("WAYLAND-PRIMARY-DEVICES n={}", devices.len());
         for (ci, dev) in devices {
             // data_offer(new_id) is server-allocated.
             let Some(offer_id) = self.alloc_server_id(ci) else { continue };
@@ -12917,6 +13104,11 @@ impl Server {
             sel.u32(offer_id);
             self.emit(ci, &mut sel);
             let _ = owner;
+        }
+        if placeholder {
+            if let Some(c) = self.clients.get_mut(owner).and_then(|c| c.as_mut()) {
+                c.objects.remove(&self_dev);
+            }
         }
         logline!(
             "WAYLAND-PRIMARY-OFFER source_client={} source={} mimes={}",
@@ -13032,7 +13224,7 @@ impl Server {
                 {
                     return Err(ProtoError::new(id, protocols::DATA_CONTROL_ERR_USED_SOURCE, "set_primary unknown source"));
                 }
-                self.set_primary_selection(ci, source, 0);
+                self.set_primary_selection(ci, source, 0, id);
                 Ok(true)
             }
             _ => Err(ProtoError::new(id, DISPLAY_INVALID_METHOD, "unknown ext_data_control_device_v1 request")),
@@ -13614,11 +13806,27 @@ impl Server {
     /// Poll timeout for the main loop.  With a frame clock the loop wakes on
     /// the flip event; without one it keeps the historical 20 ms tick.
     pub fn poll_timeout_ms(&self) -> i64 {
-        if self.frame_interval_ms > 0 {
-            -1
-        } else {
-            20
+        if self.frame_interval_ms == 0 {
+            return 20;
         }
+        // Pacing is on.  With damage pending but coalesced into the next
+        // frame, the loop must wake exactly when that frame is due; with no
+        // damage it can block until a client or the DRM flip event arrives.
+        if self.damage.is_empty() {
+            return -1;
+        }
+        let now = self.now_ms();
+        if self.last_present_ms == 0 {
+            return 0;
+        }
+        let elapsed = now.wrapping_sub(self.last_present_ms);
+        let remain = (self.frame_interval_ms as i64) - (elapsed as i64);
+        remain.clamp(0, self.frame_interval_ms as i64)
+    }
+
+    /// Same timeout as a C `int`, for the Linux-ABI frontend's `poll(2)`.
+    pub fn poll_timeout_c(&self) -> c_int {
+        self.poll_timeout_ms() as c_int
     }
 
     pub fn client_slot_for_fd(&self, fd: c_int) -> Option<usize> {

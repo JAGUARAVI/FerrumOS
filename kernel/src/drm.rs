@@ -3650,16 +3650,19 @@ fn queue_flip_event(sequence: u64, tv_usec: u32) {
             g.flip_ev_head = (g.flip_ev_head + 1) % MAX_FLIP_EVENTS as u8;
             g.flip_ev_count -= 1;
         }
+        // struct drm_event_vblank (32 bytes):
+        //   type u32 @0, length u32 @4, user_data u64 @8, sequence u32 @16,
+        //   tv_sec u32 @20, tv_usec u32 @24, crtc_id u32 @28.
         let tail = g.flip_ev_tail as usize;
         let ev = &mut g.flip_events[tail];
         ev[0..4].copy_from_slice(&DRM_EVENT_FLIP_COMPLETE.to_le_bytes());
         ev[4..8].copy_from_slice(&(DRM_EVENT_BYTES as u32).to_le_bytes());
-        ev[8..12].copy_from_slice(&(sequence as u32).to_le_bytes());
+        ev[8..16].copy_from_slice(&(sequence as u64).to_le_bytes()); // user_data
+        ev[16..20].copy_from_slice(&(sequence as u32).to_le_bytes());
         let sec = (crate::pit::uptime_ms() / 1000) as u32;
-        ev[12..16].copy_from_slice(&sec.to_le_bytes());
-        ev[16..20].copy_from_slice(&tv_usec.to_le_bytes());
-        ev[20..24].copy_from_slice(&CRTC_ID.to_le_bytes());
-        ev[24..32].copy_from_slice(&(sequence as u32).to_le_bytes()); // user_data
+        ev[20..24].copy_from_slice(&sec.to_le_bytes());
+        ev[24..28].copy_from_slice(&tv_usec.to_le_bytes());
+        ev[28..32].copy_from_slice(&CRTC_ID.to_le_bytes());
         g.flip_ev_tail = ((tail + 1) % MAX_FLIP_EVENTS) as u8;
         g.flip_ev_count += 1;
     }
