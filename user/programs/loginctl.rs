@@ -47,7 +47,7 @@ fn arg_str(argc: usize, argv: *const *const u8, i: usize) -> Option<&'static [u8
 }
 
 fn usage() -> ! {
-    println!("usage: loginctl [--address PATH] list-sessions|list-users|list-seats|list-inhibitors|create-session PID [SEAT [SERVICE]]|session-status|show-session|show-user|show-seat|lock-session|unlock-session|activate|terminate-session|kill-session|can-poweroff|can-reboot|can-suspend|poweroff|reboot|suspend|inhibit|exit");
+    println!("usage: loginctl [--address PATH] list-sessions|list-users|list-seats|list-inhibitors|lock-sessions|unlock-sessions|create-session PID [SEAT [SERVICE]]|session-status|show-session|show-user|show-seat|lock-session|unlock-session|activate|terminate-session|kill-session|can-poweroff|can-reboot|can-suspend|poweroff|reboot|suspend|inhibit|exit");
     exit(2)
 }
 
@@ -651,6 +651,25 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
                 }
             }
         }
+        // Manager-level lock/unlock: logind's LockSessions/UnlockSessions
+        // emit Lock/Unlock to every active session.  This is the call the
+        // greeter's Lock tool forwards (there is no session of its own).
+        "lock-sessions" => login1::call_manager(&mut c, "LockSessions", "", &[])
+            .map(|m| {
+                if m.kind == wire::TYPE_ERROR { print_error(&m) } else {
+                    println!("LOGINCTL-LOCK-SESSIONS-OK");
+                    0
+                }
+            })
+            .unwrap_or_else(|e| { println!("LOGINCTL-ERROR LockSessions {}", e); 1 }),
+        "unlock-sessions" => login1::call_manager(&mut c, "UnlockSessions", "", &[])
+            .map(|m| {
+                if m.kind == wire::TYPE_ERROR { print_error(&m) } else {
+                    println!("LOGINCTL-UNLOCK-SESSIONS-OK");
+                    0
+                }
+            })
+            .unwrap_or_else(|e| { println!("LOGINCTL-ERROR UnlockSessions {}", e); 1 }),
         "lock-session" => {
             let id = session_id_arg(&rest, 0);
             call(
