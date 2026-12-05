@@ -1,0 +1,9 @@
+== FerrumOS virgl 3D gate (Mesa virgl EGL/GLES2, virtio-gpu-gl)
+  host: QEMU egl-headless on /dev/dri/renderD128
+  staged 53 files into /home/ubuntu/ferrum-worktrees/egl-full/build/virgl-ffs2.img; backend=egl-headless node=/dev/dri/renderD128
+  booted; /disk mounted over virtio-blk
+  guest EGL renderer: virgl (LLVMPIPE (LLVM 20.1.2, 256 bits))
+  PASS EGLImage/dma-buf round trip on the virgl renderer
+  RESULT: PASS
+  log: /home/ubuntu/ferrum-worktrees/egl-full/build/virgl-test.log
+EXIT=0

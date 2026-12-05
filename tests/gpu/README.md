@@ -206,6 +206,40 @@ Non-claims: one full-display plane and texture only, no atomic KMS, scaling,
 overlay/cursor plane or flip event.  This probe does not go through the
 compositor; the compositor path is the next gate.
 
+## EGLImage / dma-buf interop gate (`make test-egl-image`)
+
+`make test-egl-image` runs `tests/gpu/egl_image_probe.c` on
+`virtio-gpu-gl-pci` with the real Mesa `virtio_gpu_dri.so`, and proves the
+EGL surface a toolkit/compositor uses:
+
+* `eglExportDMABUFImageQueryMESA`/`eglExportDMABUFImageMESA` of an FBO
+  render target, with fourcc/planes/modifier/stride/offset and an `fstat`;
+* a CPU map of the exported dma-buf holding the rendered pixels, and a
+  second frame visible on a re-map (no stale frames);
+* `EGL_EXT_image_dma_buf_import` of that fd round-tripping the metadata,
+  `glEGLImageTargetTexture2DOES`, and sampling into a separate FBO;
+* two GLES2 contexts across two surfaces with pixel isolation, a GLES3
+  context with VAOs/`glTexStorage2D`/`glVertexAttribIPointer`/instancing and
+  a drawn-pixel check;
+* `EGL_PLATFORM_GBM_KHR` window, `eglSwapBuffersWithDamageKHR`,
+  `eglSwapBuffers`, and a GBM front-buffer readback;
+* `EGL_KHR_fence_sync` create/wait.
+
+The gate prints the real guest renderer and only reports a virgl pass when
+the renderer starts with `virgl`; `--require-virgl` makes a softpipe
+fallback fail.  Mesa's GBM platform does not advertise
+`EGL_KHR_swap_buffers_with_damage` or answer `EGL_MIN/MAX_SWAP_INTERVAL`; the
+probe records that instead of assuming it.
+
+The gate found and fixed a kernel bug: a **wrapped** virgl texture
+(GBM/EGLImage) sends `size = stride * block size` (one row), and the kernel
+had made that the whole GEM object, so the exported dma-buf was 1 byte and
+every import/mmap failed.  `virtgpu_backing_size` now uses
+`max(size, stride*height*depth*layers*levels)` for non-`PIPE_BUFFER`
+targets.
+
+Evidence: `tests/gpu/evidence-egl-image-2026-12-05/`.
+
 ## Compositor linux-dmabuf scanout gate (`make test-dmabuf`)
 
 `make test-dmabuf` starts the native compositor with `--direct-scanout` and

@@ -1,0 +1,19 @@
+== FerrumFS2 host tools
+    Finished `release` profile [optimized] target(s) in 0.21s
+== Mesa virgl EGL/GBM window -> ADDFB2 direct scanout (BIOS, TCG, virtio-gpu-gl)
+== FerrumOS EGL/GBM KMS gate (Mesa virgl window, virtio-gpu-gl)
+  host: QEMU egl-headless on /dev/dri/renderD128
+  staged 53 files into /home/ubuntu/ferrum-worktrees/egl-full/build/virgl-ffs2.img; backend=egl-headless node=/dev/dri/renderD128
+  booted; /disk mounted over virtio-blk
+  QMP unavailable for the direct virgl scanout: qmp screendump: {'class': 'GenericError', 'desc': 'no surface'}
+  wrote /home/ubuntu/ferrum-worktrees/egl-full/build/egl-gbm-trace.log (8914 bytes)
+  QEMU trace 166 events, 2 set_scanout, 72 res_flush
+    virtio_gpu_cmd_set_scanout id 0, res 0xc0ffee, w 1280, h 800, x 0, y 0
+    virtio_gpu_cmd_set_scanout id 0, res 0x4001, w 1280, h 800, x 0, y 0
+  PASS QEMU bound virgl resource 16385 to scanout 0 and flushed it
+  QMP direct-scanout capture unavailable on this QEMU (no 2D surface for SCANOUT_TEXTURE)
+  PASS Mesa virgl EGL/GBM window -> ADDFB2 -> direct virgl scanout
+  submit counter 0 -> 3
+  RESULT: PASS
+  log: /home/ubuntu/ferrum-worktrees/egl-full/build/virgl-test.log
+EXIT=0

@@ -73,6 +73,9 @@
 #ifndef EGL_IMAGE_PRESERVED_KHR
 #define EGL_IMAGE_PRESERVED_KHR 0x30D2
 #endif
+#ifndef GL_RGBA8
+#define GL_RGBA8 0x8058
+#endif
 #ifndef EGL_SYNC_FENCE_KHR
 #define EGL_SYNC_FENCE_KHR 0x30F9
 #endif
@@ -225,6 +228,18 @@ typedef EGLBoolean (*PFNEGLEXPORTDMABUFIMAGEMESAPROC)(EGLDisplay, EGLImageKHR,
                                                       int *, EGLint *,
                                                       EGLint *);
 typedef void (*PFNGLEGLIMAGETARGETTEXTURE2DOESPROC)(GLenum, GLeglImageOES);
+
+// GLES3 entry points loaded through eglGetProcAddress, so the probe uses the
+// same dispatch a real toolkit sees rather than the link-time stubs.
+typedef void (*PFNGLGENVERTEXARRAYSPROC)(GLsizei, GLuint *);
+typedef void (*PFNGLBINDVERTEXARRAYPROC)(GLuint);
+typedef void (*PFNGLDELETEVERTEXARRAYSPROC)(GLsizei, const GLuint *);
+typedef void (*PFNGLVERTEXATTRIBIPOINTERPROC)(GLuint, GLint, GLenum, GLsizei,
+                                              const void *);
+typedef void (*PFNGLDRAWARRAYSINSTANCEDPROC)(GLenum, GLint, GLsizei, GLsizei);
+typedef void (*PFNGLVERTEXATTRIBDIVISORPROC)(GLuint, GLuint);
+typedef void (*PFNGLTEXSTORAGE2DPROC)(GLenum, GLsizei, GLenum, GLsizei,
+                                      GLsizei);
 
 typedef struct {
     int fourcc, nplanes;
@@ -475,8 +490,10 @@ int main(int argc, char **argv)
                 printf("EGLIMG-DMABUF-MMAP b0=%d b1=%d b2=%d b3=%d "
                        "stride=%d\n",
                        q[0], q[1], q[2], q[3], e1.stride);
-                // ABGR8888 in little-endian memory is R,G,B,A; ARGB8888 is
-                // B,G,R,A.  Accept either and say which the driver exported.
+                // The exported fourcc is Mesa's mapping of the pipe format,
+                // not a promise about the guest byte order: PIPE R8G8B8A8 is
+                // exported as AB24 while the backing holds R,G,B,A.  GL red
+                // is (255,0,0), so R must be first (RGBA) or third (BGRA).
                 int rgba_order = q[0] == 255 && q[1] == 0 && q[2] == 0;
                 int bgra_order = q[2] == 255 && q[1] == 0 && q[0] == 0;
                 if (rgba_order)
@@ -490,6 +507,39 @@ int main(int argc, char **argv)
                 }
                 munmap(pm, (size_t)e1.stride * H);
             }
+            // Second frame through the same EGLImage/dma-buf: a compositor
+            // must see the new rendering, not the first frame.  (No stale
+            // frames across reads.)
+            glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+            glViewport(0, 0, W, H);
+            glClearColor(0.0f, 0.0f, 1.0f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            glFinish();
+            void *pm2 = mmap(NULL, (size_t)e1.stride * H, PROT_READ,
+                             MAP_SHARED, e1.fd, 0);
+            if (pm2 == MAP_FAILED) {
+                printf("EGLIMG-DMABUF-FRAME2-MMAP-FAIL errno=%d\n", errno);
+                failures++;
+            } else {
+                const unsigned char *q =
+                    (const unsigned char *)pm2 +
+                    (size_t)(H - 1 - H / 2) * e1.stride + (W / 2) * 4;
+                // Second frame was cleared to pure blue (0,0,255).
+                int blue = (q[2] == 255 && q[0] == 0 && q[1] == 0) ||
+                           (q[0] == 255 && q[2] == 0 && q[1] == 0);
+                printf("EGLIMG-DMABUF-FRAME2 b0=%d b1=%d b2=%d b3=%d %s\n",
+                       q[0], q[1], q[2], q[3], blue ? "OK" : "STALE");
+                if (blue)
+                    ok("DMABUF-FRAME2-FRESH");
+                else {
+                    printf("EGLIMG-DMABUF-FRAME2-STALE\n");
+                    failures++;
+                }
+                munmap(pm2, (size_t)e1.stride * H);
+            }
+            // Restore the quadrant pattern for the later import checks.
+            glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+            draw_quadrants();
         }
 
         // ---- 2. import the exported fd as a new EGLImage -----------------
@@ -621,6 +671,204 @@ int main(int argc, char **argv)
             ok("CONTEXT-ISOLATION");
         }
         eglDestroySurface(dpy, surf2);
+    }
+
+    // ---- 3b. GLES3 entry points on a second context ----------------------
+    // GTK4/libepoxy and WebKit select GLES3 when it is advertised.  That
+    // reaches a much larger entry-point set than GLES2 (VAOs, texStorage2D,
+    // instanced draws, vertex divisors).  Exercise the ones Mesa's GLES3
+    // dispatch actually routes and render a known colour.
+    {
+        EGLint maj3 = 0;
+        if (eglQueryContext(dpy, ctx2, EGL_CONTEXT_CLIENT_VERSION, &maj3))
+            printf("EGLIMG-GLES3-CONTEXT client_version=%d\n", maj3);
+        else
+            printf("EGLIMG-GLES3-CONTEXT client_version=absent\n");
+        const EGLint ca3[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
+        EGLContext ctx3 = eglCreateContext(dpy, cfg, ctx, ca3);
+        printf("EGLIMG-GLES3-CREATE3 %s\n",
+               ctx3 != EGL_NO_CONTEXT ? "ok" : "fail");
+        if (ctx3 != EGL_NO_CONTEXT)
+            eglQueryContext(dpy, ctx3, EGL_CONTEXT_CLIENT_VERSION, &maj3);
+        printf("EGLIMG-GLES3-CTX3 client_version=%d\n", maj3);
+        EGLContext use3 = ctx3 != EGL_NO_CONTEXT ? ctx3 : ctx2;
+        if (!eglMakeCurrent(dpy, surf, surf, use3)) {
+            printf("EGLIMG-GLES3-MAKECURRENT-FAIL egl=0x%x\n", eglGetError());
+            failures++;
+        } else {
+            // Drop any error a previous section left queued, so this check
+            // reports only this section's calls.
+            while (glGetError() != GL_NO_ERROR) {}
+            const char *ver = (const char *)glGetString(GL_VERSION);
+            int gles3 = ver && (strstr(ver, "OpenGL ES 3") != NULL);
+            printf("EGLIMG-GLES3-VERSION %s %s\n", ver ? ver : "(null)",
+                   gles3 ? "present" : "absent");
+            if (!gles3) {
+                printf("EGLIMG-GLES3-ABSENT (renderer advertises GLES2 only)\n");
+            } else {
+                PFNGLGENVERTEXARRAYSPROC gen_vao =
+                    (PFNGLGENVERTEXARRAYSPROC)eglGetProcAddress(
+                        "glGenVertexArrays");
+                PFNGLBINDVERTEXARRAYPROC bind_vao =
+                    (PFNGLBINDVERTEXARRAYPROC)eglGetProcAddress(
+                        "glBindVertexArray");
+                PFNGLDELETEVERTEXARRAYSPROC del_vao =
+                    (PFNGLDELETEVERTEXARRAYSPROC)eglGetProcAddress(
+                        "glDeleteVertexArrays");
+                PFNGLVERTEXATTRIBIPOINTERPROC attrib_ip =
+                    (PFNGLVERTEXATTRIBIPOINTERPROC)eglGetProcAddress(
+                        "glVertexAttribIPointer");
+                PFNGLDRAWARRAYSINSTANCEDPROC draw_inst =
+                    (PFNGLDRAWARRAYSINSTANCEDPROC)eglGetProcAddress(
+                        "glDrawArraysInstanced");
+                PFNGLVERTEXATTRIBDIVISORPROC divisor =
+                    (PFNGLVERTEXATTRIBDIVISORPROC)eglGetProcAddress(
+                        "glVertexAttribDivisor");
+                PFNGLTEXSTORAGE2DPROC tex_storage =
+                    (PFNGLTEXSTORAGE2DPROC)eglGetProcAddress(
+                        "glTexStorage2D");
+                const char *names[] = {"glGenVertexArrays", "glBindVertexArray",
+                                       "glDeleteVertexArrays",
+                                       "glVertexAttribIPointer",
+                                       "glDrawArraysInstanced",
+                                       "glVertexAttribDivisor",
+                                       "glTexStorage2D"};
+                const void *fns[] = {(const void *)gen_vao,
+                                     (const void *)bind_vao,
+                                     (const void *)del_vao,
+                                     (const void *)attrib_ip,
+                                     (const void *)draw_inst,
+                                     (const void *)divisor,
+                                     (const void *)tex_storage};
+                int all = 1;
+                for (unsigned i = 0; i < sizeof fns / sizeof fns[0]; i++) {
+                    printf("EGLIMG-GLES3-ENTRY %s %s\n", names[i],
+                           fns[i] ? "present" : "absent");
+                    if (!fns[i])
+                        all = 0;
+                }
+                if (!all) {
+                    printf("EGLIMG-GLES3-ENTRY-MISSING\n");
+                    failures++;
+                } else {
+                    ok("GLES3-ENTRIES");
+                    GLuint vao = 0;
+                    gen_vao(1, &vao);
+                    bind_vao(vao);
+                    GLuint stex = 0;
+                    glGenTextures(1, &stex);
+                    glBindTexture(GL_TEXTURE_2D, stex);
+                    tex_storage(GL_TEXTURE_2D, 1, GL_RGBA8, 8, 8);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
+                                    GL_NEAREST);
+                    // Integer vertex attributes with an explicit divisor plus
+                    // an instanced draw: the GLES3 pipeline pieces GTK4's
+                    // libepoxy path touches.
+                    const char *vs3 =
+                        "#version 300 es\n"
+                        "in ivec2 ipos;\n"
+                        "in float icol;\n"
+                        "out float vcol;\n"
+                        "void main(){vcol=icol;"
+                        "gl_Position=vec4(vec2(ipos),0.0,1.0);}";
+                    const char *fs3 =
+                        "#version 300 es\n"
+                        "precision mediump float;\n"
+                        "uniform vec4 ucol;\n"
+                        "in float vcol;\n"
+                        "out vec4 col;\n"
+                        "void main(){col=ucol*vec4(vec3(1.0)*vcol,1.0);}";
+                    GLuint v3 = compile(GL_VERTEX_SHADER, vs3, "VS3");
+                    GLuint f3 = compile(GL_FRAGMENT_SHADER, fs3, "FS3");
+                    GLuint p3 = glCreateProgram();
+                    glAttachShader(p3, v3);
+                    glAttachShader(p3, f3);
+                    glBindAttribLocation(p3, 0, "ipos");
+                    glBindAttribLocation(p3, 1, "icol");
+                    glLinkProgram(p3);
+                    GLint l3 = 0;
+                    glGetProgramiv(p3, GL_LINK_STATUS, &l3);
+                    if (!l3) {
+                        char log[2048];
+                        glGetProgramInfoLog(p3, sizeof log, NULL, log);
+                        printf("EGLIMG-GLES3-LINK-FAIL %s\n", log);
+                        failures++;
+                    }
+                    glUseProgram(p3);
+                    // Drawn colour is deliberately different from the clear.
+                    glUniform4f(glGetUniformLocation(p3, "ucol"), 1.0f, 0.5f,
+                                0.0f, 1.0f);
+                    static const GLbyte ivert[] = {-1, -1, 1, -1, -1, 1, 1, 1};
+                    GLuint vbo = 0;
+                    glGenBuffers(1, &vbo);
+                    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+                    glBufferData(GL_ARRAY_BUFFER, sizeof ivert, ivert,
+                                 GL_STATIC_DRAW);
+                    // GLES3 has no client-side arrays: an attribute pointer
+                    // must be a VBO offset, never a raw host pointer.
+                    attrib_ip(0, 2, GL_BYTE, 0, (const void *)0);
+                    glEnableVertexAttribArray(0);
+                    // Per-vertex positions: divisor 0 (see the note above).
+                    divisor(0, 0);
+                    // A genuinely instanced attribute: one value per draw,
+                    // advanced by glVertexAttribDivisor and consumed by the
+                    // fragment stage.  This exercises instancing without
+                    // degenerating the geometry.
+                    static const GLfloat icol[] = {1.0f};
+                    GLuint ibo = 0;
+                    glGenBuffers(1, &ibo);
+                    glBindBuffer(GL_ARRAY_BUFFER, ibo);
+                    glBufferData(GL_ARRAY_BUFFER, sizeof icol, icol,
+                                 GL_STATIC_DRAW);
+                    glVertexAttribPointer(1, 1, GL_FLOAT, GL_FALSE, 0,
+                                          (const void *)0);
+                    glEnableVertexAttribArray(1);
+                    divisor(1, 1);
+                    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+                    glViewport(0, 0, W, H);
+                    glClearColor(0.25f, 0.5f, 0.75f, 1.0f);
+                    glClear(GL_COLOR_BUFFER_BIT);
+                    glFinish();
+                    draw_inst(GL_TRIANGLE_STRIP, 0, 4, 1);
+                    glFinish();
+                    GLenum e3 = glGetError();
+                    if (e3 != GL_NO_ERROR) {
+                        printf("EGLIMG-GLES3-GLERROR 0x%x\n", e3);
+                        failures++;
+                    } else {
+                        ok("GLES3-DRAW");
+                        unsigned char px[4] = {0, 0, 0, 0};
+                        glReadPixels(W / 2, H / 2, 1, 1, GL_RGBA,
+                                     GL_UNSIGNED_BYTE, px);
+                        printf("EGLIMG-GLES3-DRAWN rgba=%d,%d,%d,%d want="
+                               "255,128,0 (clear was 64,128,191)\n", px[0],
+                               px[1], px[2], px[3]);
+                        if (px[0] == 255 && px[1] == 128 && px[2] == 0)
+                            ok("GLES3-DRAWN-PIXEL");
+                        else {
+                            printf("EGLIMG-GLES3-DRAWN-MISMATCH\n");
+                            failures++;
+                        }
+                    }
+                    divisor(1, 0);
+                    glBindBuffer(GL_ARRAY_BUFFER, 0);
+                    glDeleteBuffers(1, &ibo);
+                    glDeleteBuffers(1, &vbo);
+                    glUseProgram(0);
+                    bind_vao(0);
+                    del_vao(1, &vao);
+                    glDeleteProgram(p3);
+                    glDeleteTextures(1, &stex);
+                }
+            }
+            if (ctx3 != EGL_NO_CONTEXT)
+                eglDestroyContext(dpy, ctx3);
+            // Back to the GLES2 context for the context-switch checks.
+            if (!eglMakeCurrent(dpy, surf, surf, ctx)) {
+                printf("EGLIMG-GLES2-BACK-FAIL egl=0x%x\n", eglGetError());
+                failures++;
+            }
+        }
     }
 
     // ---- 4. EGL fence sync (advisory: record presence/behaviour) ---------

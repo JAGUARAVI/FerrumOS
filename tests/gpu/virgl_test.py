@@ -833,6 +833,19 @@ def run_egl_image_gate(args, caps: dict) -> None:
              "EGLIMG-SAMPLE-READBACK done=1" in clean),
             ("after-context-switch",
              "EGLIMG-PIXEL AFTER-CONTEXT-SWITCH x=128 y=128" in clean),
+            # A compositor must observe each new frame, not the first one.
+            ("dmabuf-frame2-fresh", "EGLIMG-DMABUF-FRAME2-FRESH OK" in clean),
+            ("gles3-version", "EGLIMG-GLES3-VERSION" in clean),
+            # GLES3 is advertised by this Mesa build; require the entry
+            # points and the instanced draw to work when it is present.
+            ("gles3-entries", ("EGLIMG-GLES3-ENTRIES OK" in clean or
+                               "EGLIMG-GLES3-ABSENT" in clean)),
+            ("gles3-draw", ("EGLIMG-GLES3-DRAW OK" in clean or
+                            "EGLIMG-GLES3-ABSENT" in clean)),
+            # The instanced draw must change the pixel away from the clear
+            # colour; this proves the draw ran, not just that the FBO cleared.
+            ("gles3-drawn", ("EGLIMG-GLES3-DRAWN-PIXEL OK" in clean or
+                             "EGLIMG-GLES3-ABSENT" in clean)),
             ("gbm-egl", "EGLIMG-GBM-EGL version=" in clean),
             ("gbm-window", "EGLIMG-GBM-WINDOW-SURFACE OK" in clean),
             ("gbm-swap-interval",
