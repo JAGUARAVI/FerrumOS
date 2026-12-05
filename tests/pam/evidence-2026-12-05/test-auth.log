@@ -1,0 +1,899 @@
+mkinitrd: build/initrd.img up to date (inputs unchanged)
+[3/7] kernel
+   Compiling ferrum-kernel v0.1.0 (/home/ubuntu/ferrum-worktrees/pam-full/kernel)
+warning: avoid using `.intel_syntax`, Intel syntax is the default
+   --> src/main.rs:124:25
+    |
+124 | core::arch::global_asm!(include_str!("entry.s"));
+    |                         ^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: `#[warn(bad_asm_style)]` on by default
+
+warning: unused `#[macro_use]` import
+  --> src/main.rs:16:1
+   |
+16 | #[macro_use]
+   | ^^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `AtomicU32`
+  --> src/apic.rs:12:38
+   |
+12 | use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+   |                                      ^^^^^^^^^
+
+warning: unused imports: `make_checksum_key` and `make_extent_key`
+  --> src/ffs2.rs:39:43
+   |
+39 |     decode_refcount_key, decode_root_key, make_checksum_key, make_extent_key, TREE_CHECKSUM,
+   |                                           ^^^^^^^^^^^^^^^^^  ^^^^^^^^^^^^^^^
+
+warning: avoid using `.intel_syntax`, Intel syntax is the default
+  --> src/gdt.rs:82:5
+   |
+82 |     include_str!("gdt_load.s")
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: avoid using `.intel_syntax`, Intel syntax is the default
+   --> src/idt.rs:104:25
+    |
+104 | core::arch::global_asm!(include_str!("isr.s"));
+    |                         ^^^^^^^^^^^^^^^^^^^^^
+
+warning: avoid using `.intel_syntax`, Intel syntax is the default
+   --> src/idt.rs:110:1
+    |
+110 | .intel_syntax noprefix
+    | ^^^^^^^^^^^^^^^^^^^^^^
+
+warning: avoid using `.intel_syntax`, Intel syntax is the default
+  --> src/kexec.rs:36:25
+   |
+36 | core::arch::global_asm!(include_str!("kexec_trampoline.s"));
+   |                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: avoid using `.intel_syntax`, Intel syntax is the default
+   --> src/msi.rs:352:1
+    |
+352 | .intel_syntax noprefix
+    | ^^^^^^^^^^^^^^^^^^^^^^
+
+warning: avoid using `.intel_syntax`, Intel syntax is the default
+    --> src/linux.rs:2410:1
+     |
+2410 | .intel_syntax noprefix
+     | ^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unnecessary parentheses around `let` scrutinee expression
+   --> src/pty.rs:979:28
+    |
+979 |     if let Some(Some(p)) = (unsafe { PTYS.get_mut(w.id as usize) }) {
+    |                            ^                                      ^
+    |
+    = note: `#[warn(unused_parens)]` (part of `#[warn(unused)]`) on by default
+help: remove these parentheses
+    |
+979 -     if let Some(Some(p)) = (unsafe { PTYS.get_mut(w.id as usize) }) {
+979 +     if let Some(Some(p)) = unsafe { PTYS.get_mut(w.id as usize) } {
+    |
+
+warning: unnecessary parentheses around `let` scrutinee expression
+   --> src/unix_socket.rs:250:32
+    |
+250 |         if let Some(Some(e)) = (unsafe { ENDPOINTS.get_mut(w.id as usize) }) {
+    |                                ^                                           ^
+    |
+help: remove these parentheses
+    |
+250 -         if let Some(Some(e)) = (unsafe { ENDPOINTS.get_mut(w.id as usize) }) {
+250 +         if let Some(Some(e)) = unsafe { ENDPOINTS.get_mut(w.id as usize) } {
+    |
+
+warning: unnecessary parentheses around `let` scrutinee expression
+   --> src/unix_socket.rs:259:32
+    |
+259 |         if let Some(Some(e)) = (unsafe { ENDPOINTS.get_mut(w.write_target as usize) }) {
+    |                                ^                                                     ^
+    |
+help: remove these parentheses
+    |
+259 -         if let Some(Some(e)) = (unsafe { ENDPOINTS.get_mut(w.write_target as usize) }) {
+259 +         if let Some(Some(e)) = unsafe { ENDPOINTS.get_mut(w.write_target as usize) } {
+    |
+
+warning: avoid using `.intel_syntax`, Intel syntax is the default
+   --> src/sched.rs:892:25
+    |
+892 | core::arch::global_asm!(include_str!("sched_asm.s"));
+    |                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: avoid using `.intel_syntax`, Intel syntax is the default
+   --> src/sched.rs:896:1
+    |
+896 | .intel_syntax noprefix
+    | ^^^^^^^^^^^^^^^^^^^^^^
+
+warning: avoid using `.intel_syntax`, Intel syntax is the default
+   --> src/smp.rs:150:25
+    |
+150 | core::arch::global_asm!(include_str!("trampoline.s"));
+    |                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unnecessary parentheses around block return value
+    --> src/syscall.rs:6417:5
+     |
+6417 |     (((token << 8) | (slot as u32 + 1)) as i64)
+     |     ^                                         ^
+     |
+help: remove these parentheses
+     |
+6417 -     (((token << 8) | (slot as u32 + 1)) as i64)
+6417 +     ((token << 8) | (slot as u32 + 1)) as i64
+     |
+
+warning: formatting may not be suitable for sub-register argument
+   --> src/cpu.rs:105:18
+    |
+105 |         "invpcid {kind}, [{desc}]",
+    |                  ^^^^^^
+106 |         kind = in(reg) kind,
+    |                        ---- for this argument
+    |
+    = help: use `{0:e}` to have the register formatted as `eax` (for 4-byte values)
+    = help: or use `{0:r}` to keep the default formatting of `rax` (for 8-byte values)
+    = note: `#[warn(asm_sub_register)]` on by default
+
+warning: formatting may not be suitable for sub-register argument
+   --> src/cpu.rs:118:18
+    |
+118 |         "invpcid {kind}, [{desc}]",
+    |                  ^^^^^^
+119 |         kind = in(reg) kind,
+    |                        ---- for this argument
+    |
+    = help: use `{0:e}` to have the register formatted as `eax` (for 4-byte values)
+    = help: or use `{0:r}` to keep the default formatting of `rax` (for 8-byte values)
+
+warning: unreachable statement
+   --> src/idt.rs:399:9
+    |
+398 |         crate::sched::kill_current(0x80 | vector as i32);
+    |         ------------------------------------------------ any code following this expression is unreachable
+399 |         return;
+    |         ^^^^^^^ unreachable statement
+    |
+    = note: `#[warn(unreachable_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: use of deprecated method `core::sync::atomic::Atomic::<u32>::fetch_update`: renamed to `try_update` for consistency
+   --> src/sched.rs:960:28
+    |
+960 |         let _ = GUI_CLAIMS.fetch_update(
+    |                            ^^^^^^^^^^^^
+    |
+    = note: `#[warn(deprecated)]` on by default
+help: replace the use of the deprecated method
+    |
+960 -         let _ = GUI_CLAIMS.fetch_update(
+960 +         let _ = GUI_CLAIMS.try_update(
+    |
+
+warning: use of deprecated method `core::sync::atomic::Atomic::<u32>::fetch_update`: renamed to `try_update` for consistency
+   --> src/sched.rs:988:28
+    |
+988 |         let _ = GUI_CLAIMS.fetch_update(
+    |                            ^^^^^^^^^^^^
+    |
+help: replace the use of the deprecated method
+    |
+988 -         let _ = GUI_CLAIMS.fetch_update(
+988 +         let _ = GUI_CLAIMS.try_update(
+    |
+
+warning: unreachable expression
+    --> src/sched.rs:3251:5
+     |
+3249 |         f();
+     |         --- any code following this expression is unreachable
+3250 |     }
+3251 |     unsafe { task_exit(0) }
+     |     ^^^^^^^^^^^^^^^^^^^^^^^ unreachable expression
+
+warning: value assigned to `n` is never read
+    --> src/alsa.rs:1572:26
+     |
+1572 |         let mut n: u64 = 0;
+     |                          ^ this value is reassigned later and never used
+...
+1579 |             n = want.min(c.allowed / 4).min(c.fill as u64 / 4);
+     |             -------------------------------------------------- `n` is overwritten here before the previous value is read
+     |
+     = note: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+warning: value assigned to `p` is never read
+   --> src/bpf.rs:337:31
+    |
+337 |     let mut p: *mut BpfProg = core::ptr::null_mut();
+    |                               ^^^^^^^^^^^^^^^^^^^^^ this value is reassigned later and never used
+...
+344 |         p = PROG_SLOTS[i];
+    |         ----------------- `p` is overwritten here before the previous value is read
+
+warning: value assigned to `used` is never read
+   --> src/audio.rs:683:24
+    |
+683 |         let mut used = 0usize;
+    |                        ^^^^^^ this value is reassigned later and never used
+...
+691 |             used = convert_input(c, &buf[..n]);
+    |             ---------------------------------- `used` is overwritten here before the previous value is read
+
+warning: value assigned to `need_pin` is never read
+   --> src/landlock.rs:151:24
+    |
+151 |     let mut need_pin = false;
+    |                        ^^^^^ this value is reassigned later and never used
+...
+177 |         need_pin = true;
+    |         --------------- `need_pin` is overwritten here before the previous value is read
+
+warning: unreachable pattern
+    --> src/linux.rs:2285:13
+     |
+2278 |             crate::fanotify::FD_FANOTIFY => "fanotify",
+     |             ---------------------------- matches all the relevant values
+...
+2285 |             crate::perf::FD_PERF => "perf",
+     |             ^^^^^^^^^^^^^^^^^^^^ no value can reach this
+     |
+     = note: `#[warn(unreachable_patterns)]` (part of `#[warn(unused)]`) on by default
+
+warning: unreachable pattern
+     --> src/linux.rs:12513:9
+      |
+12511 |         crate::perf::FD_PERF => Some((crate::perf::event_poll_ready(id), false, false)),
+      |         -------------------- matches all the relevant values
+12512 |         crate::pipe::FD_INOTIFY => Some((crate::inotify::pending(id), false, false)),
+12513 |         crate::fanotify::FD_FANOTIFY => {
+      |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ no value can reach this
+
+warning: value assigned to `target_node` is never read
+     --> src/linux.rs:18932:40
+      |
+18932 |     let mut target_node: Option<u32> = None;
+      |                                        ^^^^ this value is reassigned later and never used
+...
+18953 |         target_node = Some(node);
+      |         ------------------------ `target_node` is overwritten here before the previous value is read
+
+warning: value assigned to `target_len` is never read
+     --> src/linux.rs:18934:26
+      |
+18934 |     let mut target_len = 0usize;
+      |                          ^^^^^^ this value is reassigned later and never used
+...
+18952 |         target_len = crate::vfs::path_string(node, &mut target_path);
+      |         ------------------------------------------------------------ `target_len` is overwritten here before the previous value is read
+
+warning: unreachable pattern
+     --> src/linux.rs:19723:9
+      |
+19723 |         other => {
+      |         ^^^^^ no value can reach this
+      |
+note: multiple earlier patterns match some of the same values
+     --> src/linux.rs:19723:9
+      |
+19427 |         PR_SET_PDEATHSIG => {
+      |         ---------------- matches some of the same values
+...
+19455 |         PR_GET_PDEATHSIG => {
+      |         ---------------- matches some of the same values
+...
+19468 |         PR_SET_KEEPCAPS => {
+      |         --------------- matches some of the same values
+...
+19486 |         PR_GET_KEEPCAPS => {
+      |         --------------- matches some of the same values
+...
+19723 |         other => {
+      |         ^^^^^ ...and 14 other patterns collectively make this unreachable
+
+warning: unreachable pattern
+     --> src/linux.rs:23001:15
+      |
+22990 |             crate::fanotify::FD_FANOTIFY => info.mode = 0o010600,
+      |             ---------------------------- matches all the relevant values
+...
+23001 |             | crate::perf::FD_PERF
+      |               ^^^^^^^^^^^^^^^^^^^^ no value can reach this
+
+warning: unreachable pattern
+     --> src/linux.rs:37214:9
+      |
+36985 |         187 => sys_readahead(regs),
+      |         --- matches all the relevant values
+...
+37214 |         187 => sys_readahead(regs),
+      |         ^^^ no value can reach this
+
+warning: value assigned to `name` is never read
+     --> src/linux.rs:37374:28
+      |
+37374 |             let mut name = [0u8; 32];
+      |                            ^^^^^^^^^ this value is reassigned later and never used
+...
+37379 |                     name = (*t).name;
+      |                     ---------------- `name` is overwritten here before the previous value is read
+
+warning: unreachable pattern
+    --> src/procfs.rs:3735:9
+     |
+3585 | /         K_ROOT_DIR | K_PID_DIR | K_TASK_DIR | K_NS_DIR | K_FD_DIR | K_FDINFO_DIR
+3586 | |         | K_SYS_NET_DIR => Err(EISDIR),
+     | |_______________________- matches all the relevant values
+...
+3735 |           K_FD_DIR => Err(EISDIR),
+     |           ^^^^^^^^ no value can reach this
+
+warning: unreachable pattern
+   --> src/sysfs.rs:995:9
+    |
+995 |         Some(_) => return None,
+    |         ^^^^^^^ no value can reach this
+    |
+note: multiple earlier patterns match some of the same values
+   --> src/sysfs.rs:995:9
+    |
+971 |         Some("size") => Entry::new(K_BLOCK_SIZE, index),
+    |         ------------ matches some of the same values
+972 |         Some("dev") => Entry::new(K_BLOCK_DEV, index),
+    |         ----------- matches some of the same values
+973 |         Some("ro") => Entry::new(K_BLOCK_RO, index),
+    |         ---------- matches some of the same values
+974 |         Some("uevent") => Entry::new(K_BLOCK_UEVENT, index),
+    |         -------------- matches some of the same values
+...
+995 |         Some(_) => return None,
+    |         ^^^^^^^ ...and 4 other patterns collectively make this unreachable
+
+warning: unreachable pattern
+   --> src/fdtable.rs:370:9
+    |
+361 |         crate::fanotify::FD_FANOTIFY => crate::fanotify::release(id),
+    |         ---------------------------- matches all the relevant values
+...
+370 |         crate::perf::FD_PERF => crate::perf::release(id),
+    |         ^^^^^^^^^^^^^^^^^^^^ no value can reach this
+
+warning: value assigned to `ldt_free` is never read
+    --> src/sched.rs:3669:33
+     |
+3669 |     let mut ldt_free: *mut u8 = core::ptr::null_mut();
+     |                                 ^^^^^^^^^^^^^^^^^^^^^ this value is reassigned later and never used
+...
+3724 |         ldt_free = (*t).ldt as *mut u8;
+     |         ------------------------------ `ldt_free` is overwritten here before the previous value is read
+
+warning: value assigned to `io_free` is never read
+    --> src/sched.rs:3670:32
+     |
+3670 |     let mut io_free: *mut u8 = core::ptr::null_mut();
+     |                                ^^^^^^^^^^^^^^^^^^^^^ this value is reassigned later and never used
+...
+3725 |         io_free = (*t).io_bitmap;
+     |         ------------------------ `io_free` is overwritten here before the previous value is read
+
+warning: value assigned to `frame_len` is never read
+   --> src/virtio_net.rs:335:33
+    |
+335 |             let mut frame_len = 0usize;
+    |                                 ^^^^^^ this value is reassigned later and never used
+336 |             if len > HDR_LEN && len <= BUF_SIZE {
+337 |                 frame_len = len - HDR_LEN;
+    |                 ------------------------- `frame_len` is overwritten here before the previous value is read
+
+warning: type `Domain` is more private than the item `domain_release`
+   --> src/landlock.rs:272:1
+    |
+272 | pub unsafe fn domain_release(dom: *mut Domain) {
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ function `domain_release` is reachable at visibility `pub(crate)`
+    |
+note: but type `Domain` is only usable at visibility `pub(self)`
+   --> src/landlock.rs:201:1
+    |
+201 | struct Domain {
+    | ^^^^^^^^^^^^^
+    = note: `#[warn(private_interfaces)]` on by default
+
+warning: direct cast of function item into an integer
+   --> src/idt.rs:200:26
+    |
+200 |     idt[0x80].set(isr128 as u64, gdt::KERNEL_CS, 3, 0, true);
+    |                          ^^^^^^
+    |
+    = note: `#[warn(function_casts_as_integer)]` on by default
+help: first cast to a pointer `as *const ()`
+    |
+200 |     idt[0x80].set(isr128 as *const () as u64, gdt::KERNEL_CS, 3, 0, true);
+    |                          ++++++++++++
+
+warning: direct cast of function item into an integer
+   --> src/idt.rs:202:24
+    |
+202 |         isr_apic_timer as u64,
+    |                        ^^^^^^
+    |
+help: first cast to a pointer `as *const ()`
+    |
+202 |         isr_apic_timer as *const () as u64,
+    |                        ++++++++++++
+
+warning: direct cast of function item into an integer
+   --> src/idt.rs:209:26
+    |
+209 |         isr_apic_resched as u64,
+    |                          ^^^^^^
+    |
+help: first cast to a pointer `as *const ()`
+    |
+209 |         isr_apic_resched as *const () as u64,
+    |                          ++++++++++++
+
+warning: direct cast of function item into an integer
+   --> src/idt.rs:216:17
+    |
+216 |         isr_tlb as u64,
+    |                 ^^^^^^
+    |
+help: first cast to a pointer `as *const ()`
+    |
+216 |         isr_tlb as *const () as u64,
+    |                 ++++++++++++
+
+warning: direct cast of function item into an integer
+   --> src/idt.rs:223:28
+    |
+223 |         isr_lapic_spurious as u64,
+    |                            ^^^^^^
+    |
+help: first cast to a pointer `as *const ()`
+    |
+223 |         isr_lapic_spurious as *const () as u64,
+    |                            ++++++++++++
+
+warning: suspicious definition of the runtime `memcpy` symbol used by the standard library
+ --> src/libc.rs:8:1
+  |
+8 | pub unsafe extern "C" fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: expected `unsafe extern "C" fn(*mut c_void, *const c_void, usize) -> *mut c_void` (for the current target)
+          found    `unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8`
+  = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memcpy")]`, or `#[link_name = "memcpy"]`
+  = help: allow this lint if the signature is compatible
+  = note: `#[warn(suspicious_runtime_symbol_definitions)]` on by default
+
+warning: suspicious definition of the runtime `memset` symbol used by the standard library
+  --> src/libc.rs:26:1
+   |
+26 | pub unsafe extern "C" fn memset(dst: *mut u8, value: i32, n: usize) -> *mut u8 {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: expected `unsafe extern "C" fn(*mut c_void, i32, usize) -> *mut c_void` (for the current target)
+           found    `unsafe extern "C" fn(*mut u8, i32, usize) -> *mut u8`
+   = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memset")]`, or `#[link_name = "memset"]`
+   = help: allow this lint if the signature is compatible
+
+warning: suspicious definition of the runtime `memmove` symbol used by the standard library
+  --> src/libc.rs:43:1
+   |
+43 | pub unsafe extern "C" fn memmove(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: expected `unsafe extern "C" fn(*mut c_void, *const c_void, usize) -> *mut c_void` (for the current target)
+           found    `unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8`
+   = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memmove")]`, or `#[link_name = "memmove"]`
+   = help: allow this lint if the signature is compatible
+
+warning: suspicious definition of the runtime `memcmp` symbol used by the standard library
+  --> src/libc.rs:66:1
+   |
+66 | pub unsafe extern "C" fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: expected `unsafe extern "C" fn(*const c_void, *const c_void, usize) -> i32` (for the current target)
+           found    `unsafe extern "C" fn(*const u8, *const u8, usize) -> i32`
+   = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "memcmp")]`, or `#[link_name = "memcmp"]`
+   = help: allow this lint if the signature is compatible
+
+warning: suspicious definition of the runtime `bcmp` symbol used by the standard library
+  --> src/libc.rs:80:1
+   |
+80 | pub unsafe extern "C" fn bcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: expected `unsafe extern "C" fn(*const c_void, *const c_void, usize) -> i32` (for the current target)
+           found    `unsafe extern "C" fn(*const u8, *const u8, usize) -> i32`
+   = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "bcmp")]`, or `#[link_name = "bcmp"]`
+   = help: allow this lint if the signature is compatible
+
+warning: suspicious definition of the runtime `strlen` symbol used by the standard library
+  --> src/libc.rs:85:1
+   |
+85 | pub unsafe extern "C" fn strlen(s: *const u8) -> usize {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: expected `unsafe extern "C" fn(*const i8) -> usize` (for the current target)
+           found    `unsafe extern "C" fn(*const u8) -> usize`
+   = help: either fix the signature or remove any attributes like `#[unsafe(no_mangle)]`, `#[unsafe(export_name = "strlen")]`, or `#[link_name = "strlen"]`
+   = help: allow this lint if the signature is compatible
+
+warning: direct cast of function item into an integer
+    --> src/linux.rs:2491:51
+     |
+2491 |         cpu::wrmsr(MSR_LSTAR, linux_syscall_entry as usize as u64);
+     |                                                   ^^^^^^^^
+     |
+help: first cast to a pointer `as *const ()`
+     |
+2491 |         cpu::wrmsr(MSR_LSTAR, linux_syscall_entry as *const () as usize as u64);
+     |                                                   ++++++++++++
+
+warning: variable `PR_SET_VMA` should have a snake case name
+     --> src/linux.rs:19671:9
+      |
+19671 |         PR_SET_VMA => {
+      |         ^^^^^^^^^^ help: convert the identifier to snake case: `pr_set_vma`
+      |
+      = note: `#[warn(non_snake_case)]` (part of `#[warn(nonstandard_style)]`) on by default
+
+warning: direct cast of function item into an integer
+    --> src/module.rs:1008:38
+     |
+1008 |         b"fmod_log" => Some(fmod_log as usize as u64),
+     |                                      ^^^^^^^^
+     |
+help: first cast to a pointer `as *const ()`
+     |
+1008 |         b"fmod_log" => Some(fmod_log as *const () as usize as u64),
+     |                                      ++++++++++++
+
+warning: direct cast of function item into an integer
+    --> src/module.rs:1009:42
+     |
+1009 |         b"fmod_alloc" => Some(fmod_alloc as usize as u64),
+     |                                          ^^^^^^^^
+     |
+help: first cast to a pointer `as *const ()`
+     |
+1009 |         b"fmod_alloc" => Some(fmod_alloc as *const () as usize as u64),
+     |                                          ++++++++++++
+
+warning: direct cast of function item into an integer
+    --> src/module.rs:1010:40
+     |
+1010 |         b"fmod_free" => Some(fmod_free as usize as u64),
+     |                                        ^^^^^^^^
+     |
+help: first cast to a pointer `as *const ()`
+     |
+1010 |         b"fmod_free" => Some(fmod_free as *const () as usize as u64),
+     |                                        ++++++++++++
+
+warning: direct cast of function item into an integer
+    --> src/module.rs:1011:50
+     |
+1011 |         b"fmod_uptime_ms" => Some(fmod_uptime_ms as usize as u64),
+     |                                                  ^^^^^^^^
+     |
+help: first cast to a pointer `as *const ()`
+     |
+1011 |         b"fmod_uptime_ms" => Some(fmod_uptime_ms as *const () as usize as u64),
+     |                                                  ++++++++++++
+
+warning: direct cast of function item into an integer
+    --> src/module.rs:1012:50
+     |
+1012 |         b"fmod_param_get" => Some(fmod_param_get as usize as u64),
+     |                                                  ^^^^^^^^
+     |
+help: first cast to a pointer `as *const ()`
+     |
+1012 |         b"fmod_param_get" => Some(fmod_param_get as *const () as usize as u64),
+     |                                                  ++++++++++++
+
+warning: direct cast of function item into an integer
+    --> src/module.rs:1013:64
+     |
+1013 |         b"fmod_chardev_register" => Some(fmod_chardev_register as usize as u64),
+     |                                                                ^^^^^^^^
+     |
+help: first cast to a pointer `as *const ()`
+     |
+1013 |         b"fmod_chardev_register" => Some(fmod_chardev_register as *const () as usize as u64),
+     |                                                                ++++++++++++
+
+warning: direct cast of function item into an integer
+    --> src/module.rs:1014:68
+     |
+1014 |         b"fmod_chardev_unregister" => Some(fmod_chardev_unregister as usize as u64),
+     |                                                                    ^^^^^^^^
+     |
+help: first cast to a pointer `as *const ()`
+     |
+1014 |         b"fmod_chardev_unregister" => Some(fmod_chardev_unregister as *const () as usize as u64),
+     |                                                                    ++++++++++++
+
+warning: direct cast of function item into an integer
+    --> src/module.rs:1017:47
+     |
+1017 |         b"memcpy" => Some(crate::libc::memcpy as usize as u64),
+     |                                               ^^^^^^^^
+     |
+help: first cast to a pointer `as *const ()`
+     |
+1017 |         b"memcpy" => Some(crate::libc::memcpy as *const () as usize as u64),
+     |                                               ++++++++++++
+
+warning: direct cast of function item into an integer
+    --> src/module.rs:1018:49
+     |
+1018 |         b"memmove" => Some(crate::libc::memmove as usize as u64),
+     |                                                 ^^^^^^^^
+     |
+help: first cast to a pointer `as *const ()`
+     |
+1018 |         b"memmove" => Some(crate::libc::memmove as *const () as usize as u64),
+     |                                                 ++++++++++++
+
+warning: direct cast of function item into an integer
+    --> src/module.rs:1019:47
+     |
+1019 |         b"memset" => Some(crate::libc::memset as usize as u64),
+     |                                               ^^^^^^^^
+     |
+help: first cast to a pointer `as *const ()`
+     |
+1019 |         b"memset" => Some(crate::libc::memset as *const () as usize as u64),
+     |                                               ++++++++++++
+
+warning: direct cast of function item into an integer
+    --> src/module.rs:1020:47
+     |
+1020 |         b"memcmp" => Some(crate::libc::memcmp as usize as u64),
+     |                                               ^^^^^^^^
+     |
+help: first cast to a pointer `as *const ()`
+     |
+1020 |         b"memcmp" => Some(crate::libc::memcmp as *const () as usize as u64),
+     |                                               ++++++++++++
+
+warning: direct cast of function item into an integer
+    --> src/module.rs:1021:43
+     |
+1021 |         b"bcmp" => Some(crate::libc::bcmp as usize as u64),
+     |                                           ^^^^^^^^
+     |
+help: first cast to a pointer `as *const ()`
+     |
+1021 |         b"bcmp" => Some(crate::libc::bcmp as *const () as usize as u64),
+     |                                           ++++++++++++
+
+warning: direct cast of function item into an integer
+    --> src/module.rs:1022:47
+     |
+1022 |         b"strlen" => Some(crate::libc::strlen as usize as u64),
+     |                                               ^^^^^^^^
+     |
+help: first cast to a pointer `as *const ()`
+     |
+1022 |         b"strlen" => Some(crate::libc::strlen as *const () as usize as u64),
+     |                                               ++++++++++++
+
+warning: `ferrum-kernel` (bin "ferrum-kernel") generated 68 warnings (run `cargo fix --bin "ferrum-kernel" -p ferrum-kernel` to apply 27 suggestions)
+    Finished `release` profile [optimized + debuginfo] target(s) in 12m 32s
+      build/kernel.bin 11586888 bytes
+[6/7] FAT32 ESP (64 MiB)
+      ESP: 2 files          11 586 888 bytes
+[7/7] BIOS disk image
+wrote build/ferrum-bios.img: 512 MiB, kernel 11586888 bytes / 22631 sectors, ESP 133120 sectors, efi=yes, fs=yes (LBA 135168, 786432 sectors)
+layout: kernel relocated to LBA 921600 (+22631 sectors), ESP LBA 2048
+[7/7] UEFI disk image
+wrote build/ferrum-uefi.img: 512 MiB, kernel 11586888 bytes / 22631 sectors, ESP 133120 sectors, efi=yes, fs=yes (LBA 135168, 786432 sectors)
+layout: kernel relocated to LBA 921600 (+22631 sectors), ESP LBA 2048
+== auth host primitives (BLAKE2b/Argon2id/PHC/shadow/PAM)
+warning: constant `MIN_M_KIB` is never used
+  --> tests/auth/../../user/auth/argon2.rs:34:11
+   |
+34 | pub const MIN_M_KIB: u32 = 8;
+   |           ^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: constant `SERVICES` is never used
+  --> tests/auth/../../user/auth/pam.rs:35:11
+   |
+35 | pub const SERVICES: [&str; 3] = ["login", "su", "passwd"];
+   |           ^^^^^^^^
+
+warning: method `name` is never used
+  --> tests/auth/../../user/auth/pam.rs:60:12
+   |
+49 | impl PamType {
+   | ------------ method in this implementation
+...
+60 |     pub fn name(self) -> &'static str {
+   |            ^^^^
+
+warning: method `name` is never used
+  --> tests/auth/../../user/auth/pam.rs:89:12
+   |
+78 | impl Control {
+   | ------------ method in this implementation
+...
+89 |     pub fn name(self) -> &'static str {
+   |            ^^^^
+
+warning: method `name` is never used
+   --> tests/auth/../../user/auth/pam.rs:124:12
+    |
+110 | impl Module {
+    | ----------- method in this implementation
+...
+124 |     pub fn name(self) -> &'static str {
+    |            ^^^^
+
+warning: constant `SHADOW_PATH` is never used
+  --> tests/auth/../../user/auth/shadow.rs:33:11
+   |
+33 | pub const SHADOW_PATH: &str = "/etc/shadow";
+   |           ^^^^^^^^^^^
+
+warning: constant `MAX_LINE` is never used
+  --> tests/auth/../../user/auth/shadow.rs:39:11
+   |
+39 | pub const MAX_LINE: usize = 256;
+   |           ^^^^^^^^
+
+warning: method `with_hash` is never used
+  --> tests/auth/../../user/auth/shadow.rs:68:12
+   |
+53 | impl<'a> Entry<'a> {
+   | ------------------ method in this implementation
+...
+68 |     pub fn with_hash(self, hash: &'a str) -> Self {
+   |            ^^^^^^^^^
+
+warning: function `write_file` is never used
+   --> tests/auth/../../user/auth/shadow.rs:434:8
+    |
+434 | pub fn write_file(entries: &[Entry<'_>], out: &mut [u8]) -> Result<usize, Error> {
+    |        ^^^^^^^^^^
+
+warning: 9 warnings emitted
+
+== BLAKE2b ==
+  PASS BLAKE2b-512 RFC 7693 empty
+  PASS BLAKE2b-512 RFC 7693 abc
+  PASS BLAKE2b-512 RFC 7693 quick brown fox
+  PASS BLAKE2b streaming == one-shot across blocks
+== Argon2id ==
+  PASS Argon2id RFC 9106 5.3 pre-hash digest
+  PASS Argon2id RFC 9106 5.3 tag
+  PASS Argon2id reference m=65536,t=2,p=1
+  PASS Argon2id reference m=65536,t=4,p=1
+  PASS Argon2id reference m=256,t=2,p=2
+  PASS Argon2id reference m=65536,t=2,p=1 different password
+  PASS Argon2id rejects undersized work area
+  PASS Argon2id rejects invalid m/t/p
+== PHC ==
+  PASS PHC parse known reference string
+  PASS PHC format matches known reference string
+  PASS PHC verify known reference password
+  PASS PHC verify known reference wrong password
+  PASS PHC rejects missing version
+  PASS PHC rejects wrong version
+  PASS PHC rejects unknown parameter
+  PASS PHC rejects duplicate parameter
+  PASS PHC rejects padded salt
+  PASS PHC rejects trailing field
+  PASS PHC rejects short tag
+  PASS PHC rejects tiny memory
+  PASS PHC rejects too many passes
+  PASS PHC rejects too many lanes
+  PASS PHC rejects non-ASCII
+  PASS constant-time eq equal
+  PASS constant-time eq differing
+== shadow ==
+  PASS shadow parse nine-field line
+  PASS shadow parse file blank/CRLF lines
+  PASS shadow lookup exact name
+  PASS shadow rejects eight fields
+  PASS shadow rejects ten fields
+  PASS shadow rejects reserved non-empty
+  PASS shadow rejects bad lastchg
+  PASS shadow rejects u32 overflow
+  PASS shadow rejects bad name leading digit
+  PASS shadow rejects bad name colon impossible
+  PASS shadow rejects bad hash space
+  PASS shadow rejects comment line
+  PASS shadow rejects empty name
+  PASS shadow rejects duplicate names
+  PASS shadow hash state "!"
+  PASS shadow hash state "!!"
+  PASS shadow hash state "!$argon2id$v=19$bad"
+  PASS shadow hash state "*"
+  PASS shadow hash state "*$argon2id$"
+  PASS shadow hash state ""
+  PASS shadow hash state "$6$salt$hash"
+  PASS shadow hash state "$argon2id$v=16$m=65536,t=2,p=1$c29tZXNhbHQ$AAAA"
+  PASS shadow hash state "plain"
+  PASS shadow locked-without-hash
+  PASS shadow login Ok
+  PASS shadow maximum age expires after boundary day
+  PASS shadow inactive window follows password expiry
+  PASS shadow account expiry is inclusive UTC day
+  PASS shadow lastchg=0 forces a change
+  PASS shadow login denies "!!"
+  PASS shadow login denies "*"
+  PASS shadow login denies ""
+  PASS shadow login denies "$6$x"
+  PASS shadow login denies "bogus"
+  PASS shadow minimum age
+  PASS shadow warn days
+  PASS shadow UTC day conversion
+  PASS shadow lock prefixes hash
+  PASS shadow unlock restores hash
+  PASS shadow lock empty => !!
+  PASS shadow unlock !! => empty
+  PASS shadow unlock !* keeps disabled *
+  PASS shadow writer exact nine-field line
+  PASS shadow writer/parser round-trip
+  PASS shadow mode/owner policy
+== atomic update ==
+  PASS atomic replace real fsync+rename updates content
+  PASS atomic replace leaves mode 0600 and no temp
+  PASS atomic replace step order
+  PASS atomic sync failure leaves old file and removes temp
+  PASS atomic rename failure leaves old file and removes temp
+  PASS atomic directory-sync failure keeps renamed content (durability unknown)
+  NOTE host euid=1000 (uid 0 ownership policy is unit-tested with synthetic triples only)
+== PAM-shaped stack ==
+  PASS pam login fixture parses six rules
+  PASS pam su fixture parses five rules
+  PASS pam passwd fixture parses three rules
+  PASS pam recognises every static module and all four types
+  PASS pam rejects unknown type
+  PASS pam rejects unknown control
+  PASS pam rejects unknown module
+  PASS pam rejects too many args
+  PASS pam rejects unknown unix arg
+  PASS pam rejects env without value
+  PASS pam rejects limits non-numeric
+  PASS pam rejects duplicate rule
+  PASS pam rejects bad arg key
+  PASS pam rejects value too long
+  PASS pam rejects line too long
+  PASS pam control semantics: required success
+  PASS pam control semantics: required failure
+  PASS pam control semantics: requisite failure short-circuits
+  PASS pam control semantics: sufficient success short-circuits
+  PASS pam control semantics: sufficient after required failure cannot grant
+  PASS pam control semantics: subject optional success grants
+  PASS pam control semantics: all optional failures deny
+  PASS pam control semantics: ignored modules fail closed
+  PASS pam control semantics: required success plus optional failure grants
+  PASS pam empty stack denies
+  PASS pam guest execution is explicitly blocked
+== production pipeline ==
+  PASS guest profile PHC header/cost begins with expected prefix
+  PASS guest profile shadow verify correct/wrong
+  PASS guest profile shadow login state Ok
+  PASS 64 MiB policy profile hash/verify on host
+  COST guest argon2id m=31744 KiB (31 MiB), t=3, p=1: 1278 ms host; policy m=65536 KiB (64 MiB), t=3, p=1: 963 ms host
+auth host tests: 110 passed, 0 failed
+== auth login/su/passwd + prompts (PTY, BIOS + UEFI)
+PASS bios: PASS (13 checks, auth-bios.log)
+PASS uefi: PASS (13 checks, auth-uefi.log)
+AUTH: PASS (BIOS + UEFI, 13 checks each)

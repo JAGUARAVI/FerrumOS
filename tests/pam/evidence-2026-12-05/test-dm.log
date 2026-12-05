@@ -1,0 +1,22 @@
+== graphical display manager: boot greeter -> PAM -> desktop -> loginctl -> logout (BIOS, QMP)
+  booted
+  PASS dm, logind and greeter ready; session list filters missing TryExec and Hidden
+  wrote /home/ubuntu/ferrum-worktrees/pam-full/build/dm-greeter-first.png
+  PASS greeter pixels (first): card=(260, 140, 760, 520) button=(804, 490, 180, 48)
+  PASS bad password rejected by PAM and shown by greeter
+  PASS unknown account rejected by PAM; greeter stayed up
+  PASS PAM auth -> kernel session -> logind -> desktop
+  wrote /home/ubuntu/ferrum-worktrees/pam-full/build/dm-desktop.png
+  PASS desktop session pixels
+  PASS loginctl shows the active ferrum session
+  wrote /home/ubuntu/ferrum-worktrees/pam-full/build/dm-greeter-return.png
+  PASS greeter pixels (return): card=(260, 140, 760, 520) button=(804, 490, 180, 48)
+  PASS logout released the logind session and returned to greeter
+  PASS crashing session reaped, logind released, greeter returned
+  wrote /home/ubuntu/ferrum-worktrees/pam-full/build/dm-greeter-power.png
+  PASS greeter pixels (power): card=(260, 140, 760, 520) button=(804, 490, 180, 48)
+  PASS greeter Power off reached logind and powered the VM off
+  wrote /home/ubuntu/ferrum-worktrees/pam-full/build/dm-greeter-reboot.png
+  PASS greeter pixels (reboot): card=(260, 140, 760, 520) button=(804, 490, 180, 48)
+  PASS greeter Reboot button reached logind and restarted the VM
+DM: PASS (boot service -> greeter -> PAM -> desktop -> loginctl -> logout; /home/ubuntu/ferrum-worktrees/pam-full/build/dm-test.log)
