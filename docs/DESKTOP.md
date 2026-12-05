@@ -1741,6 +1741,22 @@ loaded TCG host (two consecutive Sway+GTK sessions in a 1536 MiB guest) is why
 the gate uses a 2 GiB guest; the kernel-side `ENOMEM` on the second nested
 session's shm `mmap` is recorded as a real limit, not hidden.
 
+Baseline status: `make test-dm`, `make test-dm-sddm` and the two package
+gates above were rerun green on this tree.  `make test-dm-gnome` did **not**
+complete: on first attempt it failed at `pkg repo add` with the stale 1 MiB
+index bound (fixed above), and on the rerun it reached and passed the
+in-guest install, the post-install FFS2 fsck, the greeter pixel probes and a
+timed `pkg verify` (3,410 files, 249,879,959 bytes), then failed the GUI
+submit because keystrokes were dropped on the starved TCG host — the
+transcript records only four of the six password characters
+(`33 18 19 19 22 50 15 33 18 19 19 108` instead of two full `ferrum` words)
+and no `GREETER-SESSION-SELECT`, the same burst-input loss `make test-gui`
+documents.  The affected chooser lives in `user/dm/greeter.rs`, which this
+lane never modified, and the run's own `user/dm/session.rs` change is on the
+post-login path, so this is not attributed to it — but it is also not
+evidence, so no GNOME baseline claim is made here.  Smallest next step: rerun
+`python3 tests/desktop/dm_gnome_test.py --gpu require` on an idle host.
+
 The stock Ubuntu 24.04 SDDM 0.20/Qt 5.15.13 binaries were also staged and
 probed, and do **not** replace `/bin/dm`.  `sddm --example-config` loads Qt5
 and prints the complete 0.20 config, so the binaries are real; the greeter
