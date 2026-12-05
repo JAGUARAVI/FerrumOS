@@ -903,7 +903,25 @@ Source of truth: `tools/mkpkg.py`, `tools/mkpkgindex.py`,
 above.  Sizes in section 6 are measurements, not format guarantees; re-run the
 commands for a release.
 
-### 8.1 Whole-tree audit measurements (2026-12-02, QEMU TCG)
+### 8.1 Host CRC-32C acceleration
+
+`tools/mkpkg.py` hashes every payload byte twice per build (once for the
+`FERRPKG1` entry CRC and once for the v2 sidecar/file SHA-256 pass over the
+same chunks) and `tools/mkpkgindex.py` re-verifies each file CRC again.  With
+the 26-package toolchain repository at about 1 GiB, of which the Rust
+`libLLVM` is 208 MiB, the pure-Python table loop was a measurable part of the
+build.  `tools/crc32c.c` is a slicing-by-8 host helper compiled on demand into
+`build/crc32c-host.so` and called through `ctypes`; `tools/mkpkg.py` uses it
+through `crc32c()` and `crc32c_update()` whenever it is available and falls
+back to the Python loop otherwise, so package bytes are identical either way.
+
+The helper is a host build optimisation only: it is not a guest dependency and
+not part of the wire format.  Measured on this workspace: 64 MiB in 0.254 s
+(252 MB/s) against ~4 MB/s for the Python loop, and the accelerated value is
+bit-identical to the Python loop over the same random bytes.  `--self-check`
+still asserts the published `crc32c(b"123456789") == 0xE3069283` vector.
+
+### 8.2 Whole-tree audit measurements (2026-12-02, QEMU TCG)
 
 The whole-tree verifier was measured on a real staged in-guest toolchain
 volume (Clang/LLVM, GCC, CPython, Node, rustc and their headers and shared

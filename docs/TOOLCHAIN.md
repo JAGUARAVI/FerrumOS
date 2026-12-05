@@ -720,6 +720,12 @@ atomic VFS walk.  On a 2048 MiB TCG guest the 26-package tree (5,295 files,
 1,003,025,388 bytes) completed with exit 0 in 815 s guest time; see
 `tests/toolchain/evidence-2026-12-02-bulk-check/`.
 
+The table path itself is proven on the same installed tree:
+`run /bin/pkg verify ferrum-toolchain-llvm` reports
+`pkg: verify OK name=ferrum-toolchain-llvm files=205 bytes=11860944`,
+exits 0 and takes 165.9 s.  That is a package-level CRC/manifest proof, not
+the blocked whole-tree `pkg check`.
+
 ### The block-AIO poll window
 
 `mount::read_at` holds an `IrqSpinLock` across the filesystem read, so a
