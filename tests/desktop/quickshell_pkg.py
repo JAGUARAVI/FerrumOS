@@ -1,32 +1,33 @@
 #!/usr/bin/env python3
-"""Stage, package and verify the QuickShell 0.3.2 desktop closure.
+"""Stage, package and verify the QuickShell 0.3.2 + end-4 desktop closure.
 
-QuickShell is a Qt 6 / QtQuick shell: the `quickshell` binary links
+QuickShell is a Qt 6 / QtQuick shell.  The `quickshell` binary links
 QtCore/Gui/Qml/Quick/QuickControls2/Widgets/WaylandClient/DBus/Network/Svg
 and loads QML modules, Qt platform plugins (`wayland`), wayland shell
-integrations and a QML importer path at runtime.  A single `.fpkg` cannot
-carry the ~900 MiB Qt tree inside the v1/v2 wire bounds, so the closure is
-split exactly like the DE lanes:
+integrations and the QML importer path at runtime.  The end-4
+(dots-hyprland "illogical-impulse") tree additionally imports
+QtQuick.Effects `RectangularShadow` (Qt 6.9+) and Qt5Compat.
 
-    ferrum-qt6-runtime-N    Qt libraries + plugin/importer subtrees
-    ferrum-quickshell       /disk/bin/quickshell + QML modules + the
-                            endpoint QML configuration (the gate's own)
-    ferrum-end4-dots        the end-4/dots-hyprland config tree, scripts,
-                            fonts, matugen templates and the Hyprland
-                            config, adapted to /disk paths
-    ferrum-session          (built by de_packages.py, reused)
+The closure is split like the other DE lanes:
 
-Every package is written with `tools/mkpkg.py`, so the guest `pkg` manager
-parses exactly these bytes.  `--verify` re-reads the emitted `.fpkg` files
-with the same parser the guest uses and checks the metadata sidecar.
+    ferrum-qt6-runtime-N    Qt libraries + plugin trees
+    ferrum-qt6-qml          the Qt QML importer tree
+    ferrum-quickshell       /disk/bin/quickshell + QuickShell QML modules +
+                            the endpoint configuration (the standalone gate)
+    ferrum-end4-dots        the end-4 QML/Hyprland/matugen tree, the KDE
+                            shim modules and the session descriptor
 
-What this tool does NOT claim: it does not build Qt or QuickShell from
-source inside the guest; the host build products are staged.  The QML
-runtime is a real Qt 6.8.3 + QuickShell 0.3.2 pair, not a stub.
+Every package is written with `tools/mkpkg.py --format 2`, so the guest
+`pkg` manager parses exactly these bytes.  `--verify` re-reads the emitted
+`.fpkg` files with the same parser and checks the metadata sidecar.
+
+What this tool does NOT claim: it does not build Qt or QuickShell inside the
+guest; the host build products are staged.  The runtime is a real Qt 6.9.3 +
+QuickShell 0.3.2 pair, not a stub.
 
 Usage:
-    tests/desktop/quickshell_pkg.py --stage-root build/qs-stage --out build/packages
-    tests/desktop/quickshell_pkg.py --verify build/packages
+    tests/desktop/quickshell_pkg.py --out build/quickshell-packages
+    tests/desktop/quickshell_pkg.py --verify build/quickshell-packages
 """
 
 from __future__ import annotations
@@ -42,23 +43,26 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BUILD = os.path.join(ROOT, "build")
-VERSION = "0.3.2"
+QS_VERSION = "0.3.2"
 END4_VERSION = "2026.05.11"
 ARCH = "x86_64"
 LICENSE = "GPL-3.0-or-later"
 MAINTAINER = "FerrumOS desktop <desktop@ferrum.invalid>"
 MKPKG = os.path.join(ROOT, "tools", "mkpkg.py")
 
-# Host build products.  Both are produced by tests/desktop/quickshell/build.sh
-# (Qt via aqtinstall, QuickShell via cmake+ninja) and are git-ignored.
-QT_PREFIX = os.environ.get("FERRUM_QT_PREFIX", "/tmp/opencode/Qt/6.8.3/gcc_64")
-QS_BUILD = os.environ.get("FERRUM_QUICKSHELL_BUILD", "/tmp/opencode/qsbuild")
-QS_SOURCE = os.environ.get("FERRUM_QUICKSHELL_SRC", "/tmp/opencode/qs-full/quickshell")
-DOTS_SOURCE = os.environ.get("FERRUM_END4_SRC", "/tmp/opencode/qs-full/dots-full")
+# Host build products.  Produced by tests/desktop/quickshell/build.sh
+# (Qt via aqtinstall, QuickShell via cmake+ninja); git-ignored.
+QT_PREFIX = os.environ.get("FERRUM_QT_PREFIX",
+                           "/tmp/opencode/Qt/6.9.3/gcc_64")
+QS_BUILD = os.environ.get("FERRUM_QUICKSHELL_BUILD", "/tmp/opencode/qsbuild69")
+QS_SOURCE = os.environ.get("FERRUM_QUICKSHELL_SRC",
+                           "/tmp/opencode/qs-full/quickshell")
+DOTS_SOURCE = os.environ.get("FERRUM_END4_SRC",
+                             "/tmp/opencode/qs-full/dots-full")
 
-# Qt plugin/importer subtrees the shell and the compositor need.  The
-# `platforms/libqwayland-generic.so` client plugin is what makes Qt render
-# through wl_shm on a compositor without linux-dmabuf scanout.
+# Qt plugin subtrees the shell, the platform plugin and the image/icon/tls
+# paths need.  `platforms/libqwayland-generic.so` is the wl_shm client
+# platform; the compositor has no linux-dmabuf, so it must be present.
 QT_PLUGIN_DIRS = [
     "platforms",
     "wayland-shell-integration",
@@ -68,35 +72,11 @@ QT_PLUGIN_DIRS = [
     "iconengines",
     "platforminputcontexts",
     "tls",
+    "networkinformation",
 ]
 
-# QML modules the shell imports at start; Qt's own imports live under
-# `qml/`.  A missing module aborts QML compilation, so the list is explicit
-# and checked by `--verify`.
-QT_QML_MODULES = [
-    "QtQml",
-    "QtQuick",
-    "QtQuick/Controls",
-    "QtQuick/Layouts",
-    "QtQuick/Templates",
-    "QtQuick/Window",
-    "QtQuick/Shapes",
-    "QtQuick/Dialogs",
-    "QtQuick/Effects",
-    "QtQuick/Particles",
-    "QtQuick/VectorImage",
-    "QtQuick/Timeline",
-    "QtQuick/Controls/Basic",
-    "QtQuick/Controls/Fusion",
-    "QtCore",
-    "QtNetwork",
-    "QtQml/Models",
-    "QtQml/WorkerScript",
-]
-
-# Every Qt library the QuickShell binary or a plugin/importer dlopen()s.
-# `ldd` on the binary is the seed; the plugin closure is added from each
-# plugin's own ldd.
+# Every Qt shared library the QuickShell binary or a plugin loads.  `ldd` on
+# the binary is the seed; plugin closures are added from each plugin.
 QT_MIN_LIBS = [
     "libQt6Core.so.6",
     "libQt6Gui.so.6",
@@ -111,6 +91,10 @@ QT_MIN_LIBS = [
     "libQt6QuickDialogs2.so.6",
     "libQt6QuickDialogs2QuickImpl.so.6",
     "libQt6QuickDialogs2Utils.so.6",
+    "libQt6QuickEffects.so.6",
+    "libQt6QuickParticles.so.6",
+    "libQt6QuickVectorImage.so.6",
+    "libQt6QuickTimeline.so.6",
     "libQt6QmlMeta.so.6",
     "libQt6QmlModels.so.6",
     "libQt6QmlWorkerScript.so.6",
@@ -122,6 +106,51 @@ QT_MIN_LIBS = [
     "libQt6WaylandClient.so.6",
     "libQt6XcbQpa.so.6",
     "libQt6ShaderTools.so.6",
+    "libQt6Core5Compat.so.6",
+    "libQt6Positioning.so.6",
+    "libQt6PositioningQuick.so.6",
+    "libQt6Multimedia.so.6",
+]
+
+# QML modules kept from the Qt importer tree.  Everything else (Qt3D, WebEngine,
+# examples, ...) is not part of this closure.  QtQuick and QtQuick/Controls
+# alone are ~13 MiB, so the tree is copied rather than listed file by file.
+QT_QML_MODULES = [
+    "QtQml",
+    "QtQuick",
+    "QtCore",
+    "QtNetwork",
+    "QtTest",
+    "QtWayland",
+    "Qt5Compat",
+    "QtPositioning",
+    "QtMultimedia",
+]
+
+# QML modules that must exist for `--verify` (the actual imports of the
+# endpoint panel plus the end-4 tree); a missing one aborts QML compilation
+# at runtime instead of failing here, so the gate checks them explicitly.
+QT_QML_REQUIRED = [
+    "QtQuick",
+    "QtQuick/Controls",
+    "QtQuick/Controls/Basic",
+    "QtQuick/Controls/Material",
+    "QtQuick/Controls/FluentWinUI3",
+    "QtQuick/Layouts",
+    "QtQuick/Window",
+    "QtQuick/Shapes",
+    "QtQuick/Effects",
+    "QtQuick/Particles",
+    "QtQuick/VectorImage",
+    "QtQuick/Timeline",
+    "QtQuick/Dialogs",
+    "Qt5Compat/GraphicalEffects",
+    "QtPositioning",
+    "QtQml",
+    "QtQml/Models",
+    "QtQml/WorkerScript",
+    "QtCore",
+    "QtNetwork",
 ]
 
 
@@ -184,11 +213,11 @@ def collect_runtime(path: str) -> None:
 
 def copy_into(tree: str, src: str, rel: str) -> None:
     dst = os.path.join(tree, rel)
-    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    os.makedirs(os.path.dirname(dst) or tree, exist_ok=True)
     if os.path.isdir(src):
-        shutil.copytree(src, dst, dirs_exist_ok=True)
+        shutil.copytree(src, dst, symlinks=True, dirs_exist_ok=True)
     else:
-        shutil.copy2(src, dst)
+        shutil.copy2(src, dst, follow_symlinks=False)
 
 
 def make_stage(stage_root: str, name: str) -> str:
@@ -199,11 +228,11 @@ def make_stage(stage_root: str, name: str) -> str:
     return stage
 
 
-def write_manifest(stage: str, name: str, desc: str,
+def write_manifest(stage: str, name: str, version: str, desc: str,
                    depends: list[str] | None = None) -> str:
     man = {
         "name": name,
-        "version": VERSION,
+        "version": version,
         "description": desc,
         "license": LICENSE,
         "maintainer": MAINTAINER,
@@ -211,77 +240,80 @@ def write_manifest(stage: str, name: str, desc: str,
     }
     if depends:
         man["depends"] = depends
-    path = stage.rstrip("/") + ".json"
+    if len(man["description"]) > 256:
+        man["description"] = man["description"][:253] + "..."
+    path = stage.rstrip("/") + "-manifest.json"
     with open(path, "w", encoding="utf-8") as f:
         json.dump(man, f, indent=2, sort_keys=True)
         f.write("\n")
     return path
 
 
-def emit(out_dir: str, stage: str, name: str) -> str:
-    manifest = stage.rstrip("/") + ".json"
-    fpkg = os.path.join(out_dir, f"{name}-{VERSION}-{ARCH}.fpkg")
+def emit(out_dir: str, stage: str, name: str, version: str) -> list[str]:
+    manifest = stage.rstrip("/") + "-manifest.json"
+    fpkg = os.path.join(out_dir, f"{name}-{version}-{ARCH}.fpkg")
     run([sys.executable, MKPKG, "--root", stage, "--manifest", manifest,
-         "--out", fpkg])
-    return fpkg
+         "--out", fpkg, "--format", "2"])
+    files = [fpkg]
+    side = fpkg[:-5] + ".meta.json"
+    if os.path.exists(side):
+        files.append(side)
+    return files
 
 
 # ---------------------------------------------------------------------------
-# Qt 6 runtime closure
+# Qt runtime closure
 # ---------------------------------------------------------------------------
 
 def qt_libs() -> list[str]:
-    """Find the Qt shared libraries in the aqt prefix."""
     lib_dir = os.path.join(QT_PREFIX, "lib")
     found: list[str] = []
+    missing: list[str] = []
     for name in QT_MIN_LIBS:
         p = os.path.join(lib_dir, name)
         if not os.path.exists(p):
-            real = sorted(glob.glob(os.path.join(lib_dir, name + ".*")))
-            real = [r for r in real if not r.endswith(".prl")]
-            if not real:
-                fail(f"missing Qt library {name} under {lib_dir}; "
-                     "run tests/desktop/quickshell/build.sh")
-            p = real[0]
-        found.append(p)
+            missing.append(name)
+            continue
+        found.append(os.path.realpath(p))
+    if missing:
+        fail(f"missing Qt libraries under {lib_dir}: {missing}; "
+             "run tests/desktop/quickshell/build.sh")
     return found
 
 
-def stage_qt(tree: str) -> None:
-    libs = qt_libs()
-    for p in libs:
-        # Real SONAME linkage: copy the file under its SONAME and the
-        # unversioned dev symlink is not needed at runtime.
+def stage_qt_runtime(tree: str) -> None:
+    for p in qt_libs():
         collect_runtime(p)
-        copy_into(tree, p, "lib/" + os.path.basename(
-            os.path.realpath(p)).replace(".", ".", 1))
-    # aqt/Ubuntu Qt is built without an rpath; the binary resolves via
-    # LD_LIBRARY_PATH=/disk/lib:/disk/lib64 exactly like the DE lanes.
     for rel in QT_PLUGIN_DIRS:
         src = os.path.join(QT_PREFIX, "plugins", rel)
         if not os.path.isdir(src):
             continue
         for entry in sorted(os.listdir(src)):
             p = os.path.join(src, entry)
-            if not os.path.isfile(p):
-                continue
-            if not entry.endswith(".so"):
+            if not os.path.isfile(p) or ".so" not in entry:
                 continue
             collect_runtime(p)
-            copy_into(tree, p, "lib/qt6/plugins/" + rel + "/" + entry)
-    qml = os.path.join(QT_PREFIX, "qml")
-    if not os.path.isdir(qml):
-        fail(f"missing QML module tree {qml}")
-    for rel in QT_QML_MODULES:
-        src = os.path.join(qml, rel)
-        if not os.path.isdir(src):
-            fail(f"missing QML module {rel} under {qml}")
-        copy_into(tree, src, "lib/qt6/qml/" + rel)
-    # qt.conf tells the Qt core where plugins/qml live relative to the
-    # library directory; without it the plugin path is host-absolute.
-    with open(os.path.join(tree, "lib/qt6/qt.conf"), "w",
+    # qt.conf tells Qt where plugins/qml live relative to the library dir;
+    # without it the plugin path is the host-absolute build prefix.
+    with open(os.path.join(tree, "lib", "qt6", "qt.conf"), "w",
               encoding="utf-8") as f:
         f.write("[Paths]\nPrefix=..\nPlugins=plugins\nQml=qml\n")
+
+
+def stage_qt_qml(tree: str) -> None:
+    qml_root = os.path.join(QT_PREFIX, "qml")
+    if not os.path.isdir(qml_root):
+        fail(f"missing Qt QML tree {qml_root}")
+    for rel in QT_QML_MODULES:
+        src = os.path.join(qml_root, rel)
+        if not os.path.isdir(src):
+            fail(f"missing Qt QML module {rel} under {qml_root}; "
+                 "install the qtshadertools/qt5compat/qtpositioning modules")
+        copy_into(tree, src, "lib/qt6/qml/" + rel)
+    for rel in QT_QML_REQUIRED:
+        p = os.path.join(tree, "lib/qt6/qml", rel, "qmldir")
+        if not os.path.exists(p):
+            fail(f"packaged QML module {rel} has no qmldir")
 
 
 # ---------------------------------------------------------------------------
@@ -294,30 +326,46 @@ def stage_quickshell(tree: str) -> None:
         fail(f"missing {exe}; run tests/desktop/quickshell/build.sh")
     collect_runtime(exe)
     copy_into(tree, exe, "bin/quickshell")
-    # Statically linked QML modules are inside the binary; the module
-    # directories are what `qmlimportscanner`/the runtime resolves
-    # `import Quickshell...` against.
     mods = os.path.join(QS_BUILD, "qml_modules")
     if not os.path.isdir(mods):
         fail(f"missing QML module output {mods}")
     copy_into(tree, mods, "lib/qt6/qml")
-    # Default endpoint configuration: a minimal layer-shell panel.  The
-    # end-4 tree is packaged separately and is not this file.
     cfg = os.path.join(ROOT, "system", "quickshell", "endpoint")
     if not os.path.isdir(cfg):
         fail(f"missing endpoint config {cfg}")
     copy_into(tree, cfg, "share/quickshell/endpoint")
     copy_into(tree, os.path.join(ROOT, "system", "quickshell",
                                  "quickshell.desktop"),
-              "usr/share/applications/quickshell.desktop")
+              "share/applications/quickshell.desktop")
 
 
 def stage_end4(tree: str) -> None:
-    """end-4/dots-hyprland config tree adapted to FerrumOS paths."""
+    """The adapted end-4 tree, the KDE shims and the session descriptor."""
     src = os.path.join(ROOT, "system", "end4")
     if not os.path.isdir(src):
-        fail(f"missing adapted end-4 tree {src}")
-    copy_into(tree, src, ".")
+        fail(f"missing adapted end-4 tree {src}; run "
+             "tests/desktop/end4_adapt.py UPSTREAM_CHECKOUT")
+    copy_into(tree, os.path.join(src, "quickshell", "ii"),
+              "share/quickshell/ii")
+    copy_into(tree, os.path.join(src, "hypr"), "etc/hypr")
+    copy_into(tree, os.path.join(src, "matugen"), "etc/xdg/matugen")
+    copy_into(tree, os.path.join(src, "fontconfig"), "etc/fonts/conf.d")
+    copy_into(tree, os.path.join(src, "icons"), "share/icons/hicolor")
+    copy_into(tree, os.path.join(src, "LICENSE"),
+              "share/licenses/end4-dots/LICENSE")
+    # QuickShell uses `qs:...` for its own imports and the config root for
+    # `qs.modules...`; the tree is installed whole, so no symlink is needed.
+    shims = os.path.join(ROOT, "system", "quickshell", "qml-shims")
+    if os.path.isdir(shims):
+        copy_into(tree, shims, "lib/qt6/qml")
+    copy_into(tree, os.path.join(ROOT, "system", "sessions",
+                                 "wayland-sessions", "end4.desktop"),
+              "share/wayland-sessions/end4.desktop")
+    # end-4 uses the Quickshell IPC socket and per-user dirs; the launcher
+    # wrapper makes the pinned config path explicit and finds `qs` on PATH.
+    wrapper = os.path.join(ROOT, "system", "quickshell", "end4-session.sh")
+    copy_into(tree, wrapper, "bin/end4-session")
+    os.chmod(os.path.join(tree, "bin/end4-session"), 0o755)
 
 
 # ---------------------------------------------------------------------------
@@ -328,13 +376,11 @@ def package_qt_runtime(out_dir: str, stage_root: str) -> list[str]:
     items = sorted(RUNTIME.items())
     if not items:
         fail("Qt runtime closure is empty")
-    # Two packages: the huge Qt libraries+ICU split from the small plugin
-    # and QML trees keeps every entry under the v2 per-entry bound.
     chunks: list[list[tuple[str, str]]] = [[], []]
     total = [0, 0]
     for rel, src in items:
         size = os.path.getsize(src)
-        idx = 0 if total[0] + size < 180 * 1024 * 1024 else 1
+        idx = 0 if total[0] + size < 200 * 1024 * 1024 else 1
         chunks[idx].append((rel, src))
         total[idx] += size
     names: list[str] = []
@@ -345,10 +391,12 @@ def package_qt_runtime(out_dir: str, stage_root: str) -> list[str]:
         stage = make_stage(stage_root, name)
         for rel, src in chunk:
             copy_into(stage, src, rel)
-        write_manifest(stage, name,
-                       f"FerrumOS Qt 6.8.3 runtime closure {i} "
-                       "(Core/Gui/Qml/Quick/Wayland/DBus)")
-        names.append(emit(out_dir, stage, name))
+        write_manifest(stage, name, "6.9.3",
+                       f"FerrumOS Qt 6.9.3 runtime closure {i} "
+                       "(Core/Gui/Qml/Quick/Wayland/DBus/Network/Svg/"
+                       "ShaderTools)")
+        names.append(name)
+        emit(out_dir, stage, name, "6.9.3")
     return names
 
 
@@ -359,29 +407,41 @@ def build_packages(out_dir: str, stage_root: str) -> list[str]:
     os.makedirs(out_dir, exist_ok=True)
     os.makedirs(stage_root, exist_ok=True)
     RUNTIME.clear()
-    pkgs: list[str] = []
+    emitted: list[str] = []
 
     qt_stage = make_stage(stage_root, "ferrum-qt6-runtime")
-    stage_qt(qt_stage)
-    # Move the file payload out of the stage into RUNTIME so the splitter
-    # owns the copy; the libraries are recomputed from the same closure.
+    stage_qt_runtime(qt_stage)
     shutil.rmtree(qt_stage)
-    pkgs.extend(package_qt_runtime(out_dir, stage_root))
+    qt_names = package_qt_runtime(out_dir, stage_root)
+
+    qml_stage = make_stage(stage_root, "ferrum-qt6-qml")
+    stage_qt_qml(qml_stage)
+    write_manifest(qml_stage, "ferrum-qt6-qml", "6.9.3",
+                   "Qt 6.9.3 QML importer tree (Quick/Controls/Effects/"
+                   "5Compat/Positioning)")
+    emitted.append("ferrum-qt6-qml")
+    emit(out_dir, qml_stage, "ferrum-qt6-qml", "6.9.3")
 
     qs_stage = make_stage(stage_root, "ferrum-quickshell")
     stage_quickshell(qs_stage)
-    write_manifest(qs_stage, "ferrum-quickshell",
+    # The QuickShell binary links the Qt runtime; its QML modules also
+    # import the Qt QML tree, so both runtime packages are dependencies.
+    write_manifest(qs_stage, "ferrum-quickshell", QS_VERSION,
                    "QuickShell 0.3.2 QtQuick Wayland shell + endpoint panel",
-                   depends=["ferrum-qt6-runtime-1"])
-    pkgs.append(emit(out_dir, qs_stage, "ferrum-quickshell"))
+                   depends=qt_names + ["ferrum-qt6-qml"])
+    emitted.append("ferrum-quickshell")
+    emit(out_dir, qs_stage, "ferrum-quickshell", QS_VERSION)
 
     end4_stage = make_stage(stage_root, "ferrum-end4-dots")
     stage_end4(end4_stage)
-    write_manifest(end4_stage, "ferrum-end4-dots",
-                   "end-4/dots-hyprland illogical-impulse config tree",
+    write_manifest(end4_stage, "ferrum-end4-dots", END4_VERSION,
+                   "end-4/dots-hyprland illogical-impulse config tree, "
+                   "matugen, Hyprland config and session descriptor "
+                   "(adapted to FerrumOS paths)",
                    depends=["ferrum-quickshell"])
-    pkgs.append(emit(out_dir, end4_stage, "ferrum-end4-dots"))
-    return pkgs
+    emitted.append("ferrum-end4-dots")
+    emit(out_dir, end4_stage, "ferrum-end4-dots", END4_VERSION)
+    return emitted
 
 
 # ---------------------------------------------------------------------------
@@ -394,16 +454,19 @@ def verify(out_dir: str) -> int:
     if not fpkg_files:
         fail(f"no .fpkg files under {out_dir}")
     rc = 0
+    total = 0
     for path in fpkg_files:
         r = subprocess.run([sys.executable, MKPKG, "--verify", path],
                            capture_output=True, text=True)
         status = "OK" if r.returncode == 0 else "FAIL"
         if r.returncode != 0:
             rc = 1
+        total += os.path.getsize(path)
         out(f"  {status} {os.path.basename(path)} "
             f"{os.path.getsize(path)} bytes sha256={sha256_file(path)}")
         if r.returncode != 0:
             out(r.stdout[-2000:] + r.stderr[-2000:])
+    out(f"  {len(fpkg_files)} packages, {total // (1024 * 1024)} MiB")
     return rc
 
 
@@ -418,8 +481,7 @@ def main() -> int:
         return verify(args.verify)
     pkgs = build_packages(args.out, args.stage_root)
     for p in pkgs:
-        out(f"  package {os.path.basename(p)}: {os.path.getsize(p)} bytes "
-            f"sha256={sha256_file(p)}")
+        out(f"  package {p}")
     return verify(args.out)
 
 

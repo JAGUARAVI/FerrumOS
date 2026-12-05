@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=end-4 (illogical-impulse)
+Comment=Visible upstream end-4/dots-hyprland QuickShell configuration on the FerrumOS Wayland session
+Exec=/disk/bin/end4-session
+TryExec=/disk/bin/quickshell
+Type=Application
+DesktopNames=Hyprland
+X-Ferrum-Abi=linux
+X-Ferrum-Shell-Config=/disk/share/quickshell/ii
