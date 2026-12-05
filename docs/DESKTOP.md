@@ -1704,13 +1704,22 @@ code the guest verifies):
 - the greeter Power tool reaches logind (`SDDM-POWER-CAN action=PowerOff
   result=yes`, `SDDM-POWER action=PowerOff`, `LOGIND-POWER
   action=poweroff`), QEMU exits, and the host `fsck`/`hostfs --check` accepts
-  the extracted FFS2 partition.
+  the extracted FFS2 partition;
+- the image is built from the real `ferrum-sddm` payload: the gate fails if
+  `/bin/sddm`, `/bin/sddm-greeter` or `/etc/pam.d/ferrum-sddm` in the
+  `.fpkg` differ byte-for-byte from the binaries it boots, and it requires
+  the kernel's own `sddm: autostart enabled by /disk/etc/sddm.enabled` line
+  from the flag the package installs (no manual `sddm` command).  That check
+  found a real defect: the flag was staged under `/etc/ferrum/`, where
+  `shell.rs` never looks, so the installed package could not have started.
 
 `make test-gdm-full` proves the second package: the GDM greeter paints its
 card/account pane, `ferrum` authenticates through `/etc/pam.d/gdm-password`,
 the selected Sway session starts as a logind session, logout returns to the
-greeter with the account remembered (`GDM-STATE-SAVE ... ok=1`), and the Power
-tool powers off through logind.
+greeter with the account remembered (`GDM-STATE-SAVE ... ok=1`), its Lock tool
+is required to reach logind (`GDM-LOCK-NONE` when no session is live, as in
+the SDDM lane), and the Power tool powers off through logind.  It applies the
+same payload-identity and kernel-autostart checks against `ferrum-gdm`.
 
 The first green SDDM run is recorded in `build/sddm-full-run.log` with
 captures [the Breeze-shaped SDDM greeter](screenshot-sddm-greeter.png) and
@@ -1718,9 +1727,13 @@ captures [the Breeze-shaped SDDM greeter](screenshot-sddm-greeter.png) and
 `build/sddm-full-evidence.json` with `result: PASS`; the GDM lane's captures
 are [the GDM-shaped greeter](screenshot-gdm-greeter.png) and
 `build/gdm-return.png`.  The builds were committed before each long gate, and
-both gates finish with a host FFS2 check of the extracted partition.  Both gates are opt-in while the tree is being merged; they do
-not replace `make test-dm`, `make test-dm-sddm`, `make test-dm-sway` or
-`make test-dm-gnome`, and none of those were weakened.
+both gates finish with a host FFS2 check of the extracted partition.  Those
+captures and runs predate the boot-flag and payload-identity checks above, so
+the current gates are strictly stronger; the recorded PASS lines remain the
+description of the login/logout/power path they exercise.  Both gates are
+opt-in while the tree is being merged; they do not replace `make test-dm`,
+`make test-dm-sddm`, `make test-dm-sway` or `make test-dm-gnome`, and none of
+those were weakened.
 
 Non-claims for this lane: no Qt/QML/`sddm-helper` source compatibility, no
 upside-down SDDM plugin/theme ecosystem, no GDM/gnome-session source
