@@ -1352,6 +1352,51 @@ static int check_proc_stat(void) {
         fail("procstat: processes=%lld", processes);
     if (running < 1)
         fail("procstat: procs_running=%lld", running);
+    /* The aggregate cpu row must be the sum of the per-CPU rows: every
+     * per-CPU reader (top, htop, mpstat) derives the total this way, so a
+     * mismatch means the system disagrees with itself about CPU time.  The
+     * four columns are user,nice,system,idle; this kernel has no iowait,
+     * irq, softirq or steal accounting, so those are absent on both. */
+    {
+        const char *agg = line_start(buf, "cpu ");
+        long long tot[4] = {0, 0, 0, 0};
+        {
+            const char *q = agg + 4;
+            for (int i = 0; i < 4 && *q; i++)
+                tot[i] = strtoll(q, (char **)&q, 10);
+        }
+        long long sum[4] = {0, 0, 0, 0};
+        const char *p = buf;
+        int ncpu = 0;
+        while ((p = line_start(p, "cpu")) != NULL) {
+            if (p[3] < '0' || p[3] > '9') {
+                p++;
+                continue;
+            }
+            const char *q = p;
+            while (*q && *q != ' ')
+                q++;
+            for (int i = 0; i < 4 && *q; i++)
+                sum[i] += strtoll(q, (char **)&q, 10);
+            ncpu++;
+            p = q;
+        }
+        if (ncpu < 1)
+            fail("procstat: no cpuN rows");
+        /* The aggregate and the cpuN rows are read from one buffer, so an
+         * exact mismatch means the kernel computed them differently; a small
+         * tolerance covers a tick landing between the two accumulations on
+         * a live system (observed as +-1 on Linux itself). */
+        for (int i = 0; i < 4; i++) {
+            long long d = sum[i] - tot[i];
+            if (d < 0)
+                d = -d;
+            if (d > (long long)ncpu * 8)
+                fail("procstat: cpu col %d total %lld != sum(cpuN) %lld", i,
+                     tot[i], sum[i]);
+        }
+    }
+
     printf("PROCSYS-PROCSTAT-OK intr=%lld ctxt=%lld btime=%lld processes=%lld running=%lld\n",
            intr, ctxt, btime, processes, running);
     free(buf);
@@ -1398,6 +1443,23 @@ static int check_misc_files(void) {
     long long pgf = field_ll(buf, "pgfault ");
     if (nrf <= 0 || pgf < 0)
         return fail("vmstat: nr_free_pages=%lld pgfault=%lld", nrf, pgf);
+    /* vmstat's nr_free_pages is the same free memory /proc/meminfo calls
+     * MemFree, in pages instead of KiB.  A runtime that budgets memory from
+     * one file and checks it against the other must see one number. */
+    {
+        char mi[32768];
+        if (read_all("/proc/meminfo", mi, sizeof(mi)) > 0) {
+            long long memfree = field_ll(mi, "MemFree:");
+            long long pages = memfree < 0 ? -1 : memfree / 4;
+            long long d = pages - nrf;
+            if (d < 0)
+                d = -d;
+            // One page of slack covers a tick-sized allocation between reads.
+            if (pages < 0 || d > 4)
+                fail("vmstat: nr_free_pages=%lld != MemFree/4=%lld", nrf,
+                     pages);
+        }
+    }
 
     if (read_all("/proc/devices", buf, sizeof(buf)) <= 0)
         return fail("devices: read errno=%d", errno);
