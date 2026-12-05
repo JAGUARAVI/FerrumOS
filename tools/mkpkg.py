@@ -141,12 +141,54 @@ def _make_crc_table() -> list[int]:
 _CRC_TABLE = _make_crc_table()
 
 
+def _load_fast_crc():
+    """Optional host CRC-32C accelerator (`tools/crc32c.c`).
+
+    A toolchain repository is ~1 GiB and the 208 MiB Rust libLLVM alone is
+    hashed on every build; the pure-Python table loop runs at a few MB/s.  The
+    helper is a best-effort host-build optimisation: when no C compiler is
+    available the module returns None and every caller falls back to the
+    Python loop, so package bytes are identical either way.
+    """
+    try:
+        import crc32c_fast  # tools/ is on sys.path for mkpkgindex.py
+    except ImportError:
+        import importlib.util
+
+        here = os.path.dirname(os.path.abspath(__file__))
+        path = os.path.join(here, "crc32c_fast.py")
+        if not os.path.exists(path):
+            return None
+        spec = importlib.util.spec_from_file_location("crc32c_fast", path)
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules.setdefault("crc32c_fast", mod)
+        try:
+            spec.loader.exec_module(mod)
+        except (OSError, ImportError):
+            return None
+        return mod
+    return crc32c_fast
+
+
+_FAST_CRC = _load_fast_crc()
+
+
 def crc32c(data: bytes) -> int:
+    if _FAST_CRC is not None:
+        fast = _FAST_CRC.crc32c(data)
+        if fast is not None:
+            return fast
     return crc32c_update(0xFFFFFFFF, data) ^ 0xFFFFFFFF
 
 
 def crc32c_update(state: int, data: bytes) -> int:
     """Streaming CRC-32C state update (no state inversion)."""
+    if _FAST_CRC is not None:
+        fast = _FAST_CRC.crc32c_update(state, data)
+        if fast is not None:
+            return fast
     c = state
     for b in data:
         c = _CRC_TABLE[(c ^ b) & 0xFF] ^ (c >> 8)
