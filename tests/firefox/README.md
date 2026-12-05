@@ -19,12 +19,25 @@ export PATH=$HOME/.cargo/bin:/usr/sbin:$PATH
 compat/firefox/fetch.sh                 # pinned SHA-256; ~87 MiB download
 python3 compat/firefox/stage-libs.py    # host ldd closure -> stage/lib
 python3 compat/firefox/stage-profile.py # NSS SQL store + host CA bundle -> stage/profile
+compat/firefox/build-libavcodec.sh      # pinned FFmpeg 7.1 -> stage/ffmpeg
 ```
 
 `stage/lib` is the host `ldd libxul.so` closure (89 libraries).  `stage/lib64`
 contains `ld-linux-x86-64.so.2`.  `stage/manifest.json` records the tarball
 size/hash, bundle file count/bytes, interpreter hash and every library's
 size/hash.  `stage/` and `cache/` are git-ignored.
+
+`stage/ffmpeg` contains the real upstream FFmpeg 7.1 DSOs Firefox's media
+utility process dlopens (`libavcodec.so.61`, `libavutil.so.59`,
+`libswresample.so.5`).  Firefox 160 accepts libavcodec majors 53..63 but the
+media child may read only `/disk/firefox`, `/disk/lib` and `/disk/lib64`, so
+the host `/usr/lib/libavcodec.so.60` is not usable.  The build script pins
+`ffmpeg-7.1.tar.xz` SHA-256
+`40973d44970dbc83ef302b0609f2e74982be2d85916dd2ee7472d30678a7abe6`, disables
+libdrm/VA-API/VDPAU/Vulkan and external autodetection, and records the three
+DSO hashes in `stage/ffmpeg/manifest.json`.  `tests/firefox/evidence-2026-11-30-audio-nss/ffmpeg-link-host.log`
+shows Firefox loading `/tmp/fflibs/libavcodec.so.61` on the host; the guest
+serial shows the same candidate being loaded from `/disk/lib`.
 
 ## Run
 
@@ -619,7 +632,107 @@ HTTP/2/HTTP/3, redirects beyond one 302, proxy/PAC, HSTS, or a general
 network-stack audit.  The error page is proven by the failed handshake and
 the absence of the fixture, not by reading its text.
 
+### Guest NSS client-certificate gate (`window-nss`, PASS 2026-11-30)
 
+`make test-firefox-window-nss` builds a disposable image whose profile has a
+generated PKCS#12 client identity imported into the real `cert9.db`/`key4.db`
+(`pk12util`, then `certutil -M -t u,u,u`), with the test CA imported afterwards
+so it keeps `C,,` trust.  The host fixture server starts its HTTPS listener
+with `ssl.CERT_REQUIRED` and logs the peer certificate subject.
+
+**PASS (BIOS/q35/TCG, sandbox level 3):** the guest completed the mutual-TLS
+handshake and fetched `window-net.html`:
+
+```
+{"event":"request","scheme":"https","path":"/window-net.html","status":200,
+ "client_cert_cn":"FerrumOS NSS Client",
+ "client_cert_serial":"46E134318F5BE3C5C50EEC00E353D785E35307BA"}
+```
+
+QMP 1280x800: visible toplevel `16,48 1128x861`, title `Mozilla Firefox`,
+red/green/blue blocks 189,588 / 189,036 / 110,556 px, white band 88.14% with
+17,466 dark text px; content process `Seccomp: 2`, `NoNewPrivs: 1`, 45
+sandboxed tasks.  The page-controlled title proof is
+`FERRUM-NET https://10.0.2.2:33195/window-net.html`.  Committed evidence:
+`tests/firefox/evidence-2026-11-30-audio-nss/nss-window-pass.{json,log,png}`
+and `firefox-net-server.jsonl`.
+
+The run uses a bounded profile strategy.  The seeded profile is on the writable
+FFS2 image, but direct FFS2 profile writes produced **35–58 s** COW commits and
+timed out before the toplevel map.  The image now also carries a
+`/firefox-profile-ram` variant that differs from the real store only in
+`pkcs11.txt`'s `configdir='/tmp/profile'`; the harness copies it to `/tmp`
+(**8.49 s**) and launches `--profile /tmp/profile`.  The guest then opens the
+real cert9/key4 DBs from RAM with zero `ffs2: slow commit` lines.  This is a
+RAM copy of an FFS2-seeded store, not FFS2 persistence of browser writes.
+
+The host half remains independently proven: `certutil -L` lists
+`Ferrum Client u,u,u`, `certutil -K` lists its RSA key, and the CA is `C,,`.
+
+### Audio gates (`window-audio` blocked at AudioIPC; `window-audio-headless` PASS 2026-11-30)
+
+`make test-firefox-window-audio` adds `window-audio.html` (the same
+red/green/blue/white/text layout as `window-page.html`) plus a deterministic
+784 Hz, 48 kHz, six-second mono WAV.  It stages the native
+`/disk/bin/pulseaudio` and the host libpulse closure, starts the native server
+with a 256-byte cookie, launches the normal sandboxed e10s window with
+`PULSE_SERVER=unix:/tmp/pulse/native` and `PULSE_COOKIE=/disk/etc/pulse-cookie`,
+and waits for the media element's title to reach `FERRUM-AUDIO DONE`.
+
+**Sandboxed status: BLOCKED at AudioIPC.**  With the staged FFmpeg DSO the
+media element now reaches `LOADING, METADATA, DATA, CANPLAY, PLAYING`, but the
+native server receives **no** `PULSE-CLIENT-ACCEPT`, no `AudioIPC Client`
+thread is created, and the element never reaches `DONE`.  Firefox logs
+`media.cubeb.sandbox: true`; setting the pref false while the content sandbox
+is enabled is overridden (`media.cubeb.sandbox: false, but content sandbox
+enabled - forcing true`).  A kernel `sendmsg` to the AudioIPC endpoint returns
+EPIPE.  This is a real AudioIPC/socket-handshake blocker, not a Pulse protocol
+failure.
+
+A merged-kernel check (2026-11-30, `ffx-next` `2a3cfc8d` = main `49925655`'s
+AF_UNIX/epoll fixes + futex fix `6cae1a9e`) with the full FFS2-seeded RAM
+profile got further: the content process (`Child 95`) and media utility
+(`Child 120`) start, the state server receives `LOADING, METADATA, DATA,
+CANPLAY, PLAYING` (`slow_requests=1`, `state_requests=6`), and Firefox saves
+the screenshot.  It still logs `media.cubeb.sandbox: true` and
+`media.audioipc.stack_size: 262144`, produces no `PULSE-CLIENT-ACCEPT`/
+`PULSE-STREAM-NEW`, and QEMU's WAV is a 44-byte header.  The AudioIPC
+content->parent handshake is still the blocker; no sandboxed-audio or
+QMP-pixel claim is added.  Evidence:
+`tests/firefox/evidence-2026-11-30-merged-audio-blocked/`.
+
+The headless stage also honors `FERRUM_FIREFOX_RAM_PROFILE=1`: it copies the
+image's full `/firefox-profile-ram/default` to `/tmp/profile` (7.68 s in the
+merged check) so profile writes are not FFS2 COW commits.  This is a bounded
+test strategy, not persistence of browser writes.
+
+**Headless audio gate: PASS** (`make test-firefox-audio-headless`).  It runs
+the same image, native Pulse server, real libpulse/cubeb, HDA codec and QEMU
+`-audiodev wav` capture, but launches Firefox `--headless` with
+`moz-launch --ferrum-no-content-sandbox` and a profile pref
+`media.cubeb.sandbox=false`, so cubeb opens libpulse in-process.  The fixture
+reports states over HTTP and holds the screenshot load event open with a
+parser-blocking `/slow.js` that is released by the terminal state.  Measured
+PASS:
+
+```
+LOADING -> METADATA -> DATA -> CANPLAY -> PLAYING (x5) -> DONE
+PULSE-CLIENT-ACCEPT / PULSE-AUTH-OK version=20
+PULSE-STREAM-NEW rate=48000 ch=1 fmt=5
+QEMU WAV 48 kHz stereo: RMS 4073, peak 12000, 784 Hz bin 250.88x neighbours,
+active 20.10 s
+```
+
+Firefox's clean exit after the screenshot was **not observed** on this TCG
+host; that shutdown hang is recorded as a separate blocker, not hidden.  The
+audio stage makes **no content-sandbox, QMP-pixel or toplevel claim**; the
+sandboxed window gate above remains the stricter target.  The WAV stream ran
+~23 s for the 6 s fixture while keeping the 784 Hz pitch; that TCG timing
+stretch is recorded and is not real-time parity.  The native server's proplist
+value framing was fixed separately and probe-verified with real `pactl`
+(`pactl list short clients/sinks` exit 0).
+
+Committed evidence: `tests/firefox/evidence-2026-11-30-audio-nss/`.
 
 The `window` stage proves only that the real Firefox binary creates a Wayland
 connection, binds the required globals, maps a blank `about:blank`
@@ -631,8 +744,10 @@ stage proves the same fixture over a real host HTTP/HTTPS pair, including one
 redirect, a test-CA-trusted HTTPS load and an untrusted-certificate rejection.
 None of these stages proves input/scroll, IME, clipboard, DnD, accessibility,
 GPU/EGL/GBM/dmabuf, resize, X11/XWayland, UEFI, a GNOME/KDE/Hyprland desktop,
-the public Web PKI or physical-hardware behavior.  All guest evidence is QEMU
-TCG/KVM on the test host.
+the public Web PKI or physical-hardware behavior.  The audio stage is a local
+PCM file through the native Pulse server and HDA only: no Web Audio, network
+media, PipeWire, capture, HDMI/DP/USB audio or physical-hardware claim.  All
+guest evidence is QEMU TCG/KVM on the test host.
 
 ## Stages and PASS rules
 
@@ -641,12 +756,15 @@ TCG/KVM on the test host.
 | boot | shell prompt | prompt appears |
 | version | `firefox-bin --version` | `Mozilla Firefox 160.0.1` and `linux: pid N exited (0)`; PASS on BIOS+UEFI |
 | wrapper | `firefox --version` | informational; known ET_EXEC-at-0x200000 blocker is `BLOCKED`, not PASS |
-| nss | host Firefox opens a profile copy, guest boots with seeded DB, DB extracted | host Firefox exit 0 + `cert9.db` written + 120 roots readable; guest DB still queryable with same root count. Guest startup may be BLOCKED. |
+| nss | host Firefox opens a profile copy, guest boots with seeded DB, DB extracted | host Firefox exit 0 + `cert9.db` written + 120 roots readable; guest DB still queryable with same root count. Guest NSS mutual-TLS is the PASS row below. |
 | headless blank | `--screenshot /disk/ff-blank.png about:blank` | real PNG decodes, dimensions >= 320x240 and an expected white about:blank page |
 | headless page | `--screenshot /disk/ff-page.png file:///disk/firefox-test.html` | real PNG decodes and contains non-background red/green/blue paint |
 | window | non-headless Firefox on the shipped Wayland compositor, `about:blank` | full `WAYLAND-*` marker set, `xdg_toplevel` titled Mozilla Firefox/app_id firefox, QMP toplevel pixels (near-white content + non-white chrome), no headless/X11/shm/crash marker; see the M1 section above |
 | window-page | the same non-headless path at `file:///disk/window-page.html` | everything the `window` stage requires at the protocol level, plus QMP proof of large red/green/blue page blocks, a white band and dark text pixels inside the visible toplevel; no headless/X11/shm/crash marker |
 | window-net | non-headless Firefox on the shipped Wayland compositor at `http://10.0.2.2:<port>/redirect` (302 to trusted HTTPS) and at an untrusted HTTPS URL | redirect: QMP page pixels plus the exact `FERRUM-NET https://...` toplevel title, host log 302 + HTTPS 200; TLS failure: failed handshake, no HTTP request on the rejected listener, no fixture title/pixels; see the network section |
+| window-nss | non-headless Firefox at a trusted HTTPS URL whose listener requires a client certificate | **PASS 2026-11-30**: guest mutual TLS with `CN=FerrumOS NSS Client`, QMP page pixels, `Seccomp: 2`/`NoNewPrivs: 1`; RAM profile copied from FFS2 (8.49 s, zero lazy FFS2 commits); see the NSS section |
+| window-audio | non-headless Firefox at `file:///disk/window-audio.html`, native PulseAudio server + host libpulse/cubeb + HDA/WAV capture | **BLOCKED at AudioIPC** on this host: media states reach `PLAYING`, but no Pulse client/stream and no AudioIPC client thread; see the audio section |
+| window-audio-headless | headless Firefox at `file:///disk/window-audio-headless.html`, native PulseAudio server + in-process cubeb/libpulse + HDA/WAV capture | **PASS 2026-11-30**: states through `DONE`, `PULSE-STREAM-NEW`, QEMU WAV 784 Hz/RMS 4073; no content-sandbox, QMP-pixel or toplevel claim; Firefox clean exit not observed; see the audio section |
 
 `about:blank` is white by definition.  A white image is evidence that the
 screenshot pipeline wrote a PNG, not evidence that a website rendered.  The
@@ -666,8 +784,17 @@ build/firefox-host-nss.png                       host-Firefox NSS proof (white b
 build/firefox-window-bios.img                    window milestone image (2 GiB sparse)
 build/firefox-window-bios.log/.json/.png/.ppm    window serial, report, QMP frame
 build/firefox-window-page-bios.log/.json/.png/.ppm  window-page serial, report, QMP frame
+build/firefox-window-audio-bios.json             audio-gate report (blocked at AudioIPC)
+build/firefox-audio-headless-bios.json/.log      headless audio PASS report/serial
+build/firefox-audio-headless-bios.img            audio image (2 GiB sparse)
+build/firefox-audio-qemu.wav                     QEMU HDA capture (44 bytes until a stream starts)
+build/firefox-window-nss-bios.json               NSS mutual-TLS PASS report
+build/firefox-window-nss-bios.png                NSS QMP frame
+build/firefox-net-server.jsonl                   client-cert fixture request log
 tests/firefox/evidence-2026-11-24/window-map.*   committed blank-window evidence
-tests/firefox/evidence-2026-11-25/window-page.*  committed local-page evidence
+tests/firefox/evidence-2026-11-25/window-page.*  historical single-process evidence
+tests/firefox/evidence-2026-11-28-mmapfix/*      committed e10s window/page evidence
+tests/firefox/evidence-2026-11-30-audio-nss/*    committed audio + guest NSS PASS evidence
 ```
 
 The harness reports the staged NSS policy (`nss-policy.json`: 120 roots, `C,,`,

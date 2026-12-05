@@ -29,14 +29,18 @@ stamp so a repeated test run reuses the 2 GiB image instead of re-injecting
 """
 from __future__ import annotations
 
+import glob
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
+import wave
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BUILD = os.path.join(ROOT, "build")
@@ -53,8 +57,25 @@ SANDBOX_STATUS = os.path.join(BUILD, "diskbin", "sandbox-status")
 PREFS = os.path.join(ROOT, "tests", "firefox", "window-prefs.js")
 PAGE = os.path.join(ROOT, "tests", "firefox", "window-page.html")
 NET_PAGE = os.path.join(ROOT, "tests", "firefox", "window-net.html")
+AUDIO_PAGE = os.path.join(ROOT, "tests", "firefox", "window-audio.html")
+AUDIO_HEADLESS_PAGE = os.path.join(ROOT, "tests", "firefox",
+                                   "window-audio-headless.html")
+AUDIO_PREFS = os.path.join(ROOT, "tests", "firefox",
+                           "window-audio-prefs.js")
+AUDIO_WAV = os.path.join(BUILD, "firefox-audio.wav")
+PULSE_COOKIE = os.path.join(BUILD, "firefox-pulse-cookie")
+PULSEAUDIO = os.path.join(BUILD, "user", "pulseaudio.elf")
+# Firefox 160's media utility process dlopens libavcodec; the content/media
+# sandbox only permits /disk/firefox, /disk/lib and /disk/lib64, so the real
+# FFmpeg DSOs used by the audio gate must be staged there.  These are built
+# from pinned FFmpeg sources by compat/firefox/build-libavcodec.sh; they are
+# host-built Linux-ABI DSOs, not part of the Firefox tarball.
+FFMPEG_DIR = os.path.join(STAGE, "ffmpeg")
+FFMPEG_LIBS = ("libavcodec.so.61", "libavutil.so.59",
+               "libswresample.so.5")
 PROFILE_SRC = os.path.join(STAGE, "profile")
 PROFILE_COPY = os.path.join(BUILD, "firefox-window-profile")
+PROFILE_RAM_COPY = os.path.join(BUILD, "firefox-window-profile-ram")
 XKB_KEYMAP = os.path.join(ROOT, "tests", "gtk", "fixtures", "us.xkb")
 DEFAULT_IMAGE = os.path.join(BUILD, "firefox-window-bios.img")
 XKB_TREE = "/usr/share/X11/xkb"
@@ -143,8 +164,156 @@ def build_sandbox_status(force: bool = False) -> str:
     return SANDBOX_STATUS
 
 
+def build_audio_wav(force: bool = False) -> str:
+    """Deterministic 48 kHz mono WAV for the audio gate (784 Hz, six seconds)."""
+    os.makedirs(os.path.dirname(AUDIO_WAV), exist_ok=True)
+    if (not force and os.path.exists(AUDIO_WAV)
+            and os.path.getmtime(AUDIO_WAV) >= os.path.getmtime(AUDIO_PAGE)):
+        return AUDIO_WAV
+    rate = 48000
+    seconds = 6.0
+    freq = 784.0
+    amp = 12000
+    fade = int(rate * 0.05)
+    total = int(rate * seconds)
+    frames = bytearray()
+    for i in range(total):
+        env = 1.0
+        if i < fade:
+            env = 0.5 - 0.5 * math.cos(math.pi * i / fade)
+        elif i >= total - fade:
+            env = 0.5 - 0.5 * math.cos(math.pi * (total - 1 - i) / fade)
+        v = int(amp * env * math.sin(2.0 * math.pi * freq * i / rate))
+        frames += struct.pack("<h", v)
+    with wave.open(AUDIO_WAV, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(bytes(frames))
+    print(f"window-image: wrote {AUDIO_WAV} "
+          f"({os.path.getsize(AUDIO_WAV)} bytes, {freq:.0f} Hz)")
+    return AUDIO_WAV
+
+
+def build_pulse_cookie(force: bool = False) -> str:
+    """Deterministic 256-byte PulseAudio cookie for the audio gate."""
+    os.makedirs(os.path.dirname(PULSE_COOKIE), exist_ok=True)
+    if not force and os.path.exists(PULSE_COOKIE):
+        return PULSE_COOKIE
+    data = bytes((i * 37 + 11) & 0xFF for i in range(256))
+    with open(PULSE_COOKIE, "wb") as f:
+        f.write(data)
+    return PULSE_COOKIE
+
+
+def _ldd_paths(binary: str) -> list[str]:
+    r = subprocess.run(["ldd", binary], capture_output=True, text=True)
+    if r.returncode != 0:
+        return []
+    out = []
+    for line in r.stdout.splitlines():
+        line = line.strip()
+        if "=>" in line:
+            src = line.split("=>", 1)[1].strip().split(" (", 1)[0].strip()
+        elif line.startswith("/"):
+            src = line.split(" (", 1)[0].strip()
+        else:
+            continue
+        if src.startswith("/") and os.path.exists(src):
+            out.append(src)
+    return out
+
+
+def pulse_runtime_files() -> list[tuple[str, str]]:
+    """Stage the host libpulse closure for Firefox's cubeb pulse backend."""
+    libpulse = None
+    for pat in ("/usr/lib/x86_64-linux-gnu/libpulse.so.0",
+                "/lib/x86_64-linux-gnu/libpulse.so.0",
+                "/usr/lib64/libpulse.so.0", "/usr/lib/libpulse.so.0"):
+        if os.path.exists(pat):
+            libpulse = pat
+            break
+    if not libpulse:
+        raise Skip("host libpulse.so.0 not installed (libpulse0)")
+    files: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for src in _ldd_paths(libpulse) + [libpulse]:
+        base = os.path.basename(src)
+        if base in seen:
+            continue
+        seen.add(base)
+        files.append((src, "/lib/" + base))
+        real_base = os.path.basename(os.path.realpath(src))
+        if real_base != base:
+            # Firefox dlopens the SONAME; ldd reports the versioned file for
+            # NEEDED entries.  Keep both names.
+            files.append((src, "/lib/" + real_base))
+        if base.startswith("libpulsecommon-"):
+            files.append((src, "/lib/pulseaudio/" + base))
+    return files
+
+
+def ffmpeg_runtime_files() -> list[tuple[str, str]]:
+    """Stage the FFmpeg DSOs Firefox's media utility process dlopens.
+
+    The linker in Firefox 160 accepts libavcodec 53..63 and resolves every
+    required API symbol before it registers a decoder module.  A subtree
+    build of pinned FFmpeg 7.1 (`build-libavcodec.sh`) produces the real
+    libavcodec.so.61/libavutil.so.59/libswresample.so.5 used here; the DSOs
+    are staged under /lib because the media child's broker policy grants
+    read access there and denies the host /usr/lib paths.
+    """
+    files: list[tuple[str, str]] = []
+    for name in FFMPEG_LIBS:
+        src = os.path.join(FFMPEG_DIR, name)
+        if not os.path.isfile(src):
+            raise Skip(f"missing {src}; run "
+                       "compat/firefox/build-libavcodec.sh")
+        files.append((src, "/lib/" + name))
+    return files
+
+
+def import_client_cert(profile_root: str, p12: str, nickname: str,
+                       password: str = "ferrum") -> None:
+    """Import a PKCS#12 client identity into the copied NSS profile."""
+    pk12util = shutil.which("pk12util")
+    certutil = shutil.which("certutil")
+    if not pk12util or not certutil:
+        raise Skip("pk12util/certutil not installed (libnss3-tools)")
+    db = os.path.join(profile_root, "default")
+    r = subprocess.run(
+        [pk12util, "-i", p12, "-d", f"sql:{db}", "-W", password,
+         "-K", ""],
+        capture_output=True, text=True)
+    if r.returncode != 0:
+        raise Fail(f"pk12util could not import {p12}: "
+                   f"{(r.stderr or r.stdout).strip()}")
+    with tempfile.NamedTemporaryFile("w", prefix="ff-cert-pw-",
+                                     delete=False) as pw:
+        pw.write("")
+        pw_path = pw.name
+    try:
+        subprocess.run(
+            [certutil, "-M", "-d", f"sql:{db}", "-n", nickname,
+             "-t", "u,u,u", "-f", pw_path],
+            capture_output=True, text=True)
+    finally:
+        os.unlink(pw_path)
+    pkcs11 = os.path.join(db, "pkcs11.txt")
+    if os.path.isfile(pkcs11):
+        text = open(pkcs11, "r", encoding="utf-8", errors="replace").read()
+        text, changed = re.subn(r"configdir='[^']*'",
+                                "configdir='/disk/firefox-profile/default'",
+                                text)
+        if changed:
+            with open(pkcs11, "w") as f:
+                f.write(text)
+
+
 def extra_files(with_desktop: bool = False,
-                with_firefox_compositor: bool = True) -> list[tuple[str, str]]:
+                with_firefox_compositor: bool = True,
+                with_audio: bool = False,
+                ram_profile_root: str | None = None) -> list[tuple[str, str]]:
     """Return (host, guest) pairs the window image needs beyond make_image.
 
     ``with_desktop`` adds the native desktop (``wayland-native`` +
@@ -203,6 +372,24 @@ def extra_files(with_desktop: bool = False,
         src = os.path.join(GCONV_DIR, name)
         if os.path.isfile(src):
             files.append((src, "/lib/gconv/" + name))
+    if with_audio:
+        require(AUDIO_PAGE, "tests/firefox/window-audio.html")
+        require(AUDIO_HEADLESS_PAGE, "tests/firefox/window-audio-headless.html")
+        require(AUDIO_PREFS, "tests/firefox/window-audio-prefs.js")
+        require(PULSEAUDIO, "run ./user/build.sh (native /bin/pulseaudio)")
+        files += [
+            (AUDIO_PAGE, "/window-audio.html"),
+            (AUDIO_HEADLESS_PAGE, "/window-audio-headless.html"),
+            (build_audio_wav(), "/firefox-audio.wav"),
+            (build_pulse_cookie(), "/etc/pulse-cookie"),
+            # The image starts this FFS2 copy so the gate uses the same native
+            # server binary even when the embedded initrd was not rebuilt.
+            (PULSEAUDIO, "/bin/pulseaudio"),
+        ]
+        files += pulse_runtime_files()
+        files += ffmpeg_runtime_files()
+    if ram_profile_root:
+        files += ram_profile_files(ram_profile_root)
     # make_image rejects duplicate guest paths; keep the first occurrence.
     seen: set[str] = set()
     unique: list[tuple[str, str]] = []
@@ -214,7 +401,9 @@ def extra_files(with_desktop: bool = False,
     return unique
 
 
-def signature(test_ca: str | None = None) -> dict:
+def signature(test_ca: str | None = None, with_audio: bool = False,
+              client_p12: str | None = None,
+              ram_profile: str | None = None) -> dict:
     """Cheap-but-specific fingerprint of every input the image content uses."""
     require(os.path.join(BUILD, "kernel.bin"), "run make")
     require(os.path.join(BUNDLE, "firefox-bin"),
@@ -242,6 +431,9 @@ def signature(test_ca: str | None = None) -> dict:
             if os.environ.get("FERRUM_FIREFOX_WINDOW_EXTRA_PREFS") else ""),
         "window_page_sha256": sha256_file(PAGE),
         "window_net_page_sha256": sha256_file(NET_PAGE),
+        "window_audio_page_sha256": sha256_file(AUDIO_PAGE),
+        "window_audio_headless_sha256": sha256_file(AUDIO_HEADLESS_PAGE),
+        "window_audio_prefs_sha256": sha256_file(AUDIO_PREFS),
         "window_page_dims_sha256": sha256_file(
             os.path.join(ROOT, "tests", "firefox", "window-page-dims.html")),
         "profile_user_js_sha256": sha256_file(
@@ -268,6 +460,23 @@ def signature(test_ca: str | None = None) -> dict:
         "mime_tree": tree_signature(MIME_TREE),
         "gconv": tree_signature(GCONV_DIR),
         **({"test_ca_sha256": sha256_file(test_ca)} if test_ca else {}),
+        **({"client_p12_sha256": sha256_file(client_p12)}
+           if client_p12 else {}),
+        **({"ram_profile_pkcs11_sha256": sha256_file(
+            os.path.join(ram_profile, "default", "pkcs11.txt"))}
+           if ram_profile else {}),
+        **({"audio_wav_sha256": sha256_file(build_audio_wav()),
+            "pulse_cookie_sha256": sha256_file(build_pulse_cookie()),
+            "pulseaudio_sha256": sha256_file(PULSEAUDIO),
+            "pulse_libs_sha256": hashlib.sha256(
+                "\n".join(f"{guest}:{sha256_file(src)}"
+                          for src, guest in pulse_runtime_files()
+                          ).encode()).hexdigest(),
+            "ffmpeg_libs_sha256": hashlib.sha256(
+                "\n".join(f"{guest}:{sha256_file(src)}"
+                          for src, guest in ffmpeg_runtime_files()
+                          ).encode()).hexdigest()}
+           if with_audio else {}),
     }
 
 
@@ -306,7 +515,10 @@ def import_test_ca(profile_root: str, ca_pem: str) -> None:
                 f.write(text)
 
 
-def build_profile_copy(test_ca: str | None = None) -> str:
+def build_profile_copy(test_ca: str | None = None,
+                       with_audio: bool = False,
+                       client_p12: str | None = None,
+                       client_nickname: str = "Ferrum Client") -> str:
     """Copy the staged profile and append the window user prefs.
 
     The copy is disposable; stage-profile.py output is never edited in place.
@@ -330,6 +542,10 @@ def build_profile_copy(test_ca: str | None = None) -> str:
     # file://-routing A/B (browser.tabs.remote.separateFileUriProcess=false).
     extra = os.environ.get("FERRUM_FIREFOX_WINDOW_EXTRA_PREFS")
     body = prefs
+    if with_audio:
+        body += "\n// ---- audio-gate prefs ----\n"
+        body += open(AUDIO_PREFS, "r", encoding="utf-8",
+                     errors="replace").read()
     if extra:
         with open(extra, "r", encoding="utf-8", errors="replace") as f:
             body += "\n// ---- extra prefs (FERRUM_FIREFOX_WINDOW_EXTRA_PREFS) ----\n"
@@ -342,22 +558,75 @@ def build_profile_copy(test_ca: str | None = None) -> str:
         f.write(body)
         if not body.endswith("\n"):
             f.write("\n")
+    # Import the identity first and the CA last: a PKCS#12 may carry its own
+    # copy of the CA, and the CA must end with the explicit `C,,` SSL trust
+    # the verification gate depends on.
+    if client_p12:
+        import_client_cert(PROFILE_COPY, client_p12, client_nickname)
     if test_ca:
         import_test_ca(PROFILE_COPY, test_ca)
     return PROFILE_COPY
 
 
+def make_ram_profile_copy(source: str) -> str:
+    """Build the `/tmp/profile` variant of the disposable profile.
+
+    Firefox's NSS module reads the absolute `configdir` from `pkcs11.txt`, so a
+    plain copy of the FFS2 profile to /tmp would still open the FFS2 database.
+    Rewrite that one field to `/tmp/profile`; every other byte is the same
+    real NSS/Places store.  The gate copies this tree to /tmp before launch so
+    browser profile writes do not become multi-second FFS2 COW commits.
+    """
+    if os.path.isdir(PROFILE_RAM_COPY):
+        shutil.rmtree(PROFILE_RAM_COPY)
+    shutil.copytree(source, PROFILE_RAM_COPY)
+    db = os.path.join(PROFILE_RAM_COPY, "default")
+    pkcs11 = os.path.join(db, "pkcs11.txt")
+    if not os.path.isfile(pkcs11):
+        raise Fail(f"RAM profile has no {pkcs11}")
+    text = open(pkcs11, "r", encoding="utf-8", errors="replace").read()
+    text, changed = re.subn(r"configdir='[^']*'",
+                            "configdir='/tmp/profile'", text)
+    if not changed:
+        raise Fail("RAM profile pkcs11.txt has no configdir field")
+    with open(pkcs11, "w") as f:
+        f.write(text)
+    return PROFILE_RAM_COPY
+
+
+def ram_profile_files(root: str) -> list[tuple[str, str]]:
+    """Map the RAM-profile tree onto the image at /firefox-profile-ram."""
+    out: list[tuple[str, str]] = []
+    for dirpath, _dirs, names in os.walk(root):
+        for name in sorted(names):
+            host = os.path.join(dirpath, name)
+            if not os.path.isfile(host):
+                continue
+            rel = os.path.relpath(host, root).replace(os.sep, "/")
+            out.append((os.path.realpath(host), "/firefox-profile-ram/" + rel))
+    return out
+
+
 def ensure_image(out: str = DEFAULT_IMAGE, rebuild: bool = False,
                  with_desktop: bool = False,
                  with_firefox_compositor: bool = True,
-                 test_ca: str | None = None) -> str:
+                 test_ca: str | None = None,
+                 with_audio: bool = False,
+                 client_p12: str | None = None) -> str:
     require(os.path.join(BUNDLE, "firefox-bin"),
             "compat/firefox/fetch.sh downloads the pinned 87 MiB bundle")
     require(os.path.join(STAGE, "lib64", "ld-linux-x86-64.so.2"),
             "python3 compat/firefox/stage-libs.py")
-    sig = signature(test_ca)
+    # The profile copy (and its /tmp-profile variant) must exist before the
+    # signature so the RAM-profile pkcs11.txt is part of the image stamp.
+    profile = build_profile_copy(test_ca=test_ca, with_audio=with_audio,
+                                 client_p12=client_p12)
+    ram_profile = make_ram_profile_copy(profile)
+    sig = signature(test_ca, with_audio=with_audio, client_p12=client_p12,
+                    ram_profile=ram_profile)
     sig["with_desktop"] = with_desktop
     sig["with_firefox_compositor"] = with_firefox_compositor
+    sig["with_audio"] = with_audio
     stamp_path = out + ".stamp.json"
     stamp = None
     try:
@@ -370,8 +639,9 @@ def ensure_image(out: str = DEFAULT_IMAGE, rebuild: bool = False,
         return out
 
     files = extra_files(with_desktop=with_desktop,
-                        with_firefox_compositor=with_firefox_compositor)
-    profile = build_profile_copy(test_ca=test_ca)
+                        with_firefox_compositor=with_firefox_compositor,
+                        with_audio=with_audio,
+                        ram_profile_root=ram_profile)
     cmd = [sys.executable, MAKE_IMAGE, "--out", out,
            "--profile", profile]
     for src, guest in files:

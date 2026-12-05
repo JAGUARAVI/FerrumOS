@@ -86,6 +86,21 @@ def make_handler(root: str, log: Log, scheme: str,
             if body:
                 self.wfile.write(body)
 
+        def _client_cert(self) -> dict:
+            try:
+                cert = self.connection.getpeercert()
+            except (AttributeError, ValueError):
+                return {}
+            if not cert:
+                return {}
+            fields = {}
+            for rdn in cert.get("subject", ()):
+                for key, value in rdn:
+                    fields[key] = value
+            return {"client_cert_subject": dict(fields),
+                    "client_cert_cn": fields.get("commonName", ""),
+                    "client_cert_serial": cert.get("serialNumber", "")}
+
         def do_GET(self):
             path = self.path.split("?", 1)[0]
             if path == "/redirect" and scheme == "http" and redirect_port:
@@ -104,7 +119,7 @@ def make_handler(root: str, log: Log, scheme: str,
                     self._send(500, b"fixture missing\n")
                     return
                 log.write(event="request", scheme=scheme, path=path,
-                          status=200, bytes=len(body))
+                          status=200, bytes=len(body), **self._client_cert())
                 self._send(200, body, "text/html; charset=utf-8")
                 return
             log.write(event="request", scheme=scheme, path=path, status=404)
@@ -125,6 +140,8 @@ def main() -> int:
     ap.add_argument("--bad-cert", required=True)
     ap.add_argument("--bad-key", required=True)
     ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--require-client-cert", action="store_true")
+    ap.add_argument("--client-ca", default=None)
     a = ap.parse_args()
 
     log = Log(a.log)
@@ -132,6 +149,11 @@ def main() -> int:
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     ctx.load_cert_chain(a.cert, a.key)
+    if a.require_client_cert:
+        if not a.client_ca:
+            raise SystemExit("--require-client-cert needs --client-ca")
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        ctx.load_verify_locations(cafile=a.client_ca)
     https = QuietServer((a.host, 0),
                         make_handler(a.root, log, "https", None), log, "https")
     https.socket = ctx.wrap_socket(https.socket, server_side=True)
@@ -161,6 +183,7 @@ def main() -> int:
         "bad": bad_port,
         "cert": os.path.abspath(a.cert),
         "bad_cert": os.path.abspath(a.bad_cert),
+        "require_client_cert": bool(a.require_client_cert),
     }
     log.write(**ready)
     print("WINDOW-NET-READY " + json.dumps(ready, sort_keys=True), flush=True)

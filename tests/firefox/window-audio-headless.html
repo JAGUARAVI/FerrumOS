@@ -1,0 +1,93 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>FerrumOS headless audio page</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #ffffff; color: #000000; }
+</style>
+</head>
+<body>
+<h1>FERRUM HEADLESS AUDIO M1</h1>
+<audio id="audio" preload="auto" src="file:///disk/firefox-audio.wav"></audio>
+<script>
+  /* Headless audio fixture.  A sandboxed content child's dump() does not
+     reach the FerrumOS serial console, so every media state is sent to the
+     host fixture server as an image GET and recorded in its JSONL log.  The
+     page's load event is deliberately held open by a parser-blocking
+     /slow.js script: `firefox --headless --screenshot` waits for that load
+     event, so the 6 s WAV has time to play and the independent QEMU HDA WAV
+     capture is non-empty. */
+  var base = "";
+  try {
+    base = new URLSearchParams(location.search).get("base") || "";
+  } catch (e) {
+    base = "";
+  }
+  var a = document.getElementById("audio");
+  var done = false;
+  window.__audioStates = [];
+  function send(s) {
+    window.__audioStates.push(s);
+    if (!base) return;
+    try {
+      var url = base + "/state?name=" + encodeURIComponent(s) + "&t=" +
+                Date.now();
+      if (navigator.sendBeacon && navigator.sendBeacon(url, "")) {
+        return;
+      }
+    } catch (e) {}
+    try {
+      /* Keep the request object in the DOM: a bare `new Image()` can be
+         collected before its GET is sent, which silently loses every state
+         report under TCG. */
+      var im = document.createElement("img");
+      im.width = 1; im.height = 1; im.alt = "";
+      im.style.display = "none";
+      im.src = url;
+      document.body.appendChild(im);
+    } catch (e) {}
+  }
+  function state(s) {
+    if (!done) send(s);
+  }
+  state("LOADING");
+  a.addEventListener("loadedmetadata", function () { state("METADATA"); });
+  a.addEventListener("loadeddata", function () { state("DATA"); });
+  a.addEventListener("canplay", function () { state("CANPLAY"); });
+  a.addEventListener("playing", function () { state("PLAYING"); });
+  a.addEventListener("timeupdate", function () {
+    if (!done && a.currentTime > 1.0) state("PLAYING");
+  });
+  a.addEventListener("ended", function () {
+    done = true;
+    send("DONE");
+  });
+  a.addEventListener("error", function () {
+    done = true;
+    send("ERROR " + (a.error && a.error.code));
+  });
+  var p = a.play();
+  if (p && p.catch) {
+    p.catch(function (e) {
+      done = true;
+      send("PLAYFAIL " + e.name);
+    });
+  }
+  setTimeout(function () {
+    if (!done) {
+      send("TIMEOUT rs=" + a.readyState + " ns=" + a.networkState +
+           " err=" + (a.error ? a.error.code : "none") +
+           " t=" + a.currentTime.toFixed(1));
+    }
+  }, 300000);
+  /* Parser-blocking: the document's load event cannot complete until this
+     returns, which is what keeps the headless screenshot process alive long
+     enough to capture the whole WAV.  document.write during parsing makes the
+     script parser-inserted; a DOM-appended script would not hold `load`. */
+  if (base) {
+    document.write('<script src="' + base + '/slow.js"><\/script>');
+  }
+</script>
+</body>
+</html>

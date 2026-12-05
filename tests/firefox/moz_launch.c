@@ -39,6 +39,8 @@ int main(int argc, char **argv)
     int nosandbox = 0;
     int gfxlog = 0;
     int ipcdiag = 0;
+    int audio = 0;
+    int gpu = 0;
     /* Diagnostic-only render fallback.  The about:blank and local-page gates
      * both use the default multi-process, sandboxed path; the page gate fails
      * if this flag is present because it must prove the live content-process
@@ -62,9 +64,24 @@ int main(int argc, char **argv)
         ipcdiag = 1;
         argi++;
     }
+    /* Audio gate: point the real libpulse client at the native PulseAudio
+     * server and at a cookie the content sandbox may read.  The server is
+     * started by the harness with the same cookie path. */
+    if (argi < argc && strcmp(argv[argi], "--ferrum-audio") == 0) {
+        audio = 1;
+        argi++;
+    }
+    /* GPU probe: keep the GPU process/sandbox enabled so the run says exactly
+     * where EGL/GBM initialisation fails on this software stack.  Never used
+     * by a passing gate unless the GPU path is actually proven. */
+    if (argi < argc && strcmp(argv[argi], "--ferrum-gpu") == 0) {
+        gpu = 1;
+        argi++;
+    }
     if (argi >= argc) {
         fprintf(stderr, "usage: %s [--ferrum-singleprocess] "
-                "[--ferrum-no-content-sandbox] "
+                "[--ferrum-no-content-sandbox] [--ferrum-audio] "
+                "[--ferrum-gpu] "
                 "/disk/firefox/firefox-bin [args...]\n", argv[0]);
         return 2;
     }
@@ -96,6 +113,16 @@ int main(int argc, char **argv)
     put("GSETTINGS_BACKEND", "memory");
     put("LANG", "C");
     put("LC_ALL", "C");
+    if (audio) {
+        put("PULSE_SERVER", "unix:/tmp/pulse/native");
+        put("PULSE_COOKIE", "/disk/etc/pulse-cookie");
+        put("PULSE_CLIENTCONFIG", "/dev/null");
+        /* Keep the serial transcript bounded under TCG; cubeb's own log
+         * names the backend and the device it opened. */
+        put("MOZ_LOG", "cubeb:4");
+        fprintf(stderr, "MOZ-LAUNCH-AUDIO server=unix:/tmp/pulse/native "
+                "cookie=/disk/etc/pulse-cookie backend=pulse\n");
+    }
     put("GTK_A11Y", "none");
     put("NO_AT_BRIDGE", "1");
     put("GIO_USE_VFS", "local");
@@ -138,8 +165,13 @@ int main(int argc, char **argv)
      * profile asks for 3 explicitly.  There is still no GPU process/EGL on
      * this image, so the GPU sandbox/process concessions remain (and are
      * reported separately, never as content-sandbox parity). */
-    put("MOZ_DISABLE_GPU_SANDBOX", "1");
-    put("MOZ_DISABLE_GPU_PROCESS", "1");
+    if (gpu) {
+        drop("MOZ_DISABLE_GPU_SANDBOX");
+        drop("MOZ_DISABLE_GPU_PROCESS");
+    } else {
+        put("MOZ_DISABLE_GPU_SANDBOX", "1");
+        put("MOZ_DISABLE_GPU_PROCESS", "1");
+    }
     put("MOZ_CRASHREPORTER_DISABLE", "1");
     put("MOZ_SANDBOX_LOGGING", "1");
     /* Diagnostic only, never used by a gate: --ferrum-ipcdiag turns on the
@@ -318,10 +350,11 @@ int main(int argc, char **argv)
                 "gpu=disabled reason=page-render-fallback\n");
     } else {
         fprintf(stderr,
-                "MOZ-LAUNCH-SANDBOX content=%s e10s=enabled gpu=disabled "
+                "MOZ-LAUNCH-SANDBOX content=%s e10s=enabled gpu=%s "
                 "MOZ_DISABLE_CONTENT_SANDBOX=unset "
                 "MOZ_FORCE_DISABLE_E10S=unset\n",
-                nosandbox ? "diagnostic-disabled" : "enabled");
+                nosandbox ? "diagnostic-disabled" : "enabled",
+                gpu ? "probe-enabled" : "disabled");
     }
     fflush(stderr);
 
