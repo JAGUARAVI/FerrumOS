@@ -160,15 +160,18 @@ def package_order() -> list[str]:
     return pkgs
 
 
-def build_images() -> list[str]:
+def build_images(pkgs: list[str] | None = None) -> list[str]:
     if not os.path.exists(BOOT):
         raise Fail(f"missing {BOOT}; run tools/toolchain/build_image.py")
+    wanted = pkgs
     pkgs = []
     if os.path.exists(os.path.join(REPO, "install-order.txt")):
         with open(os.path.join(REPO, "install-order.txt")) as fh:
             pkgs = [line.strip() for line in fh if line.strip()]
     if not pkgs:
         raise Fail(f"{REPO} has no install-order.txt; run make toolchain-pkg")
+    if wanted:
+        pkgs = wanted
     for name in pkgs:
         if not os.path.exists(os.path.join(REPO, name)):
             raise Fail(f"missing package {name}; run make toolchain-pkg")
@@ -447,13 +450,22 @@ def main(argv: list[str]) -> int:
                          "focused runs)")
     ap.add_argument("--skip-host-checks", action="store_true",
                     help="do not extract and inspect guest ELF artifacts")
+    ap.add_argument("--packages", default="",
+                    help="comma-separated package names to install instead of "
+                         "the whole closure (focused experiments)")
     a = ap.parse_args(argv[1:])
     work = tempfile.mkdtemp(prefix="ferrum-toolchain-pkg-run-",
                             dir=os.environ.get("TEST_TMPDIR") or "/tmp")
     try:
         pkgs = package_order()
+        if a.packages:
+            want = [x for x in a.packages.split(",") if x]
+            base = [n for n in pkgs if n.startswith("ferrum-toolchain-base-01")]
+            pkgs = base + [n for n in pkgs
+                           if any(n.startswith(w + "-1.0.0") for w in want)
+                           and n not in base]
         if not a.reuse_target:
-            build_images()
+            build_images(pkgs)
         run_gate(pkgs, a.mem, a.timeout, work, a.start, a.end)
         if not a.skip_host_checks:
             checks = host_checks(work)
