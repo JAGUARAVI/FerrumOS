@@ -671,6 +671,8 @@ fn execute(text: &str) {
         "net" | "ifconfig" => net_cmd(n, &args),
         "vlan" => vlan_cmd(n, &args),
         "pci" => pci_cmd(),
+        "pcie" => crate::pcie::print_info(),
+        "iommu" => crate::iommu::print_info(),
         "sockstat" => sockstat_cmd(),
         "tcpselftest" => {
             let failures = crate::net::tcp_selftest();

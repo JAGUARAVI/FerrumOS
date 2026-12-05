@@ -172,6 +172,16 @@ unsafe fn search_sdt(root: u64, entry_size: usize, wanted: &[u8; 4]) -> Option<u
     None
 }
 
+/// Public wrapper around the XSDT/RSDT walker for platform layers that need
+/// a table the boot path does not parse itself (MCFG, DMAR, IVRS, BATTs...).
+/// The signature must be exactly four bytes.
+pub unsafe fn find_table_phys(signature: &[u8; 4]) -> Option<u64> {
+    if RSDP_ADDR == 0 {
+        return None;
+    }
+    find_table(RSDP_ADDR, signature)
+}
+
 unsafe fn find_table(rsdp: u64, signature: &[u8; 4]) -> Option<u64> {
     if rsdp == 0 || rsdp.checked_add(36).map_or(true, |e| e > vmm::PHYS_MAX) {
         return None;
