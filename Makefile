@@ -2103,6 +2103,15 @@ test-irq: $(BIOS_IMG) $(UEFI_IMG)
 	@echo "== IOAPIC + MSI/MSI-X test (BIOS and UEFI, q35 NVMe, TCG)"
 	@set -eu; python3 tests/irq/irq_test.py --mode both
 
+# Platform layer a real machine needs before a GPU driver can work: PCIe
+# ECAM/extended config/SR-IOV, MSI at scale, and a live VT-d translation
+# domain whose revocation faults a real device DMA.  Boots q35 with
+# -device intel-iommu plus a PCIe hierarchy, and once more with no IOMMU to
+# prove the platform layer degrades to CF8/untranslated DMA honestly.
+test-platform: $(BIOS_IMG) $(UEFI_IMG)
+	@echo "== platform: PCIe/ECAM, MSI storm/affinity, VT-d isolation (BIOS+UEFI, TCG)"
+	@set -eu; QEMU_SLOTS=1 python3 tests/platform/platform_test.py --mode both
+
 # SMP M1: boot the same images with an explicit -smp count, prove every CPU
 # runs marked kernel work and that an IPI/TLB shootdown is acknowledged, then
 # (by default) re-run the single-CPU regression suites.  QEMU is sequential:

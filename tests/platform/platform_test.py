@@ -42,6 +42,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import select
@@ -151,6 +152,59 @@ class Serial:
         return full[start:m.start()]
 
 
+class Qmp:
+    """Minimal QMP client: `screendump` is the only command used here."""
+
+    def __init__(self, sock: socket.socket):
+        self.sock = sock
+        self.buf = b""
+
+    def _read_obj(self, timeout: float) -> dict:
+        deadline = time.monotonic() + timeout
+        decoder = json.JSONDecoder()
+        while True:
+            # QMP frames are JSON objects separated by NUL or CRLF (QEMU
+            # 8.2 uses `\r\n`).  Decode one complete object at a time and
+            # leave any trailing bytes in the buffer.
+            text = self.buf.decode("utf-8", "replace").lstrip("\x00\r\n")
+            self.buf = text.encode()
+            if text:
+                try:
+                    obj, end = decoder.raw_decode(text)
+                    self.buf = text[end:].lstrip("\x00\r\n").encode()
+                    return obj
+                except json.JSONDecodeError:
+                    pass
+            if time.monotonic() >= deadline:
+                raise TestError("qmp timeout")
+            r, _, _ = select.select([self.sock], [], [], 0.2)
+            if r:
+                self.buf += self.sock.recv(65536)
+
+    def handshake(self, timeout: float = 20.0) -> None:
+        # QMP sends a `qmp` greeting object before any command.
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            obj = self._read_obj(max(0.1, deadline - time.monotonic()))
+            if "QMP" in obj or "qmp" in obj:
+                return
+
+    def command(self, name: str, args: dict | None = None,
+                timeout: float = 30.0) -> dict:
+        msg = {"execute": name}
+        if args is not None:
+            msg["arguments"] = args
+        self.sock.sendall(json.dumps(msg).encode() + b"\r\n")
+        while True:
+            obj = self._read_obj(timeout)
+            if "event" in obj and "return" not in obj:
+                continue
+            if "error" in obj:
+                return obj
+            if "return" in obj:
+                return obj
+
+
 class Monitor:
     def __init__(self, sock: socket.socket):
         self.sock = sock
@@ -185,7 +239,8 @@ class Monitor:
 
 
 def build_qemu_cmd(image: str, serial_path: str, monitor_path: str,
-                   mode: str, ovmf_vars: str, with_iommu: bool) -> list[str]:
+                   qmp_path: str, mode: str, ovmf_vars: str,
+                   with_iommu: bool) -> list[str]:
     cmd = [
         QEMU,
         "-M", "q35",
@@ -197,6 +252,7 @@ def build_qemu_cmd(image: str, serial_path: str, monitor_path: str,
         "-vga", "std",
         "-serial", f"unix:{serial_path},server=on,wait=on",
         "-monitor", f"unix:{monitor_path},server=on,wait=off",
+        "-qmp", f"unix:{qmp_path},server=on,wait=off",
         "-nic", "none",
     ]
     if with_iommu:
@@ -253,6 +309,7 @@ class Boot:
         self.with_iommu = with_iommu
         self.serial_path = os.path.join(workdir, f"{tag}-serial.sock")
         self.monitor_path = os.path.join(workdir, f"{tag}-monitor.sock")
+        self.qmp_path = os.path.join(workdir, f"{tag}-qmp.sock")
         self.ovmf_vars = os.path.join(workdir, f"{tag}-OVMF_VARS.4m.fd")
         self.qemu_log_path = os.path.join(ROOT, "build", f"platform-{tag}.qemu.log")
         os.makedirs(os.path.dirname(self.qemu_log_path), exist_ok=True)
@@ -260,13 +317,17 @@ class Boot:
         self.boot_text = ""
         self.session_log: list[str] = []
         self.cmd = build_qemu_cmd(image, self.serial_path, self.monitor_path,
-                                  mode, self.ovmf_vars, with_iommu)
+                                  self.qmp_path, mode, self.ovmf_vars,
+                                  with_iommu)
         self.proc = subprocess.Popen(
             self.cmd, stdin=subprocess.DEVNULL, stdout=self.qemu_log,
             stderr=subprocess.STDOUT, start_new_session=True)
         try:
             self.serial = Serial(connect_unix(self.serial_path, 40.0))
             self.monitor = Monitor(connect_unix(self.monitor_path, 40.0))
+            self.qmp = Qmp(connect_unix(self.qmp_path, 40.0))
+            self.qmp.handshake()
+            self.qmp.command("qmp_capabilities")
         except TestError:
             err = ""
             try:
@@ -288,6 +349,33 @@ class Boot:
         out = self.serial.run(line, timeout)
         self.session_log.append(f"$ {line}\n{out}")
         return out
+
+    def painted_fraction(self, path: str) -> float:
+        """QMP screendump to PPM and return the fraction of non-background
+        pixels.  A destructive modeset at boot would leave the panel black;
+        a live firmware framebuffer is already painted with the console."""
+        self.qmp.command("screendump", {"filename": path})
+        time.sleep(0.3)
+        with open(path, "rb") as fh:
+            data = fh.read()
+        # P6 header: magic, width height, maxval, then pixels.
+        parts = data.split(b"\n", 3)
+        if len(parts) < 4 or parts[0] != b"P6":
+            return -1.0
+        dims = parts[1].split()
+        if len(dims) != 2:
+            return -1.0
+        w, h = int(dims[0]), int(dims[1])
+        px = parts[3]
+        total = w * h
+        if total == 0 or len(px) < total * 3:
+            return -1.0
+        nonbg = 0
+        for i in range(0, total * 3, 3):
+            r, g, b = px[i], px[i + 1], px[i + 2]
+            if abs(r - 0x10) > 12 or abs(g - 0x10) > 12 or abs(b - 0x14) > 12:
+                nonbg += 1
+        return nonbg / total
 
     def poweroff(self, timeout: float = 90.0) -> None:
         if self.proc.poll() is not None:
@@ -323,7 +411,8 @@ class Boot:
                 self.proc.wait(timeout=10.0)
             except subprocess.TimeoutExpired:
                 pass
-        for s in (getattr(self, "serial", None), getattr(self, "monitor", None)):
+        for s in (getattr(self, "serial", None), getattr(self, "monitor", None),
+                  getattr(self, "qmp", None)):
             try:
                 s.sock.close()
             except (AttributeError, OSError):
@@ -461,6 +550,17 @@ def boot_checks(image: str, workdir: str, mode: str, with_iommu: bool,
         if PANIC_RE.search(boot_text):
             failures.append(f"{tag}: kernel panic during boot")
         check_platform_report(boot_text, failures, with_iommu, f"{tag} boot")
+        # Non-destructive firmware handoff: at the first shell prompt the
+        # panel must already show the console (VBE/GOP buffer still live).
+        # A kernel that re-initialised the display would be black here.
+        ppm = os.path.join(os.path.dirname(boot.qemu_log_path),
+                           f"platform-{tag}.ppm")
+        frac = boot.painted_fraction(ppm)
+        print(f"   painted fraction {frac:.3f}", flush=True)
+        if frac < 0.005:
+            failures.append(
+                f"{tag}: display not painted at shell (fraction {frac:.3f}); "
+                "firmware framebuffer was not preserved")
 
         out = boot.run("pcie", cmd_timeout)
         expect(r"pcie: ecam0 seg \d+ buses [0-9a-f]{2}-[0-9a-f]{2} pa 0x[0-9a-f]+",
