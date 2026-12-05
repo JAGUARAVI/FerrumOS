@@ -245,9 +245,16 @@ def write_generated(out: str, files: dict[str, tuple[str, int]]) -> None:
         dst = os.path.join(out, rel)
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         if guest.startswith("share/vulkan/icd.d/"):
+            # `api_version` is not optional: without it the loader assumes a
+            # pre-1.1 API and the ICD answers VK_ERROR_INCOMPATIBLE_DRIVER
+            # (-9), which is exactly what vkCreateInstance returned before
+            # this field was added.
             body = {
-                "file_format_version": "1.0.0",
-                "ICD": {"library_path": f"/disk/lib/{lib}"},
+                "file_format_version": "1.0.1",
+                "ICD": {
+                    "api_version": "1.3.275",
+                    "library_path": f"/disk/lib/{lib}",
+                },
             }
         elif guest.startswith("share/glvnd/egl_vendor.d/"):
             body = {

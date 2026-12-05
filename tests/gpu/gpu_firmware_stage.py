@@ -278,7 +278,16 @@ def stage(rebuild: bool) -> int:
         "files": entries,
     }
     gs.write_json(MANIFEST, doc)
-    gs.write_json(os.path.join(OUT, "share/ferrum/gpu-firmware.json"), doc)
+    # One inventory per vendor so the two .fpkg packages never own the same
+    # path (the guest `pkg` manager refuses a file owned by two packages).
+    amd_doc = dict(doc)
+    amd_doc["files"] = {k: v for k, v in entries.items()
+                        if "/amdgpu/" in k or "amdgpu" in v.get("licence", "")}
+    nv_doc = dict(doc)
+    nv_doc["files"] = {k: v for k, v in entries.items()
+                       if "/nvidia/" in k or "nvidia" in v.get("licence", "")}
+    gs.write_json(os.path.join(OUT, "share/ferrum/gpu-firmware-amd.json"), amd_doc)
+    gs.write_json(os.path.join(OUT, "share/ferrum/gpu-firmware-nv.json"), nv_doc)
     with open(stamp, "w", encoding="utf-8") as f:
         f.write(digest + "\n")
 
