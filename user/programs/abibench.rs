@@ -185,27 +185,30 @@ fn bench_write_disk(scale: u64) {
 }
 
 fn bench_write_tmp(scale: u64) {
+    // Descriptor write on an already-open file, the same shape as the Linux
+    // `write(2)` row.  The old probe used path-based SYS_WRITE_FILE (lookup +
+    // create + write) and called the difference an ABI result.
+    let fd = open(TMP_FILE, O_RDWR);
+    if fd < 0 {
+        println!("NATIVE write_bad_open err={}", Dec(fd as i64));
+        return;
+    }
     for &(label, len) in &[("write1_tmp", 1usize), ("write64_tmp", 64usize)] {
         let n = WRITE_TMP_N / scale;
-        let mut buf = [0x5au8; 64];
+        let buf = [0x5au8; 64];
         let t0 = rdtsc();
         let mut acc = 0i64;
         for _ in 0..n {
             acc = acc.wrapping_add(unsafe {
-                syscall4(
-                    SYS_WRITE_FILE,
-                    TMP_FILE.as_ptr() as usize,
-                    TMP_FILE.len(),
-                    buf.as_mut_ptr() as usize,
-                    len,
-                ) as i64
+                syscall3(SYS_WRITE, fd as usize, buf.as_ptr() as usize, len) as i64
             });
         }
         let t1 = rdtsc();
-        black(&mut buf);
+        black(&buf);
         black(acc);
         report(label, n, t1.wrapping_sub(t0));
     }
+    let _ = close(fd as usize);
 }
 
 fn bench_read(scale: u64) {

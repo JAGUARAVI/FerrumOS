@@ -1603,6 +1603,22 @@ test-abi-perf: $(BIOS_IMG) $(FFS2_IMG) hostfs
 	    --tag $${ABI_PERF_TAG:-current} \
 	    $(if $(BASE_KERNEL),--baseline-kernel $(BASE_KERNEL))
 
+# Native-ABI performance lane: matched bench2 suite (native vs Linux), the
+# paired before/after native A/B, and the ABI feature gate.  See
+# docs/PERFORMANCE.md section 4.0.
+bench-abi2: $(BIOS_IMG) $(FFS2_IMG) hostfs
+	@echo "== native vs Linux bench2 (BIOS, TCG, 3 runs)"
+	@set -eu; python3 tests/perf/bench2.py --no-build \
+	    --tag $${BENCH2_TAG:-bench2-current}
+
+bench-abi2-abi-perf: $(BIOS_IMG) $(FFS2_IMG) hostfs
+	@echo "== native ABI gate (vDSO clock + readv/writev + pollset)"
+	@set -eu; python3 tests/abi/abi_perf_test.py --no-build \
+	    --tag $${ABI_PERF_TAG:-current}
+
+test-native-perf: bench-abi2-abi-perf
+	@echo "== native ABI performance lane gate passed"
+
 test-net: $(BIOS_IMG)
 	@echo "== network end-to-end test (BIOS, e1000, TCG)"
 	@set -eu; python3 tests/net/net_test.py \

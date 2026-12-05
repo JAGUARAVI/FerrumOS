@@ -344,7 +344,11 @@ Evidence: `kernel/src/user.rs` (`Vdso`, publish/refresh), `user/userlib.rs`
 | 108 | `mmap_info` | `MmapArenaInfo*` (40 B) | 0 / negative errno |
 | 109 | `ping` | `PingReq*` (48 B), `PingResp*` (28 B) | 0 / negative errno |
 | 110 | `fs_txn` | op (0 begin, 1 end/publish) | 0 / negative errno |
-| 111-127 | *(reserved)* | — | — |
+| 111 | `ring_submit` | `fd, op, buf, len, token` | 0 (queued) / negative errno |
+| 112 | `ring_wait` | `min_complete, timeout_ms` | completions ready / negative errno |
+| 113 | `ring_completions` | `NativeCompl *out, max` | count copied / negative errno |
+| 114 | `dup` | `oldfd` | new fd / negative errno |
+| 115-127 | *(reserved)* | — | — |
 
 `ioctl` (58) dispatches on descriptor kind: PTY termios/job control, `EVIOC*`
 for `/dev/input/event*`, the bounded DRM command set for `/dev/dri/card0`,
@@ -398,8 +402,9 @@ principal handle. No native handle is ever a raw pointer. `NativeCredV1` is
 160 B, `NativeAuthorityV1` 64 B, `NativeSessionV1` 128 B,
 `NativeAuditEventV1` 64 B and `NativePeerCredV1` 64 B; all are
 version/size checked.  `104` remains reserved for networking and `105` is the versioned `stat_meta` call; `106`/`107` are the per-task working directory; `108` is the `mmap_info` arena counter and
-`109` is the kernel-mediated `ping` probe.  `110` is the grouped-commit
-filesystem transaction used by `pkg`; `111-127` have no assigned native
+`109` is the kernel-mediated `ping` probe, `111`-`113` are the bounded
+completion ring, and `114` is native `dup`.  `110` is the grouped-commit
+filesystem transaction used by `pkg`; `115-127` have no assigned native
 call.
 
 ## Working directory (106/107)
@@ -520,6 +525,54 @@ errno into "link down" vs "no ARP reply":
 Three native errno numbers are appended by this call: `ENETUNREACH` (-101),
 `EHOSTUNREACH` (-113) and `EMSGSIZE` (-90, the value the native UDP send path
 already returns for an oversized datagram).
+
+## Bounded completion ring (111-113)
+
+`SYS_RING_SUBMIT` queues one small operation and `SYS_RING_WAIT` executes the
+whole batch in one trap.  The shape is io_uring's, bounded to what one task
+can safely own:
+
+```
+struct NativeCompl { u64 token; i64 result; };   // 16 bytes, repr(C)
+
+ring_submit(fd, op, buf, len, token)   // op: 1 read, 2 write, 3 fstat
+ring_wait(min_complete, timeout_ms)    // executes the queued batch
+ring_completions(NativeCompl *out, max)
+```
+
+Rules:
+
+* at most 64 queued operations per task; `submit` returns `EAGAIN` past that;
+* at most 64 completions are buffered; `wait` returns the count ready;
+* the descriptor is resolved inside `wait`, after the whole batch's
+  descriptors are resolved in one fd-table critical section, so a `close`
+  before `wait` is observed as `EBADF` (nothing is silently pinned);
+* each operation runs through the same `read_open`/`write_open` the scalar
+  calls use, so bytes and result codes match;
+* the caller's `buf` must stay mapped until `wait` returns; the kernel does
+  not pin user pages;
+* `ring_wait` with nothing queued is the bounded poll/deadline form, 60 s
+  maximum, and returns `EINTR` on a pending signal;
+* the ring is per-task and is dropped on task exit.
+
+This is not a device queue: operations complete synchronously inside the
+waiting syscall.  What it removes is per-call trap/entry work and the per-call
+fd-table lock.
+
+## Native dup (114) and the vDSO tid slot
+
+`SYS_DUP` is `dup(2)` for the native fd table: it duplicates `oldfd` to the
+lowest free descriptor, sharing one open-file description.  It was missing
+(native code only had `dup2`), which forced callers into their own fd scan.
+
+The v3 vDSO page publishes the native thread id in `_reserved[3]`, which was
+zero in every page written before this addition.  A reader must therefore
+treat `0` as "not published" and fall back to `SYS_GETTID`, and must read the
+slot under the page seqlock.  The value is `Task.id` (the native
+`SYS_GETPID`/`SYS_GETTID` identity), not the Linux `Task.tid`; for a
+single-threaded native process the two are the same number, but they are
+different fields.  No magic version bump: older readers ignore the reserved
+tail.
 
 ## Grouped-commit filesystem transaction (110)
 
