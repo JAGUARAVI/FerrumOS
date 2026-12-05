@@ -104,6 +104,7 @@ extern void snd_ctl_elem_info_free(snd_ctl_elem_info_t *);
 extern int snd_ctl_elem_info(snd_ctl_t *, snd_ctl_elem_info_t *);
 extern void snd_ctl_elem_info_set_id(snd_ctl_elem_info_t *, const snd_ctl_elem_id_t *);
 extern unsigned int snd_ctl_elem_info_get_count(const snd_ctl_elem_info_t *);
+extern int snd_ctl_elem_info_get_type(const snd_ctl_elem_info_t *);
 extern long snd_ctl_elem_info_get_min(const snd_ctl_elem_info_t *);
 extern long snd_ctl_elem_info_get_max(const snd_ctl_elem_info_t *);
 extern int snd_ctl_elem_value_malloc(snd_ctl_elem_value_t **);
@@ -173,11 +174,10 @@ static int ctl_set_volume(int volume, int print)
             if ((err = snd_ctl_elem_info(ctl, ei)) < 0)
                 return fail("switch-info", err);
             if (print)
-                printf("ALSA-CTL-SWITCH numid=%u count=%u min=%ld max=%ld\n",
+                printf("ALSA-CTL-SWITCH numid=%u type=%d count=%u\n",
                        snd_ctl_elem_id_get_numid(id),
-                       snd_ctl_elem_info_get_count(ei),
-                       snd_ctl_elem_info_get_min(ei),
-                       snd_ctl_elem_info_get_max(ei));
+                       (int)snd_ctl_elem_info_get_type(ei),
+                       snd_ctl_elem_info_get_count(ei));
             snd_ctl_elem_value_set_id(ev, id);
             if ((err = snd_ctl_elem_read(ctl, ev)) < 0)
                 return fail("switch-read", err);

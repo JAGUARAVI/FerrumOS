@@ -664,12 +664,24 @@ pub unsafe fn map_pcm(
         let p = pcm();
         (p.open, p.access, p.buffer_frames, p.mmap_armed)
     };
-    if !open {
+    // Status/control pages are shared by the card and valid on either node:
+    // libasound maps them on the capture PCM too, and the data ring is the only
+    // playback-only mapping.  A client that has neither substream open is a
+    // driver bug, so reject that rather than publish a page nobody owns.
+    let capture_open = {
+        let _g = CAP_LOCK.lock();
+        unsafe { cap().open }
+    };
+    if !open && !capture_open {
         return EBADFD;
     }
-    // Data ring: the client must have negotiated mmap access and the mapping
-    // must not exceed the programmed buffer.
+    // Data ring: the client must have negotiated mmap access on the *playback*
+    // substream and the mapping must not exceed the programmed buffer.
     if off < PCM_MMAP_OFFSET_STATUS_OLD as u64 {
+        if !open {
+            // The capture substream has no DMA ring to map.
+            return ENOTTY;
+        }
         if access != ACCESS_MMAP_INTERLEAVED {
             return ENOTTY;
         }
@@ -755,9 +767,18 @@ pub unsafe fn map_pcm(
         let _g = PCM_LOCK.lock();
         let p = pcm();
         (*addr_of_mut!(MMAP_PAGES)).status_mapped = true;
-        let (write_b, played_b) = hda::alsa_position();
-        mmap_publish_status(p.state, played_b / 4, p.boundary, crate::pit::uptime_ms());
-        let _ = write_b;
+        let (state, hw) = if p.open {
+            let (_, played_b) = hda::alsa_position();
+            (p.state, played_b / 4)
+        } else {
+            // Only the capture substream is open: report its state so a
+            // capture client's snd_pcm_state() is truthful.
+            let _gc = CAP_LOCK.lock();
+            let c = cap();
+            let hw = c.read_total / 4 + c.allowed / 4;
+            (c.state, hw)
+        };
+        mmap_publish_status(state, hw, p.boundary, crate::pit::uptime_ms());
     } else {
         let _g = PCM_LOCK.lock();
         let p = pcm();

@@ -322,7 +322,7 @@ def run_audio_boot(disk: str, transcript: list[bytes]) -> list[str]:
         for marker in (b"ALSA-CTL-CARD id=FERRUM name=Ferrum HDA mixer=Ferrum Mixer",
                        b"ALSA-CTL-LIST count=2",
                        b"ALSA-CTL-ELEM numid=1 name=Master Playback Volume count=2 min=0 max=100",
-                       b"ALSA-CTL-SWITCH numid=2 count=2 min=0 max=1",
+                       b"ALSA-CTL-SWITCH numid=2 type=1 count=2",
                        b"ALSA-CTL-SWITCH-READ l=1 r=1",
                        b"ALSA-CTL-SWITCH-MUTED l=0 r=0",
                        b"ALSA-CTL-READ l=100 r=100",

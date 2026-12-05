@@ -444,10 +444,12 @@ The user's explicit steering for this repository:
   PulseAudio server/monitor and real libpulse path are tested by
   `make test-pulse`.  Capture is the post-mixer sink monitor, not an ADC:
   there is no microphone/line-in, codec capture widget, hardware capture,
-  mmap PCM, PulseAudio module ecosystem/PipeWire/dmix SHM transport, hotplug,
-  HDMI/DP, USB/Bluetooth audio or physical-hardware validation.  One capture
-  substream is available; a second open is `EBUSY`, and there is no
-  `REWIND`/`FORWARD` or linked-stream support.
+  PulseAudio module ecosystem/PipeWire/dmix SHM transport, hotplug,
+  HDMI/DP, USB/Bluetooth audio or physical-hardware validation.  Playback
+  supports RW- and mmap-interleaved access (real `snd_pcm_mmap_writei`,
+  REWIND/FORWARD, gated by `make test-audio-mmap`); one capture substream is
+  available; a second capture or playback open is `EBUSY`, and there is no
+  linked-stream support.
 - `kernel/src/nvme.rs` (PCI 0x010802) is a single-queue driver with one
   MSI-X/MSI completion vector and a bounded polled fallback
   (`nvme irq on|off`); `kernel/src/ahci.rs` (0x010601) remains polled.  Both

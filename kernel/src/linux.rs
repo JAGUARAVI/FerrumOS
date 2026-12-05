@@ -6691,10 +6691,15 @@ fn sys_mmap_inner(r: &LinuxRegs) -> i64 {
                             return EINVAL as i64;
                         }
                         drm_dev = Some(id as u8);
-                    } else if d.role == crate::devfs::ROLE_SND_PCM {
+                    } else if d.role == crate::devfs::ROLE_SND_PCM
+                        || d.role == crate::devfs::ROLE_SND_PCM_CAPTURE
+                    {
                         // ALSA mmap PCM: status/control/data pages selected by
                         // the file offset.  The driver validates access and
-                        // bounds; MAP_SHARED is mandatory.
+                        // bounds; MAP_SHARED is mandatory.  libasound maps the
+                        // status/control pages on the capture node as well, so
+                        // both roles reach the driver (which rejects the capture
+                        // data ring: that substream has no DMA mapping).
                         if !crate::hda::present() {
                             return ENODEV as i64;
                         }

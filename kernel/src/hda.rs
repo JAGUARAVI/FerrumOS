@@ -1234,11 +1234,16 @@ pub fn alsa_zero_span(start_frame: u64, frames: usize) {
     }
 }
 
-/// Pull the producer pointer back by `frames` queued-but-unplayed frames.
-/// REWIND uses this to let the client overwrite samples the DMA engine has not
-/// reached.  The ring's valid span shrinks; the DMA LVI/CBL are untouched
-/// because `write_total` is the authoritative queue length.  Returns the
-/// number of frames actually rewound (0 when the queue is empty).
+/// Pull the producer pointer back by up to `frames` queued-but-unplayed
+/// frames.  REWIND uses this to let the client overwrite samples the DMA
+/// engine has not reached.  The ring's valid span shrinks; the DMA LVI/CBL are
+/// untouched because `write_total` is the authoritative queue length.  Both
+/// `write_total` and `played_total` move back together so the ALSA invariant
+/// `hw_ptr <= appl_ptr` holds: the hardware position is derived from
+/// `write_total - queued`, and leaving it ahead would read as an underrun.
+/// The BDL itself keeps playing the ring modulo CBL, so the DMA read pointer in
+/// the ring is unaffected.  Returns the number of frames actually rewound (0
+/// when the queue is empty).
 pub fn alsa_rewind_frames(frames: usize) -> usize {
     if !PRESENT.load(Ordering::Acquire) || frames == 0 {
         return 0;
@@ -1255,7 +1260,11 @@ pub fn alsa_rewind_frames(frames: usize) -> usize {
         if n == 0 {
             return 0;
         }
-        h.write_total = h.write_total.saturating_sub((n * 4) as u64);
+        // Pull the producer back; the played counter follows in lockstep so the
+        // reported hw_ptr never sits ahead of the new appl_ptr.
+        let back = (n * 4) as u64;
+        h.write_total = h.write_total.saturating_sub(back);
+        h.played_total = h.played_total.saturating_sub(back);
         let ring = h.stream_bytes;
         if ring != 0 {
             // Zero the rewound tail so the DMA cannot replay stale samples if

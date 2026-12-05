@@ -418,12 +418,14 @@ is independent and may be open at the same time.
   `controlC0`/`pcmC0D0p`/`pcmC0D0c` exist only when the HDA controller is
   usable; `timer` is independent.
 * PCM: one playback substream, 48 kHz S16LE stereo,
-  `SNDRV_PCM_ACCESS_RW_INTERLEAVED`, 2048-frame periods, an 8192..32768-frame
+  `SNDRV_PCM_ACCESS_RW_INTERLEAVED` and
+  `SNDRV_PCM_ACCESS_MMAP_INTERLEAVED`, 2048-frame periods, an 8192..32768-frame
   ring (4..16 BDL periods).  `INFO`, `PVERSION`, `HW_REFINE`, `HW_PARAMS`,
   `HW_FREE`, `SW_PARAMS`, `PREPARE`, `START`, `DROP`, `DRAIN`, `RESET`,
   `PAUSE`/`RESUME`, `WRITEI_FRAMES`, `SYNC_PTR`, `STATUS`, `STATUS_EXT`,
-  `DELAY`, `HWSYNC`, `TSTAMP`/`TTSTAMP` are implemented.  `SYNC_PTR` is the
-  status/control path libasound's hw plugin uses even without mmap.
+  `DELAY`, `HWSYNC`, `TSTAMP`/`TTSTAMP`, `CHANNEL_INFO`, `REWIND` and
+  `FORWARD` are implemented.  `SYNC_PTR` is the status/control path
+  libasound's hw plugin uses even without mmap.
 * Capture: `pcmC0D0c` is one monitor substream with the same 48 kHz S16LE
   stereo format, 2048-frame periods and an 8192..131072-frame UAPI buffer
   (2.7 s) over a 1 MiB kernel monitor FIFO.
@@ -442,21 +444,30 @@ is independent and may be open at the same time.
 * Limits: this is a sink monitor, not an ADC — there is no microphone,
   line-in, codec input widget, capture mixer or hardware capture.  The UAPI
   is 48 kHz S16LE stereo only (no 44.1/24/32-bit, rate conversion or channel
-  remix), one capture substream, no `REWIND`/`FORWARD`, no linked streams.
-  A second capture open returns `EBUSY`; playback and capture may be open
-  together.  Playback remains exclusive: a second playback open, or an ALSA
-  playback open while `/dev/audio` mixer clients are active, returns `EBUSY`.
-* mmap PCM is deliberately not implemented and the
-  `SNDRV_PCM_INFO_MMAP`, `MMAP_VALID` and `MMAP_SHM` bits stay clear on both
-  substreams.  The playback buffer is the kernel-owned HDA DMA ring that is
-  also shared with the software mixer; the capture buffer is a kernel FIFO
-  paced by LPIB.  Exposing either would require pinning the physical buffer
-  into a client address space plus a shared status/control page carrying live
-  hw/appl pointers and appl_ptr writes through `SYNC_PTR`.  The Linux ABI's
-  `mmap` supports anonymous and file-backed mappings only, so advertising
-  mmap would be false.  libasound therefore uses RW-interleaved transfers.
-  A truthful implementation would need a pinned client buffer, status and
-  control pages at the ALSA mmap offsets, and pointer coherence; none exists.
+  remix), one capture substream and one playback substream.  A second capture
+  or playback open returns `EBUSY`; playback and capture may be open
+  together.  An ALSA playback open while `/dev/audio` mixer clients are
+  active also returns `EBUSY` (the software mixer is the multi-client path).
+* mmap PCM (playback) is implemented: `SNDRV_PCM_INFO_MMAP` and
+  `MMAP_VALID` are set on the playback substream, `hw_params` negotiates
+  `SNDRV_PCM_ACCESS_MMAP_INTERLEAVED`, and a plain `mmap(2)` of
+  `/dev/snd/pcmC0D0p` serves the real 128 KiB HDA DMA ring at offset 0 plus a
+  read-only status page at `0x8000_0000`/`0x8200_0000` and a read/write
+  control page at `0x8100_0000`/`0x8300_0000` (32-bit/64-bit timespec
+  variants).  There is no `SNDRV_PCM_IOCTL_MMAP` in the Linux UAPI; the pages
+  are plain mmaps.  The client owns `appl_ptr` in the control page, writes
+  the tone directly into the ring (zero copy) and advances `appl_ptr`; the
+  audio pump task and every pointer query fold the published span into the
+  DMA producer, apply the master copy gain in place and feed the monitor FIFO
+  when a capture client is live.  `SNDRV_PCM_IOCTL_CHANNEL_INFO` describes the
+  interleaved channel areas.  `REWIND` is bounded by the queued-but-unplayed
+  span and zeroes the rewound tail; `FORWARD` commits real silence and is
+  `ENOTTY` on RW access (no client-visible pointer).  Capture stays RW-only.
+  `make test-audio-mmap` drives a real `libasound.so.2` client through
+  `snd_pcm_mmap_writei`, `snd_pcm_rewind/forward` and `snd_pcm_drain` and
+  checks the QEMU WAV frequency.  Both substreams remain one hardware stream:
+  mmap is a transfer mode on the exclusive playback substream, not extra
+  concurrent substreams.
 * Devtmpfs policy: each device row's declared mode is applied (the generic
   0644 default is not), so `/dev/audio`, `/dev/audioctl`,
   `/dev/snd/controlC0`, `pcmC0D0p`, `pcmC0D0c` and `timer` are root:root
@@ -464,12 +475,15 @@ is independent and may be open at the same time.
   uid open them; ownership stays static and there is no udev, `audio` group,
   POSIX ACL, seat assignment or logind device revocation.
 * Control: `CARD_INFO`, `PCM_INFO`, `PCM_NEXT_DEVICE`, `PCM_PREFER_SUBDEVICE`,
-  `ELEM_LIST/INFO/READ/WRITE`, `SUBSCRIBE_EVENTS` (no events), `POWER` and
-  `PVERSION`.  One element: `Master Playback Volume` (numid 1, 2 x 0..100).
-  It programs the codec output amp when the DAC reports gain steps and also
-  applies the same percentage as a bounded copy gain, so the control is
-  audible on a codec with a mute-only/no amp.  There is no switch, capture
-  control, TLV, jack or route control.
+  `ELEM_LIST/INFO/READ/WRITE` (with list paging), `SUBSCRIBE_EVENTS` (no
+  events), `POWER` and `PVERSION`.  Two elements: `Master Playback Volume`
+  (numid 1, 2 x 0..100) and `Master Playback Switch` (numid 2, 2 x boolean).
+  The volume programs the codec output amp when the DAC reports gain steps and
+  also applies the same percentage as a bounded copy gain, so the control is
+  audible on a codec with a mute-only/no amp; the switch drives the codec amp
+  mute and the software-mixer master mute together.  That is enough for
+  `snd_mixer`/`alsamixer`/`amixer` to see a volume and a mute.  There is no
+  capture control, per-stream element, TLV, jack or route control.
 * Timer: a 1 ms PIT-backed system timer with `SELECT`, `INFO`, `PARAMS`,
   `STATUS`, `START`, `STOP`, `CONTINUE`, `PAUSE`, `TREAD` and `read(2)`.  It is
   not an HPET/RTC timer and has no slave timers.
@@ -731,6 +745,7 @@ and tests, not for normal use.
 | `make test-usb3` | SuperSpeed root port, BOS, SS BOT, hotplug, USB2 hub unchanged |
 | `make test-audio` | HDA stream, 3-client mix, resampling, mutes, WAV analysis |
 | `make test-audio-alsa` | `/dev/snd` ALSA UAPI, real libasound client, WAV frequency/volume/mute analysis |
+| `make test-audio-mmap` | ALSA mmap playback: real libasound `snd_pcm_mmap_writei`, REWIND/FORWARD, drain, WAV frequency check |
 | `make test-audio-session` | DM -> PAM/logind uid 1000, root-owned 0666 nodes, EBUSY, real libpulse + libasound, WAV analysis |
 | `make test-pulse` | native PulseAudio server, real libpulse + in-tree client, WAV volume/mute/resample analysis |
 | `make test-evdev` | devtmpfs and evdev events from PS/2, virtio and USB HID |
