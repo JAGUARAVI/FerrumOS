@@ -812,13 +812,16 @@ def main() -> int:
 
     # Refresh the repository index with every package in the directory.  The
     # strict pass proves every declared dependency exists in the repository.
+    # The index is compact: the guest parser bounds index.json at 1 MiB and
+    # the four per-file arrays alone are 1.8 MiB.  The per-package
+    # `.meta.json` sidecars stay authoritative for file integrity.
     run([sys.executable, os.path.join(ROOT, "tools/mkpkgindex.py"),
          "--dir", args.out,
          "--out", os.path.join(args.out, "index.json"),
          "--repo-name", "ferrum-de", "--channel", "alpha",
          "--base", "ferrum-0.1.1",
          "--generated", "2026-11-28T00:00:00Z",
-         "--strict", "--require-canonical"])
+         "--strict", "--require-canonical", "--compact"])
     with open(stamp, "w", encoding="utf-8") as f:
         f.write(digest + "\n")
     return 0

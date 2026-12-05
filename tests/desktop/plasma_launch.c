@@ -37,7 +37,9 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/select.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/un.h>
@@ -155,6 +157,34 @@ static int wait_marker_in_file(const char *path, const char *marker,
     return -1;
 }
 
+static void dump_log_tail(const char *path, const char *tag, int max_lines)
+{
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        printf("PLASMA-%s-LOG missing=%s\n", tag, path);
+        fflush(stdout);
+        return;
+    }
+    char line[512];
+    char last[16][512];
+    int n = 0;
+    int total = 0;
+    while (fgets(line, sizeof(line), f)) {
+        size_t l = strlen(line);
+        while (l > 0 && (line[l - 1] == '\n' || line[l - 1] == '\r')) line[--l] = 0;
+        snprintf(last[n % max_lines], sizeof(last[0]), "%s", line);
+        n++;
+        total++;
+    }
+    fclose(f);
+    printf("PLASMA-%s-LOG path=%s lines=%d\n", tag, path, total);
+    int start = n > max_lines ? n - max_lines : 0;
+    for (int i = start; i < n; i++) {
+        printf("PLASMA-%s: %s\n", tag, last[i % max_lines]);
+    }
+    fflush(stdout);
+}
+
 static pid_t spawn_child(char *const argv[], const char *log_path)
 {
     pid_t pid = fork();
@@ -200,6 +230,98 @@ static void stop_child(pid_t pid, const char *label)
     fflush(stdout);
 }
 
+/* --- session control socket -------------------------------------------
+ *
+ * The display manager stops a session with SIGTERM, but the gate also needs
+ * a *real Plasma client window*.  A root shell cannot fork a process as the
+ * session account, so the supervisor (which already runs as that uid) owns a
+ * tiny line-protocol control socket in the session runtime directory:
+ *
+ *     "terminal\n"  -> start one konsole with the session environment
+ *     "status\n"    -> report the live pids
+ *
+ * The socket is 0600 inside the 0700 runtime dir.  This is a session
+ * control channel, not a general remote-execution service: it starts one
+ * fixed program and reports state.
+ */
+static int g_ctl_fd = -1;
+static char g_ctl_path[256];
+static pid_t g_terminal_pid = -1;
+
+static int control_open(const char *runtime)
+{
+    if (!runtime || !*runtime) return -1;
+    snprintf(g_ctl_path, sizeof(g_ctl_path), "%s/plasma-control", runtime);
+    unlink(g_ctl_path);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sun_family = AF_UNIX;
+    if (strlen(g_ctl_path) >= sizeof(sa.sun_path)) { close(fd); return -1; }
+    strcpy(sa.sun_path, g_ctl_path);
+    if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+        fprintf(stderr, "plasma-launch: bind %s: %s\n", g_ctl_path,
+                strerror(errno));
+        close(fd);
+        return -1;
+    }
+    chmod(g_ctl_path, 0600);
+    if (listen(fd, 4) != 0) { close(fd); return -1; }
+    g_ctl_fd = fd;
+    printf("PLASMA-CONTROL path=%s\n", g_ctl_path);
+    fflush(stdout);
+    return fd;
+}
+
+static void start_terminal(void)
+{
+    if (g_terminal_pid > 0) {
+        int st = 0;
+        if (waitpid(g_terminal_pid, &st, WNOHANG) == 0) {
+            printf("PLASMA-TERMINAL-EXISTS pid=%d\n", (int)g_terminal_pid);
+            fflush(stdout);
+            return;
+        }
+        g_terminal_pid = -1;
+    }
+    char *argv[] = {
+        (char *)"/disk/usr/bin/konsole",
+        (char *)"--hide-menubar",
+        (char *)"-e", (char *)"/disk/bin/sh",
+        (char *)"-c", (char *)"echo KONSOLE-READY; exec sleep 3600",
+        NULL
+    };
+    pid_t pid = spawn_child(argv, "/tmp/plasma-konsole.log");
+    if (pid < 0) {
+        printf("PLASMA-TERMINAL-ERROR spawn\n");
+        fflush(stdout);
+        return;
+    }
+    g_terminal_pid = pid;
+    printf("PLASMA-TERMINAL pid=%d\n", (int)pid);
+    fflush(stdout);
+}
+
+static void control_poll(void)
+{
+    if (g_ctl_fd < 0) return;
+    int c = accept(g_ctl_fd, NULL, NULL);
+    if (c < 0) return;
+    char buf[128];
+    ssize_t n = read(c, buf, sizeof(buf) - 1);
+    if (n > 0) {
+        buf[n] = 0;
+        if (strncmp(buf, "terminal", 8) == 0) {
+            start_terminal();
+        } else if (strncmp(buf, "status", 6) == 0) {
+            printf("PLASMA-STATUS terminal=%d\n", (int)g_terminal_pid);
+            fflush(stdout);
+        }
+    }
+    close(c);
+}
+
 /* The initrd owns /usr/share/dbus-1 and /usr/bin is read-only, so publish
  * each staged runtime directory instead of replacing /usr wholesale.  These
  * are exactly the directories the KDE closure installs under /disk/usr. */
@@ -211,8 +333,6 @@ static const struct usr_link USR_LINKS[] = {
     { "/usr/share/plasma", "/disk/usr/share/plasma" },
     { "/usr/share/kf5", "/disk/usr/share/kf5" },
     { "/usr/share/kservices5", "/disk/usr/share/kservices5" },
-    { "/usr/share/ksplash", "/disk/usr/share/ksplash" },
-    { "/usr/share/kssl", "/disk/usr/share/kssl" },
     { "/usr/share/kxmlgui5", "/disk/usr/share/kxmlgui5" },
     { "/usr/share/solid", "/disk/usr/share/solid" },
     { "/usr/share/color-schemes", "/disk/usr/share/color-schemes" },
@@ -230,8 +350,12 @@ static const struct usr_link USR_LINKS[] = {
     { "/usr/share/wayland-sessions", "/disk/usr/share/wayland-sessions" },
 };
 
+static int g_usr_published;
+
 static void publish_usr(void)
 {
+    if (g_usr_published) return;
+    g_usr_published = 1;
     int ok = 0, present = 0, failed = 0;
     for (size_t i = 0; i < sizeof(USR_LINKS) / sizeof(USR_LINKS[0]); i++) {
         struct stat st;
@@ -263,14 +387,22 @@ static void publish_usr(void)
     fflush(stdout);
 }
 
+static int g_qt_published;
+
 static void publish_qt_plugins(void)
 {
+    if (g_qt_published) return;
+    g_qt_published = 1;
     /* Qt cannot be told a plugin root through one variable for every kind of
      * plugin; the compiled default is /usr/lib/x86_64-linux-gnu/qt5/plugins.
      * /usr/lib is published above, so the staged copy is found without a
      * variable.  QT_PLUGIN_PATH is still set as an explicit, inspectable
      * location for the session (the launcher prints it). */
-    set_env("QT_PLUGIN_PATH", "/disk/usr/lib/x86_64-linux-gnu/qt5/plugins");
+    /* Qt finds plugins under the compiled /usr/lib prefix, which
+     * publish_usr() maps to /disk/usr/lib.  Setting QT_PLUGIN_PATH is not
+     * just redundant: it replaces the compiled path list, so wayland-shell
+     * integrations and the plasma platform theme resolve only if that one
+     * directory contains them all. */
     set_env("QT_QPA_PLATFORMTHEME", "KDEPlasmaPlatformTheme");
 }
 
@@ -403,6 +535,35 @@ static void prepare_session_dirs(void)
     }
     const char *tmp = getenv("TMPDIR");
     mkdir_p(tmp && *tmp ? tmp : "/tmp", 0755);
+    /* ferrum-session pre-creates /tmp/{home,cache,config,share} as root for
+     * the generic sessions.  A Plasma login runs as the account uid and
+     * cannot write those; a writable per-login directory is needed for
+     * Plasma's own state.  Prefer the login runtime dir (created by the
+     * display manager with the account's ownership) and fall back to the
+     * shared paths only when they are writable. */
+    struct { const char *env; const char *sub; } overrides[] = {
+        { "XDG_CONFIG_HOME", "config" },
+        { "XDG_CACHE_HOME", "cache" },
+        { "XDG_DATA_HOME", "share" },
+    };
+    for (size_t i = 0; i < sizeof(overrides) / sizeof(overrides[0]); i++) {
+        const char *cur = getenv(overrides[i].env);
+        if (cur && *cur && access(cur, W_OK) == 0) continue;
+        if (!runtime || !*runtime) continue;
+        char alt[512];
+        snprintf(alt, sizeof(alt), "%s/%s", runtime, overrides[i].sub);
+        mkdir_p(alt, 0755);
+        if (access(alt, W_OK) == 0) {
+            set_env(overrides[i].env, alt);
+            printf("PLASMA-DIR-OVERRIDE %s=%s was=%s\n", overrides[i].env,
+                   alt, (cur && *cur) ? cur : "(unset)");
+            fflush(stdout);
+        }
+    }
+    /* KWin and Plasma write /tmp files (socket lock, ksocket). */
+    const char *tmpd = getenv("TMPDIR");
+    mkdir_p(tmpd && *tmpd ? tmpd : "/tmp", 0777);
+    chmod(tmpd && *tmpd ? tmpd : "/tmp", 0777);
 }
 
 /* plasmashell aborts its shell load when it cannot reach the activity
@@ -467,8 +628,10 @@ static int run_session(const char *parent_display)
      * lives under /usr/lib (published from /disk) and the variable makes the
      * choice explicit in the log. */
     set_env("QT_QPA_PLATFORM", "wayland");
-    set_env("QT_WAYLAND_SHELL_INTEGRATION", "kwin-shell");
-    set_env("QT_WAYLAND_DISABLE_WINDOWDECORATION", "");
+    /* Qt5's Wayland client picks the xdg-shell integration by default; the
+     * KWin-specific "kwin-shell" plugin does not exist in Ubuntu's qtwayland5,
+     * so name the real plugin explicitly and let KWin draw decorations. */
+    set_env("QT_WAYLAND_SHELL_INTEGRATION", "xdg-shell");
     /* No GPU in this lane: KWin's Wayland output backend composites with
      * QPainter (KWIN_COMPOSE=Q) and Qt raster paints its widgets.  Neither
      * Mesa GL nor EGL is opened by the desktop itself; a client that asks
@@ -500,6 +663,16 @@ static int run_session(const char *parent_display)
         const char *sys = getenv("DBUS_SYSTEM_BUS_ADDRESS");
         if (!sys || !*sys) set_env("DBUS_SYSTEM_BUS_ADDRESS", addr);
     }
+    for (const char *const *e = (const char *const[]){
+             "XDG_RUNTIME_DIR", "WAYLAND_DISPLAY", "QT_QPA_PLATFORM",
+             "QT_QPA_PLATFORMTHEME", "QT_WAYLAND_SHELL_INTEGRATION",
+             "KWIN_COMPOSE", "LD_LIBRARY_PATH", "XDG_DATA_DIRS",
+             "DBUS_SESSION_BUS_ADDRESS", "XKB_CONFIG_ROOT",
+             "FONTCONFIG_FILE", NULL }; *e; e++) {
+        const char *v = getenv(*e);
+        printf("PLASMA-ENV %s=%s\n", *e, v ? v : "(unset)");
+    }
+    fflush(stdout);
 
     /* KWin's own nested Wayland socket.  It lives in XDG_RUNTIME_DIR like
      * every other compositor; the gate parses the emitted name. */
@@ -522,6 +695,34 @@ static int run_session(const char *parent_display)
            kwin_argv[2], kwin_argv[3]);
     fflush(stdout);
 
+    /* Loader probe: kwin_wayland is a dynamic PIE; if it cannot be loaded
+     * (missing ld.so, missing DT_NEEDED, wrong ABI) it exits before writing a
+     * byte.  Run --version first so that case is a named failure, not a
+     * 15-minute socket timeout. */
+    {
+        char *probe_argv[] = { kwin_argv[0], (char *)"--version", NULL };
+        pid_t probe = spawn_child(probe_argv, "/tmp/plasma-kwin-probe.log");
+        int pst = -1;
+        if (probe > 0) {
+            int st = 0;
+            for (int i = 0; i < 200; i++) {
+                pid_t r = waitpid(probe, &st, WNOHANG);
+                if (r == probe) { pst = st; break; }
+                if (g_stop) break;
+                sleep_ms(100);
+            }
+            if (pst < 0) { kill(probe, SIGKILL); waitpid(probe, NULL, 0); }
+        }
+        printf("PLASMA-KWIN-PROBE status=%d exit=%d\n", pst,
+               (pst >= 0 && WIFEXITED(pst)) ? WEXITSTATUS(pst) : -1);
+        fflush(stdout);
+        dump_log_tail("/tmp/plasma-kwin-probe.log", "KWIN-PROBE", 8);
+        if (pst < 0 || !WIFEXITED(pst) || WEXITSTATUS(pst) != 0) {
+            printf("PLASMA-KWIN-UNAVAILABLE\n");
+            fflush(stdout);
+            return 1;
+        }
+    }
     pid_t activity = start_kactivitymanagerd("/tmp/plasma-activity.log");
     pid_t kwin = spawn_child(kwin_argv, "/tmp/plasma-kwin.log");
     if (kwin < 0) {
@@ -530,7 +731,9 @@ static int run_session(const char *parent_display)
     }
     printf("PLASMA-KWIN pid=%d log=/tmp/plasma-kwin.log\n", (int)kwin);
     fflush(stdout);
-    if (wait_socket(kwin_socket, 600, "KWIN") != 0) {
+    if (wait_socket(kwin_socket, 900, "KWIN") != 0) {
+        dump_log_tail("/tmp/plasma-kwin.log", "KWIN", 40);
+        dump_log_tail("/tmp/plasma-activity.log", "ACTIVITY", 10);
         stop_child(kwin, "kwin");
         stop_child(activity, "activity");
         return 1;
@@ -543,6 +746,9 @@ static int run_session(const char *parent_display)
         printf("PLASMA-KWIN-NOTE no-ready-marker socket-accepted\n");
         fflush(stdout);
     }
+    /* KWin is chatty on stderr; the tail is the evidence for which backend
+     * and compositor path it selected (and any loader failure). */
+    dump_log_tail("/tmp/plasma-kwin.log", "KWIN", 25);
 
     set_env("WAYLAND_DISPLAY", kwin_socket);
     printf("PLASMA-DISPLAY wayland=%s\n", kwin_socket);
@@ -561,6 +767,7 @@ static int run_session(const char *parent_display)
     }
     printf("PLASMA-SHELL pid=%d log=/tmp/plasma-shell.log\n", (int)ps);
     fflush(stdout);
+    control_open(runtime);
 
     /* Monitor the shell and KWin.  A clean display-manager stop arrives as
      * SIGTERM on this supervisor. */
@@ -581,12 +788,38 @@ static int run_session(const char *parent_display)
             reason = "kwin-exit";
             break;
         }
+        if (g_terminal_pid > 0) {
+            r = waitpid(g_terminal_pid, &st, WNOHANG);
+            if (r == g_terminal_pid) {
+                printf("PLASMA-TERMINAL-EXIT pid=%d status=%d\n",
+                       (int)g_terminal_pid, st);
+                fflush(stdout);
+                g_terminal_pid = -1;
+            }
+        }
+        if (g_ctl_fd >= 0) {
+            struct timeval tv = { 0, 0 };
+            fd_set rf;
+            FD_ZERO(&rf);
+            FD_SET(g_ctl_fd, &rf);
+            if (select(g_ctl_fd + 1, &rf, NULL, NULL, &tv) > 0)
+                control_poll();
+        }
         sleep_ms(200);
     }
     if (g_stop) reason = "signal";
     printf("PLASMA-SESSION-STOP reason=%s\n", reason);
     fflush(stdout);
 
+    if (g_terminal_pid > 0) {
+        stop_child(g_terminal_pid, "konsole");
+        g_terminal_pid = -1;
+    }
+    if (g_ctl_fd >= 0) {
+        close(g_ctl_fd);
+        g_ctl_fd = -1;
+        unlink(g_ctl_path);
+    }
     if (shell_status < 0) stop_child(ps, "plasmashell");
     if (kwin_status < 0) stop_child(kwin, "kwin");
     stop_child(activity, "activity");
@@ -604,19 +837,68 @@ static int run_session(const char *parent_display)
     return code;
 }
 
+/* Client mode for --open-terminal: send one command to the running
+ * supervisor's control socket and print its reply marker.  The gate uses
+ * this to start konsole as the session uid because the root shell cannot. */
+static const char *g_client_runtime;
+
+static int open_terminal(void)
+{
+    /* A root shell's XDG_RUNTIME_DIR is not the login's per-user runtime
+     * dir; the gate reads that from SESSION-BUS-READY and passes it. */
+    const char *runtime = g_client_runtime;
+    if (!runtime || !*runtime) runtime = getenv("XDG_RUNTIME_DIR");
+    if (!runtime || !*runtime) runtime = "/tmp/ferrum-dm-session";
+    char path[256];
+    snprintf(path, sizeof(path), "%s/plasma-control", runtime);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        fprintf(stderr, "plasma-launch: socket: %s\n", strerror(errno));
+        return 1;
+    }
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sun_family = AF_UNIX;
+    strcpy(sa.sun_path, path);
+    if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+        fprintf(stderr, "plasma-launch: control socket %s: %s\n", path,
+                strerror(errno));
+        close(fd);
+        return 1;
+    }
+    const char *msg = "terminal\n";
+    if (write(fd, msg, strlen(msg)) != (ssize_t)strlen(msg)) {
+        close(fd);
+        return 1;
+    }
+    close(fd);
+    /* The marker is printed by the supervisor on the serial console, not on
+     * this client's stdout; the reply is just the socket write. */
+    printf("PLASMA-CONTROL-SENT cmd=terminal path=%s\n", path);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     int session = 0;
     const char *display = NULL;
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--session") == 0) {
+        if (strcmp(argv[i], "--open-terminal") == 0) {
+            return open_terminal();
+        } else if (strcmp(argv[i], "--runtime-dir") == 0 && i + 1 < argc) {
+            g_client_runtime = argv[++i];
+        } else if (strcmp(argv[i], "--session") == 0) {
             session = 1;
         } else if (strcmp(argv[i], "--display") == 0 && i + 1 < argc) {
             display = argv[++i];
         } else if (strncmp(argv[i], "--wayland-display=", 18) == 0) {
             display = argv[i] + 18;
+        } else if (strcmp(argv[i], "--wayland-display") == 0 && i + 1 < argc) {
+            display = argv[i + 1];
+            i++;
         } else if (strcmp(argv[i], "--help") == 0) {
-            printf("usage: plasma-launch --session [--wayland-display=NAME]\n");
+            printf("usage: plasma-launch --session [--wayland-display=NAME]\n"
+                   "       plasma-launch --open-terminal [--runtime-dir DIR]\n");
             return 0;
         } else {
             fprintf(stderr, "plasma-launch: unknown option %s\n", argv[i]);
@@ -627,6 +909,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "plasma-launch: --session is required\n");
         return 2;
     }
+
     /* The parent native compositor socket: ferrum-session exports
      * WAYLAND_DISPLAY for the parent display, and --wayland-display names it
      * explicitly when the launcher is started by hand. */
