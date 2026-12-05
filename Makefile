@@ -169,6 +169,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
         sdk sdk-musl sdk-tcc sdk-rust test-sdk test-sdk-guest test-sdk-shipped test-sdk-cc test-sdk-rust-std test-sdk-full-runtime test-sdk-full test-farm kernel-remote \
         toolchain-image test-toolchain toolchain-pkg test-toolchain-pkg \
+        test-toolchain-full \
         bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-nativedyn test-nativefork test-wayland test-libwayland test-wayland-native test-wayland-tiling test-wayland-clipboard test-desktop test-gui-shell test-settings-gui test-audio test-audio-session test-x11 x11-artifacts test-de \
         test-gnome-pkg test-webview test-gnome-gpu \
         test-gnome-nested-gpu test-x11-apps \
@@ -710,6 +711,15 @@ test-toolchain-pkg: $(HOSTFS_BIN) $(KERNEL_BIN) $(STAGE1) $(STAGE2) $(ESP_IMG) t
 test-toolchain-guest: $(HOSTFS_BIN) $(KERNEL_BIN) $(STAGE1) $(STAGE2) $(ESP_IMG) toolchain-pkg
 	@echo "== full .fpkg toolchain closure (BIOS + UEFI)"
 	@set -eu; python3 tests/toolchain/guest_pkg_test.py --mode both
+
+# Everything the toolchain lane claims, in one target: the host SDK gate, the
+# guest SDK/full-runtime/TinyCC/Rust-std gates, the staged-volume toolchain
+# gate and the packaged closure.  Each step is also available separately.
+test-toolchain-full: test-sdk test-sdk-guest test-sdk-cc test-sdk-full-runtime \
+                     test-sdk-rust-std test-toolchain test-toolchain-guest
+	@echo
+	@echo "toolchain-full: host SDK, native runtime, TinyCC, Rust std, staged"
+	@echo "  GCC/Clang/LLVM/Python/Node/Rust and the .fpkg closure all passed"
 
 # Focused crash/kill proof for SYS_FS_TXN group commit: a hard QEMU kill in
 # the middle of a batch must leave the previous superblock selectable and

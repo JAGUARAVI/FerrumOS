@@ -1,0 +1,37 @@
+CXX17 vector=alpha,beta,gamma map=3 sum=6 caught=cxx17-boom rtti=yes fn=49
+CXX17 OK
+CPROBE OK
+CXXTHREAD OK
+CXXTHREAD OK
+PYTHON-OK True
+PYMOD-SSL context=client verify=required ciphers=60
+PYMOD-SQLITE file=1 sum=42
+PYMOD-CODERS struct=0x12345678,20,22 sha=6f3a741919b27d4e json={"a": 305419896, "b": 20, "c": 22}
+PYMOD-HTTP port=49153 status=200 value=42 path=/probe
+PYMOD-SOCKET raw=HTTP/1.0 200 OK
+PYMOD-SOCKET-OK loopback=1
+PYMOD-OK true
+LOOP-TCP plain connect=0 errno=0 accept=5 port=49159
+LOOP-TCP reuseaddr connect=0 errno=0 accept=5 port=49162
+LOOP-TCP backlog0 connect=0 errno=0 accept=5 port=49165
+LOOP-TCP backlog1 connect=0 errno=0 accept=5 port=49168
+LOOP-TCP reuse-backlog1 connect=0 errno=0 accept=5 port=49171
+LOOP-TCP sequential=3
+LOOP-TCP threaded accepted fd=5 local=49179 peer=49180
+LOOP-TCP threaded read req=32 errno=0
+LOOP-TCP threaded read=40 resp=HTTP/1.0 200 OK
+LOOP-TCP threaded=1
+LOOP-TCP OK
+STATICC threads=1000 joined=2000 sorted=139 buf=static-7-1.41 sqrt=12.0 OK
+STATIC OK
+PYTHON-OK True total=45 threads=2000
+NODE-OK true
+NODE-OK true hash=55ff221f gzip=29
+NODEHTTP v18.19.1 linux
+NODETIMER order=microtask,promise,timeout,immediate
+NODEHTTP port=49182 status=200 value=42 path=/alpha
+NODEHTTP-SERVER requests=2
+NODEHTTP-FS ok=1
+NODEHTTP-OK true
+RUSTSTD x86_64 beta=2 squares=10 total=385 text=rust-std-3 threads=1000 file=written by in-guest rustc std area=42
+RUSTSTD OK

@@ -1,0 +1,840 @@
+FerrumOS BIOS loader
+  e820: 000a
+  kernel: loaded
+  vbe: linear framebuffer @ 0xfd000000
+  entering long mode
+
+FerrumOS kernel 0.1 (monolithic Rust)
+handoff @ 0x6000  loader=BIOS  fb=1024x768x32 @ 0xfd000000  rsdp=0x0
+  e820 base=0x0000000000 len=0x000009fc00 type=1
+  e820 base=0x000009fc00 len=0x0000000400 type=2
+  e820 base=0x00000f0000 len=0x0000010000 type=2
+  e820 base=0x0000100000 len=0x007fede000 type=1
+  e820 base=0x007ffde000 len=0x0000022000 type=2
+  e820 base=0x00b0000000 len=0x0010000000 type=2
+  e820 base=0x00fed1c000 len=0x0000004000 type=2
+  e820 base=0x00fffc0000 len=0x0000040000 type=2
+  e820 base=0x0100000000 len=0x0080000000 type=1
+  e820 base=0xfd00000000 len=0x0300000000 type=2
+  physical memory: 4095 MiB usable in 10 entries
+  cpu: AuthenticAMD QEMU TCG CPU version 2.5+
+  features: nx=true smep=true smap=true apic=true invtsc=false pcid=false invpcid=false xsave=true avx=true pku=true
+  paging: low identity map 0..8 GiB, pml4=0x1e3d000
+  modules: 16 MiB arena at 0x0006000000 (text RX, data RW+NX)
+secretmem: 8 MiB pool at 0x7000000, removed from the direct map
+frame: dense DB 1572864 frames x 16 B = 24576 KiB @ 0x7c000000 (no hash cap, no global lock)
+frame: selftest ok
+  paging: identity map up to 64 GiB (1 GiB pages above 8 GiB), bitmap 192 KiB @ 0x5000000
+  pmm: 4095 MiB usable, 3968 MiB free (0 MiB above 8 GiB), cap 65536 MiB
+FerrumOS 0.1  monolithic x86_64 Rust kernel
+  boot: BIOS   display: linear framebuffer   cpu: QEMU TCG CPU version 2.5+
+  memory: 4095 MiB usable, 3968 MiB free (0 MiB >8 GiB), 80576 KiB reserved, cap 65536 MiB
+  paging: 64 GiB identity map (1 GiB pages above 8 GiB), NX=true SMEP=true
+  heap: bitmap pages + slab caches, stress=true (1607 allocs, 0 KiB live)
+  timer: 1000 Hz PIT, TSC 3.211 GHz
+  usb: no xHCI controller
+pagecache: capacity 49152 pages = 196608 KiB (RAM 4095 MiB / 8, slots 65536)
+  vfs: initrd mounted, 169 nodes, /tmp writable
+  initrd: 12815360 bytes from 4435572 embedded (LZ4, crc32c 0xdd04c438)
+  acpi: 1 logical CPUs detected, S5 poweroff 0/0
+smp: 1 CPUs, BSP id 0, LAPIC 0xfee00000
+smp:   madt cpu0 apic id 0 enabled
+smp:   madt ioapic0 id 0 addr 0xfec00000 gsi base 0
+smp:   madt iso0 bus 0 irq 0 -> gsi 2 flags 0x0000 (active-high,edge)
+smp:   madt iso1 bus 0 irq 5 -> gsi 5 flags 0x000d (active-high,level)
+smp:   madt iso2 bus 0 irq 9 -> gsi 9 flags 0x000d (active-high,level)
+smp:   madt iso3 bus 0 irq 10 -> gsi 10 flags 0x000d (active-high,level)
+smp:   madt iso4 bus 0 irq 11 -> gsi 11 flags 0x000d (active-high,level)
+irq: IOAPIC0 id 0 at 0xfec00000 ver 0x170020, 24 entries masked
+irq: IOAPIC0 irq1 -> gsi1 vec 0x21 active-high edge (PIC masked)
+irq: IOAPIC0 irq4 -> gsi4 vec 0x24 active-high edge (PIC masked)
+irq: IOAPIC0 irq12 -> gsi12 vec 0x2c active-high edge (PIC masked)
+  irq: legacy IOAPIC routing on, PIT on PIC/ExtINT (3 IOAPIC route(s), MSI vectors 0x60-0x7f)
+  net: no usable PCI NIC (no supported PCI NIC) - external networking disabled, loopback 127.0.0.1/8 available
+  nvme: no NVMe controller found - NVMe storage disabled
+  ahci: 8086:2922 at PCI 00:1f.2 ABAR=0xfebf1000 version 1.0 ports=6 PI=0x3f slots=32 64-bit DMA
+  ahci: port 0: QEMU HARDDISK serial=QM00001 524288 sectors x 512 B (256 MiB), LBA48
+  ahci: port 1: QEMU HARDDISK serial=QM00003 3145728 sectors x 512 B (1536 MiB), LBA48
+  ahci: port 2: QEMU HARDDISK serial=QM00005 32768 sectors x 512 B (16 MiB), LBA48
+  disk: no FerrumFS2 partition (type 0x99)
+  esp: FAT32 mounted read-only at /esp (62 MiB, 51 MiB free)
+  scheduler: O(1) global bitmap queues, 1 CPU(s) online, preemptive, PCID=off, lazy FPU=on
+boot complete in 1801 ms
+
+
+Welcome to the FerrumOS shell.
+Try help, run /bin/hello, bench, or selftest.
+
+ferrum:/# ls /disk/tc/bin
+ls: /disk/tc/bin: no such file or directory
+ferrum:/# mount ffs2 ahci1:1 /disk
+mount: 'ahci1:1' has no matching partition
+ferrum:/# mount ffs2 ahci1:0 /disk
+mount: ahci1:0 on /disk (ferrumfs2, rw)
+ferrum:/# run /bin/mkdir -p /usr/share/nodejs
+run: pid 2 started
+run: pid 2 exited (0)
+ferrum:/# mount ffs2 ahci2:0 /usr/share/nodejs ro
+mount: ahci2:0 on /usr/share/nodejs (ferrumfs2, ro)
+ferrum:/# linux /disk/bin/dash /disk/tc/wrap/clang --version
+linux: build_stack enter argc=3 envc=1 argv0_len=14
+linux: build_stack exit sp=0x7fffe6631cc0
+linux: pid 2 started (/disk/bin/dash)
+linux: build_stack enter argc=7 envc=2 argv0_len=18
+linux: build_stack exit sp=0x7ffff947dc20
+Ubuntu clang version 18.1.3 (1ubuntu1)
+Target: x86_64-pc-linux-gnu
+Thread model: posix
+InstalledDir: /disk/tc/bin
+linux: pid 2 exited (0)
+ferrum:/# linux /disk/bin/dash /disk/tc/wrap/clang -O2 -o /disk/tc/out/hello /disk/tc/src/hello.c
+linux: build_stack enter argc=6 envc=1 argv0_len=14
+linux: build_stack exit sp=0x7fffe7cddc90
+linux: pid 2 started (/disk/bin/dash)
+linux: build_stack enter argc=10 envc=2 argv0_len=18
+linux: build_stack exit sp=0x7ffff0b64be0
+linux: build_stack enter argc=60 envc=2 argv0_len=18
+linux: build_stack exit sp=0x7fffef319710
+linux: build_stack enter argc=28 envc=2 argv0_len=19
+linux: build_stack exit sp=0x7fffe9cd5a30
+linux: pid 2 exited (0)
+ferrum:/# linux /disk/tc/out/hello
+linux: build_stack enter argc=1 envc=1 argv0_len=18
+linux: build_stack exit sp=0x7ffffaf17ce0
+linux: pid 2 started (/disk/tc/out/hello)
+C-OK argc=1 first=alpha last=delta sum=10 buf=alpha-delta fn=42
+linux: pid 2 exited (0)
+ferrum:/# linux /disk/bin/dash /disk/tc/wrap/clang++ -std=c++17 -O2 -o /disk/tc/out/cxx17 /disk/tc/src/cxx17.cpp
+linux: build_stack enter argc=7 envc=1 argv0_len=14
+linux: build_stack exit sp=0x7fffdad26c70
+linux: pid 2 started (/disk/bin/dash)
+linux: build_stack enter argc=17 envc=2 argv0_len=20
+linux: build_stack exit sp=0x7ffff279ab00
+linux: build_stack enter argc=70 envc=2 argv0_len=20
+linux: build_stack exit sp=0x7fffc78aa5d0
+linux: build_stack enter argc=26 envc=2 argv0_len=19
+linux: build_stack exit sp=0x7fffd6e60a70
+linux: pid 2 exited (0)
+ferrum:/# linux /disk/tc/out/cxx17
+linux: build_stack enter argc=1 envc=1 argv0_len=18
+linux: build_stack exit sp=0x7fffe8030ce0
+linux: pid 2 started (/disk/tc/out/cxx17)
+CXX17 vector=alpha,beta,gamma map=3 sum=6 caught=cxx17-boom rtti=yes fn=49
+CXX17 OK
+linux: pid 2 exited (0)
+ferrum:/# linux /disk/bin/dash /disk/tc/wrap/clang -O1 -emit-llvm -c -o /disk/tc/out/llvm.bc /disk/tc/src/llvm.c
+linux: build_stack enter argc=8 envc=1 argv0_len=14
+linux: build_stack exit sp=0x7fffd73eec70
+linux: pid 2 started (/disk/bin/dash)
+linux: build_stack enter argc=12 envc=2 argv0_len=18
+linux: build_stack exit sp=0x7ffff764abc0
+linux: pid 2 exited (0)
+ferrum:/# linux /disk/tc/bin/opt -O2 /disk/tc/out/llvm.bc -o /disk/tc/out/llvm.opt.bc
+linux: build_stack enter argc=5 envc=1 argv0_len=16
+linux: build_stack exit sp=0x7ffff8ed1c90
+linux: pid 2 started (/disk/tc/bin/opt)
+linux: pid 2 exited (0)
+ferrum:/# linux /disk/tc/bin/llc -relocation-model=pic -filetype=obj /disk/tc/out/llvm.opt.bc -o /disk/tc/out/llvm.o
+linux: build_stack enter argc=6 envc=1 argv0_len=16
+linux: build_stack exit sp=0x7fffc8790c70
+linux: pid 2 started (/disk/tc/bin/llc)
+linux: pid 2 exited (0)
+ferrum:/# linux /disk/bin/dash /disk/tc/wrap/clang -o /disk/tc/out/llvm /disk/tc/out/llvm.o
+linux: build_stack enter argc=5 envc=1 argv0_len=14
+linux: build_stack exit sp=0x7fffeb46ec90
+linux: pid 2 started (/disk/bin/dash)
+linux: build_stack enter argc=9 envc=2 argv0_len=18
+linux: build_stack exit sp=0x7ffff4370bf0
+linux: build_stack enter argc=28 envc=2 argv0_len=19
+linux: build_stack exit sp=0x7ffffbc0ca30
+linux: pid 2 exited (0)
+ferrum:/# linux /disk/tc/out/llvm
+linux: build_stack enter argc=1 envc=1 argv0_len=17
+linux: build_stack exit sp=0x7fffc85cccf0
+linux: pid 2 started (/disk/tc/out/llvm)
+LLVM-OK fib20=6765 sum0..19=10945
+linux: pid 2 exited (0)
+ferrum:/# linux /disk/bin/dash /disk/tc/wrap/clang -O2 -pthread -o /disk/tc/out/cprobe /disk/tc/src/cprobe.c
+linux: build_stack enter argc=7 envc=1 argv0_len=14
+linux: build_stack exit sp=0x7fffd8ba0c70
+linux: pid 2 started (/disk/bin/dash)
+linux: build_stack enter argc=11 envc=2 argv0_len=18
+linux: build_stack exit sp=0x7ffff6de9bd0
+linux: build_stack enter argc=61 envc=2 argv0_len=18
+linux: build_stack exit sp=0x7ffff3606700
+linux: build_stack enter argc=29 envc=2 argv0_len=19
+linux: build_stack exit sp=0x7fffd43c7a30
+linux: pid 2 exited (0)
+ferrum:/# linux /disk/tc/out/cprobe
+linux: build_stack enter argc=1 envc=1 argv0_len=19
+linux: build_stack exit sp=0x7ffffb38fce0
+linux: pid 2 started (/disk/tc/out/cprobe)
+CPROBE threads=4000 joins=66 sorted=1278 math=1.414 dlsym=1.000 file=45
+CPROBE OK
+linux: pid 2 exited (0)
+ferrum:/# linux /disk/bin/dash /disk/tc/wrap/clang++ -std=c++17 -O2 -pthread -o /disk/tc/out/cxxthreads /disk/tc/src/cxx_threads.cpp
+linux: build_stack enter argc=8 envc=1 argv0_len=14
+linux: build_stack exit sp=0x7ffff77f4c60
+linux: pid 2 started (/disk/bin/dash)
+linux: build_stack enter argc=18 envc=2 argv0_len=20
+linux: build_stack exit sp=0x7fffc8ea9ae0
+linux: build_stack enter argc=71 envc=2 argv0_len=20
+linux: build_stack exit sp=0x7ffff2d3b5b0
+linux: build_stack enter argc=27 envc=2 argv0_len=19
+linux: build_stack exit sp=0x7ffffa2f2a60
+ffs2: slow commit gen=80 seq=79 +meta=11 -freed=11 free=74970 ms=264 n=1
+linux: pid 2 exited (0)
+ferrum:/# linux /disk/tc/out/cxxthreads
+linux: build_stack enter argc=1 envc=1 argv0_len=23
+linux: build_stack exit sp=0x7ffff1879ce0
+linux: pid 2 started (/disk/tc/out/cxxthreads)
+CXXTHREAD counter=5000 done=1 map=2 twice=42 caught=cxx-thread-boom
+CXXTHREAD OK
+linux: pid 2 exited (0)
+ferrum:/# linux /disk/tc/binutils/bin/as --version
+linux: build_stack enter argc=2 envc=1 argv0_len=24
+linux: build_stack exit sp=0x7fffda8d3cd0
+linux: pid 2 started (/disk/tc/binutils/bin/as)
+GNU assembler (GNU Binutils for Ubuntu) 2.42
+Copyright (C) 2024 Free Software Foundation, Inc.
+This program is free software; you may redistribute it under the terms of
+the GNU General Public License version 3 or later.
+This program has absolutely no warranty.
+This assembler was configured for a target of `x86_64-linux-gnu'.
+linux: pid 2 exited (0)
+ferrum:/# linux /disk/tc/binutils/bin/ld.bfd --version
+linux: build_stack enter argc=2 envc=1 argv0_len=28
+linux: build_stack exit sp=0x7fffe71fdcd0
+linux: pid 2 started (/disk/tc/binutils/bin/ld.bfd)
+GNU ld (GNU Binutils for Ubuntu) 2.42
+Copyright (C) 2024 Free Software Foundation, Inc.
+This program is free software; you may redistribute it under the terms of
+the GNU General Public License version 3 or (at your option) a later version.
+This program has absolutely no warranty.
+linux: pid 2 exited (0)
+ferrum:/# linux /disk/tc/binutils/bin/ar --version
+linux: build_stack enter argc=2 envc=1 argv0_len=24
+linux: build_stack exit sp=0x7fffea25bcd0
+linux: pid 2 started (/disk/tc/binutils/bin/ar)
+GNU ar (GNU Binutils for Ubuntu) 2.42
+Copyright (C) 2024 Free Software Foundation, Inc.
+This program is free software; you may redistribute it under the terms of
+the GNU General Public License version 3 or (at your option) any later version.
+This program has absolutely no warranty.
+linux: pid 2 exited (0)
+ferrum:/# linux /disk/tc/binutils/bin/objcopy --version
+linux: build_stack enter argc=2 envc=1 argv0_len=29
+linux: build_stack exit sp=0x7fffedeafcc0
+linux: pid 2 started (/disk/tc/binutils/bin/objcopy)
+GNU objcopy (GNU Binutils for Ubuntu) 2.42
+Copyright (C) 2024 Free Software Foundation, Inc.
+This program is free software; you may redistribute it under the terms of
+the GNU General Public License version 3 or (at your option) any later version.
+This program has absolutely no warranty.
+linux: pid 2 exited (0)
+ferrum:/# linux /disk/bin/dash /disk/tc/wrap/clang-gnu -O2 -o /disk/tc/out/gnuhello /disk/tc/src/hello.c
+linux: build_stack enter argc=6 envc=1 argv0_len=14
+linux: build_stack exit sp=0x7ffff2f26c80
+linux: pid 2 started (/disk/bin/dash)
+linux: build_stack enter argc=9 envc=2 argv0_len=18
+linux: build_stack exit sp=0x7fffc29bbc20
+linux: build_stack enter argc=60 envc=2 argv0_len=18
+linux: build_stack exit sp=0x7fffd9a4b710
+linux: build_stack enter argc=5 envc=2 argv0_len=24
+linux: build_stack exit sp=0x7fffcf3e2c80
+linux: build_stack enter argc=28 envc=2 argv0_len=28
+linux: build_stack exit sp=0x7fffe604fa20
+linux: pid 2 exited (0)
+ferrum:/# linux /disk/tc/out/gnuhello
+linux: build_stack enter argc=1 envc=1 argv0_len=21
+linux: build_stack exit sp=0x7fffecf81ce0
+linux: pid 2 started (/disk/tc/out/gnuhello)
+C-OK argc=1 first=alpha last=delta sum=10 buf=alpha-delta fn=42
+linux: pid 2 exited (0)
+ferrum:/# linux /disk/tc/binutils/bin/readelf -h /disk/tc/out/gnuhello
+linux: build_stack enter argc=3 envc=1 argv0_len=29
+linux: build_stack exit sp=0x7fffc958aca0
+linux: pid 2 started (/disk/tc/binutils/bin/readelf)
+ELF Header:
+  Magic:   7f 45 4c 46 02 01 01 00 00 00 00 00 00 00 00 00 
+  Class:                             ELF64
+  Data:                              2's complement, little endian
+  Version:                           1 (current)
+  OS/ABI:                            UNIX - System V
+  ABI Version:                       0
+  Type:                              DYN (Position-Independent Executable file)
+  Machine:                           Advanced Micro Devices X86-64
+  Version:                           0x1
+  Entry point address:               0x10a0
+  Start of program headers:          64 (bytes into file)
+  Start of section headers:          14304 (bytes into file)
+  Flags:                             0x0
+  Size of this header:               64 (bytes)
+  Size of program headers:           56 (bytes)
+  Number of program headers:         13
+  Size of section headers:           64 (bytes)
+  Number of section headers:         32
+  Section header string table index: 31
+linux: pid 2 exited (0)
+ferrum:/# linux /disk/tc/binutils/bin/objdump -f /disk/tc/out/gnuhello
+linux: build_stack enter argc=3 envc=1 argv0_len=29
+linux: build_stack exit sp=0x7fffe9d1aca0
+linux: pid 2 started (/disk/tc/binutils/bin/objdump)
+
+/disk/tc/out/gnuhello:     file format elf64-x86-64
+architecture: i386:x86-64, flags 0x00000150:
+HAS_SYMS, DYNAMIC, D_PAGED
+start address 0x00000000000010a0
+
+linux: pid 2 exited (0)
+ferrum:/# linux /disk/tc/binutils/bin/readelf -h /disk/tc/gcc/libexec/gcc/x86_64-pc-linux-gnu/13.3.0/cc1
+linux: build_stack enter argc=3 envc=1 argv0_len=29
+linux: build_stack exit sp=0x7fffc8270c80
+linux: pid 2 started (/disk/tc/binutils/bin/readelf)
+ELF Header:
+  Magic:   7f 45 4c 46 02 01 01 03 00 00 00 00 00 00 00 00 
+  Class:                             ELF64
+  Data:                              2's complement, little endian
+  Version:                           1 (current)
+  OS/ABI:                            UNIX - GNU
+  ABI Version:                       0
+  Type:                              DYN (Position-Independent Executable file)
+  Machine:                           Advanced Micro Devices X86-64
+  Version:                           0x1
+  Entry point address:               0x3317d0
+  Start of program headers:          64 (bytes into file)
+  Start of section headers:          39137440 (bytes into file)
+  Flags:                             0x0
+  Size of this header:               64 (bytes)
+  Size of program headers:           56 (bytes)
+  Number of program headers:         14
+  Size of section headers:           64 (bytes)
+  Number of section headers:         37
+  Section header string table index: 36
+linux: pid 2 exited (0)
+ferrum:/# linux /disk/tc/binutils/bin/readelf -h /disk/tc/gcc/libexec/gcc/x86_64-pc-linux-gnu/13.3.0/cc1plus
+linux: build_stack enter argc=3 envc=1 argv0_len=29
+linux: build_stack exit sp=0x7ffffebd9c80
+linux: pid 2 started (/disk/tc/binutils/bin/readelf)
+ELF Header:
+  Magic:   7f 45 4c 46 02 01 01 03 00 00 00 00 00 00 00 00 
+  Class:                             ELF64
+  Data:                              2's complement, little endian
+  Version:                           1 (current)
+  OS/ABI:                            UNIX - GNU
+  ABI Version:                       0
+  Type:                              DYN (Position-Independent Executable file)
+  Machine:                           Advanced Micro Devices X86-64
+  Version:                           0x1
+  Entry point address:               0x345420
+  Start of program headers:          64 (bytes into file)
+  Start of section headers:          41595312 (bytes into file)
+  Flags:                             0x0
+  Size of this header:               64 (bytes)
+  Size of program headers:           56 (bytes)
+  Number of program headers:         14
+  Size of section headers:           64 (bytes)
+  Number of section headers:         37
+  Section header string table index: 36
+linux: pid 2 exited (0)
+ferrum:/# linux /disk/bin/dash /disk/tc/wrap/gcc --version
+linux: build_stack enter argc=3 envc=1 argv0_len=14
+linux: build_stack exit sp=0x7fffe5e30cc0
+linux: pid 2 started (/disk/bin/dash)
+linux: build_stack enter argc=5 envc=2 argv0_len=47
+linux: build_stack exit sp=0x7ffff893ac40
+x86_64-pc-linux-gnu-gcc-13.3.0 (GCC) 13.3.0
+Copyright (C) 2023 Free Software Foundation, Inc.
+This is free software; see the source for copying conditions.  There is NO
+warranty; not even for MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+
+linux: pid 2 exited (0)
+ferrum:/# linux /disk/bin/dash /disk/tc/wrap/gcc -v -O2 -o /disk/tc/out/gcchello /disk/tc/src/hello.c
+linux: build_stack enter argc=7 envc=1 argv0_len=14
+linux: build_stack exit sp=0x7ffffc90dc70
+linux: pid 2 started (/disk/bin/dash)
+linux: build_stack enter argc=9 envc=2 argv0_len=47
+linux: build_stack exit sp=0x7fffc3574bf0
+Using built-in specs.
+COLLECT_GCC=/disk/tc/gcc/bin/x86_64-pc-linux-gnu-gcc-13.3.0
+COLLECT_LTO_WRAPPER=/disk/tc/gcc/libexec/gcc/x86_64-pc-linux-gnu/13.3.0/lto-wrapper
+Target: x86_64-pc-linux-gnu
+Configured with: /home/ubuntu/my_own_os/build/gcc-src/gcc-13.3.0/configure --prefix=/disk/tc/gcc --build=x86_64-pc-linux-gnu --host=x86_64-pc-linux-gnu --target=x86_64-pc-linux-gnu --enable-languages=c,c++ --disable-bootstrap --disable-multilib --disable-libsanitizer --disable-libssp --disable-libgomp --disable-libatomic --disable-libquadmath --disable-libvtv --disable-lto --disable-plugin --disable-fixincludes --without-isl --disable-werror
+Thread model: posix
+Supported LTO compression algorithms: zlib zstd
+gcc version 13.3.0 (GCC) 
+COLLECT_GCC_OPTIONS='--sysroot=/disk/tc/sysroot' '-B' '/disk/tc/binutils/bin' '-fuse-ld=bfd' '-v' '-O2' '-o' '/disk/tc/out/gcchello' '-mtune=generic' '-march=x86-64' '-dumpdir' '/disk/tc/out/gcchello-'
+ /disk/tc/gcc/libexec/gcc/x86_64-pc-linux-gnu/13.3.0/cc1 -quiet -v -imultiarch x86_64-linux-gnu -isysroot /disk/tc/sysroot /disk/tc/src/hello.c -quiet -dumpdir /disk/tc/out/gcchello- -dumpbase hello.c -dumpbase-ext .c -mtune=generic -march=x86-64 -O2 -version -fuse-ld=bfd -o /tmp/cceDDKId.s
+linux: build_stack enter argc=22 envc=5 argv0_len=55
+linux: build_stack exit sp=0x7ffff1c07990
+GNU C17 (GCC) version 13.3.0 (x86_64-pc-linux-gnu)
+	compiled by GNU C version 13.3.0, GMP version 6.2.1, MPFR version 4.1.0, MPC version 1.2.1, isl version none
+GGC heuristics: --param ggc-min-expand=100 --param ggc-min-heapsize=131072
+ignoring nonexistent directory "/disk/tc/sysroot/usr/local/include/x86_64-linux-gnu"
+ignoring nonexistent directory "/disk/tc/sysroot/usr/local/include"
+ignoring nonexistent directory "/disk/tc/gcc/include"
+ignoring nonexistent directory "/disk/tc/gcc/lib/gcc/x86_64-pc-linux-gnu/13.3.0/include-fixed/x86_64-linux-gnu"
+ignoring nonexistent directory "/disk/tc/gcc/lib/gcc/x86_64-pc-linux-gnu/13.3.0/include-fixed"
+ignoring nonexistent directory "/disk/tc/gcc/lib/gcc/x86_64-pc-linux-gnu/13.3.0/../../../../x86_64-pc-linux-gnu/include"
+#include "..." search starts here:
+#include <...> search starts here:
+ /disk/tc/gcc/lib/gcc/x86_64-pc-linux-gnu/13.3.0/include
+ /disk/tc/sysroot/usr/include/x86_64-linux-gnu
+ /disk/tc/sysroot/usr/include
+End of search list.
+Compiler executable checksum: b415f3579f9406d124c0aa72626e77b2
+COLLECT_GCC_OPTIONS='--sysroot=/disk/tc/sysroot' '-B' '/disk/tc/binutils/bin' '-fuse-ld=bfd' '-v' '-O2' '-o' '/disk/tc/out/gcchello' '-mtune=generic' '-march=x86-64' '-dumpdir' '/disk/tc/out/gcchello-'
+ /disk/tc/binutils/bin/as -v --64 -o /tmp/ccYrnXdn.o /tmp/cceDDKId.s
+linux: build_stack enter argc=6 envc=5 argv0_len=24
+linux: build_stack exit sp=0x7ffff8036b10
+GNU assembler version 2.42 (x86_64-linux-gnu) using BFD version (GNU Binutils for Ubuntu) 2.42
+COMPILER_PATH=/disk/tc/binutils/bin/:/disk/tc/gcc/libexec/gcc/x86_64-pc-linux-gnu/13.3.0/:/disk/tc/gcc/libexec/gcc/x86_64-pc-linux-gnu/13.3.0/:/disk/tc/gcc/libexec/gcc/x86_64-pc-linux-gnu/:/disk/tc/gcc/lib/gcc/x86_64-pc-linux-gnu/13.3.0/:/disk/tc/gcc/lib/gcc/x86_64-pc-linux-gnu/
+LIBRARY_PATH=/disk/tc/binutils/bin/:/disk/tc/gcc/lib/gcc/x86_64-pc-linux-gnu/13.3.0/:/disk/tc/gcc/lib/gcc/x86_64-pc-linux-gnu/13.3.0/../../../../lib64/:/disk/tc/gcc/lib/gcc/x86_64-pc-linux-gnu/13.3.0/../../../:/disk/tc/sysroot/usr/lib/
+COLLECT_GCC_OPTIONS='--sysroot=/disk/tc/sysroot' '-B' '/disk/tc/binutils/bin' '-fuse-ld=bfd' '-v' '-O2' '-o' '/disk/tc/out/gcchello' '-mtune=generic' '-march=x86-64' '-dumpdir' '/disk/tc/out/gcchello.'
+ /disk/tc/gcc/libexec/gcc/x86_64-pc-linux-gnu/13.3.0/collect2 --sysroot=/disk/tc/sysroot --eh-frame-hdr -m elf_x86_64 -dynamic-linker /lib64/ld-linux-x86-64.so.2 -fuse-ld=bfd -o /disk/tc/out/gcchello /disk/tc/sysroot/usr/lib/crt1.o /disk/tc/sysroot/usr/lib/crti.o /disk/tc/gcc/lib/gcc/x86_64-pc-linux-gnu/13.3.0/crtbegin.o -L/disk/tc/binutils/bin -L/disk/tc/gcc/lib/gcc/x86_64-pc-linux-gnu/13.3.0 -L/disk/tc/gcc/lib/gcc/x86_64-pc-linux-gnu/13.3.0/../../../../lib64 -L/disk/tc/gcc/lib/gcc/x86_64-pc-linux-gnu/13.3.0/../../.. -L/disk/tc/sysroot/usr/lib /tmp/ccYrnXdn.o -lgcc --push-state --as-needed -lgcc_s --pop-state -lc -lgcc --push-state --as-needed -lgcc_s --pop-state /disk/tc/gcc/lib/gcc/x86_64-pc-linux-gnu/13.3.0/crtend.o /disk/tc/sysroot/usr/lib/crtn.o
+linux: build_stack enter argc=32 envc=7 argv0_len=60
+linux: build_stack exit sp=0x7ffffb09d550
+linux: build_stack enter argc=31 envc=7 argv0_len=28
+linux: build_stack exit sp=0x7ffffe3f55a0
+COLLECT_GCC_OPTIONS='--sysroot=/disk/tc/sysroot' '-B' '/disk/tc/binutils/bin' '-fuse-ld=bfd' '-v' '-O2' '-o' '/disk/tc/out/gcchello' '-mtune=generic' '-march=x86-64' '-dumpdir' '/disk/tc/out/gcchello.'
+linux: pid 2 exited (0)
+ferrum:/# linux /disk/tc/out/gcchello
+linux: build_stack enter argc=1 envc=1 argv0_len=21
+linux: build_stack exit sp=0x7fffc457fce0
+linux: pid 2 started (/disk/tc/out/gcchello)
+C-OK argc=1 first=alpha last=delta sum=10 buf=alpha-delta fn=42
+linux: pid 2 exited (0)
+ferrum:/# linux /disk/bin/dash /disk/tc/wrap/g++ -std=c++17 -O2 -pthread -o /disk/tc/out/gcccxx /disk/tc/src/cxx_threads.cpp
+linux: build_stack enter argc=8 envc=1 argv0_len=14
+linux: build_stack exit sp=0x7fffc97afc60
+linux: pid 2 started (/disk/bin/dash)
+linux: build_stack enter argc=16 envc=2 argv0_len=40
+linux: build_stack exit sp=0x7fffd56bcb00
+linux: build_stack enter argc=29 envc=5 argv0_len=59
+linux: build_stack exit sp=0x7fffd02117b0
+linux: build_stack enter argc=5 envc=5 argv0_len=24
+linux: build_stack exit sp=0x7fffc443aa50
+linux: build_stack enter argc=29 envc=7 argv0_len=60
+linux: build_stack exit sp=0x7ffff71774d0
+linux: build_stack enter argc=28 envc=7 argv0_len=28
+linux: build_stack exit sp=0x7fffd8676530
+ffs2: slow commit gen=177 seq=176 +meta=12 -freed=10 free=74954 ms=446 n=2
+ffs2: slow commit gen=179 seq=178 +meta=11 -freed=11 free=74953 ms=325 n=3
+linux: pid 2 exited (0)
+ferrum:/# linux /disk/tc/out/gcccxx
+linux: build_stack enter argc=1 envc=1 argv0_len=19
+linux: build_stack exit sp=0x7fffe6e86ce0
+linux: pid 2 started (/disk/tc/out/gcccxx)
+CXXTHREAD counter=5000 done=1 map=2 twice=42 caught=cxx-thread-boom
+CXXTHREAD OK
+linux: pid 2 exited (0)
+ferrum:/# linux /disk/bin/dash /disk/tc/wrap/python3 /disk/tc/src/hello.py
+linux: build_stack enter argc=3 envc=1 argv0_len=14
+linux: build_stack exit sp=0x7fffe7447cb0
+linux: pid 2 started (/disk/bin/dash)
+linux: build_stack enter argc=2 envc=3 argv0_len=30
+linux: build_stack exit sp=0x7ffff51ecc80
+ffs2: slow commit gen=330 seq=329 +meta=457 -freed=462 free=74938 ms=3119 n=64
+PYTHON 3.12.3 {"n": 1000, "name": "ferrum", "sqrt": 18243.725, "sum": 332833500}
+PYTHON-OK True
+PYTHON-TIME 0.137000
+linux: pid 2 exited (0)
+ferrum:/# linux /disk/bin/dash /disk/tc/src/repl.sh
+linux: build_stack enter argc=2 envc=1 argv0_len=14
+linux: build_stack exit sp=0x7fffe6d74ce0
+linux: pid 2 started (/disk/bin/dash)
+linux: build_stack enter argc=2 envc=2 argv0_len=30
+linux: build_stack exit sp=0x7fffc5230cb0
+Python 3.12.3 (main, Nov 25 2026, 18:13:16) [GCC 13.3.0] on linux
+Type "help", "copyright", "credits" or "license" for more information.
+>>> >>> 42
+>>> >>> 'ferrum'
+>>> >>> 12
+>>> [0, 1, 4, 9, 16]
+>>> linux: pid 2 exited (0)
+ferrum:/# linux /disk/bin/dash /disk/tc/wrap/python3 /disk/tc/src/pyrepl.py --modules
+linux: build_stack enter argc=4 envc=1 argv0_len=14
+linux: build_stack exit sp=0x7fffc1760ca0
+linux: pid 2 started (/disk/bin/dash)
+linux: build_stack enter argc=3 envc=3 argv0_len=30
+linux: build_stack exit sp=0x7fffd81c6c70
+ffs2: slow commit gen=411 seq=410 +meta=8 -freed=8 free=74922 ms=540 n=128
+ffs2: slow commit gen=506 seq=505 +meta=20 -freed=22 free=74904 ms=253 n=192
+ffs2: slow commit gen=608 seq=607 +meta=16 -freed=17 free=74877 ms=867 n=256
+PYMOD python 3.12.3 openssl OpenSSL 3.0.13 30 Jan 2024
+PYMOD-SSL context=client verify=required ciphers=60
+PYMOD-SQLITE file=1 sum=42
+PYMOD-CODERS struct=0x12345678,20,22 sha=6f3a741919b27d4e json={"a": 305419896, "b": 20, "c": 22}
+PYMOD-HTTP port=49153 status=200 value=42 path=/probe
+PYMOD-SOCKET raw=HTTP/1.0 200 OK
+PYMOD-SOCKET-OK loopback=1
+PYMOD-OK true
+linux: pid 2 exited (0)
+ferrum:/# linux /disk/bin/dash /disk/tc/wrap/clang -O2 -o /disk/tc/out/looptcp /disk/tc/src/looptcp.c
+linux: build_stack enter argc=6 envc=1 argv0_len=14
+linux: build_stack exit sp=0x7fffdea01c80
+linux: pid 2 started (/disk/bin/dash)
+linux: build_stack enter argc=10 envc=2 argv0_len=18
+linux: build_stack exit sp=0x7fffeed8abe0
+linux: build_stack enter argc=60 envc=2 argv0_len=18
+linux: build_stack exit sp=0x7fffc22ac700
+linux: build_stack enter argc=28 envc=2 argv0_len=19
+linux: build_stack exit sp=0x7fffde73da30
+linux: pid 2 exited (0)
+ferrum:/# linux /disk/tc/out/looptcp
+linux: build_stack enter argc=1 envc=1 argv0_len=20
+linux: build_stack exit sp=0x7fffcad6ece0
+linux: pid 2 started (/disk/tc/out/looptcp)
+LOOP-TCP plain connect=0 errno=0 accept=5 port=49159
+LOOP-TCP reuseaddr connect=0 errno=0 accept=5 port=49162
+LOOP-TCP backlog0 connect=0 errno=0 accept=5 port=49165
+LOOP-TCP backlog1 connect=0 errno=0 accept=5 port=49168
+LOOP-TCP reuse-backlog1 connect=0 errno=0 accept=5 port=49171
+LOOP-TCP sequential=3
+LOOP-TCP threaded accepted fd=5 local=49179 peer=49180
+LOOP-TCP threaded read req=32 errno=0
+LOOP-TCP threaded read=40 resp=HTTP/1.0 200 OK
+Con
+LOOP-TCP threaded=1
+LOOP-TCP OK
+linux: pid 2 exited (0)
+ferrum:/# linux /disk/bin/dash /disk/tc/wrap/clang -std=c11 -O2 -pthread -static -no-pie -Wl,--image-base=0x400000 -o /disk/tc/out/staticc /disk/tc/src/staticc.c -lm
+linux: build_stack enter argc=12 envc=1 argv0_len=14
+linux: build_stack exit sp=0x7fffca62cc10
+linux: pid 3 started (/disk/bin/dash)
+linux: build_stack enter argc=16 envc=2 argv0_len=18
+linux: build_stack exit sp=0x7fffdc4abb70
+linux: build_stack enter argc=63 envc=2 argv0_len=18
+linux: build_stack exit sp=0x7fffc7eb76d0
+linux: build_stack enter argc=25 envc=2 argv0_len=19
+linux: build_stack exit sp=0x7fffd863ba80
+ffs2: slow commit gen=720 seq=719 +meta=15 -freed=15 free=74796 ms=299 n=320
+linux: pid 3 exited (0)
+ferrum:/# linux /disk/tc/out/staticc
+linux: build_stack enter argc=1 envc=0 argv0_len=20
+linux: build_stack exit sp=0x7fffd4d20d30
+linux: pid 2 started (/disk/tc/out/staticc)
+STATICC threads=1000 joined=2000 sorted=139 buf=static-7-1.41 sqrt=12.0 OK
+linux: pid 2 exited (0)
+ferrum:/# linux /disk/bin/dash /disk/tc/wrap/clang++ -std=c++17 -O2 -pthread -static -no-pie -Wl,--image-base=0x400000 -o /disk/tc/out/staticprobe /disk/tc/src/staticprobe.cpp
+linux: build_stack enter argc=11 envc=1 argv0_len=14
+linux: build_stack exit sp=0x7fffc7d8cc10
+linux: pid 3 started (/disk/bin/dash)
+linux: build_stack enter argc=21 envc=2 argv0_len=20
+linux: build_stack exit sp=0x7fffed9eeaa0
+linux: build_stack enter argc=72 envc=2 argv0_len=20
+linux: build_stack exit sp=0x7fffd2638590
+/disk/tc/src/staticprobe.cpp:66:42: warning: expression with side effects will be evaluated despite being used as an operand to 'typeid' [-Wpotentially-evaluated-expression]
+   66 |                       std::string(typeid(*acc).name()).find("Savings") !=
+      |                                          ^
+1 warning generated.
+linux: build_stack enter argc=26 envc=2 argv0_len=19
+linux: build_stack exit sp=0x7fffe27f1a60
+ffs2: slow commit gen=955 seq=954 +meta=16 -freed=16 free=74554 ms=251 n=384
+linux: pid 3 exited (0)
+ferrum:/# linux /disk/tc/out/staticprobe
+linux: build_stack enter argc=1 envc=0 argv0_len=24
+linux: build_stack exit sp=0x7fffe69f3d30
+linux: pid 2 started (/disk/tc/out/staticprobe)
+STATIC counts=3 sorted=13579 doubled=abab twice=42 caught=static-boom rtti=yes balance=4200 thread=5050 total=5050
+STATIC OK
+linux: pid 2 exited (0)
+ferrum:/# linux /disk/tc/binutils/bin/readelf -d /disk/tc/out/staticprobe
+linux: build_stack enter argc=3 envc=1 argv0_len=29
+linux: build_stack exit sp=0x7fffca830ca0
+linux: pid 3 started (/disk/tc/binutils/bin/readelf)
+
+There is no dynamic section in this file.
+linux: pid 3 exited (0)
+ferrum:/# linux /disk/bin/dash /disk/tc/wrap/python3 /disk/tc/src/pyprobe.py
+linux: build_stack enter argc=3 envc=1 argv0_len=14
+linux: build_stack exit sp=0x7fffda685cb0
+linux: pid 2 started (/disk/bin/dash)
+linux: build_stack enter argc=2 envc=3 argv0_len=30
+linux: build_stack exit sp=0x7fffc8781c80
+linux: build_stack enter argc=9 envc=3 argv0_len=14
+linux: build_stack exit sp=0x7fffcb0c6be0
+linux: build_stack enter argc=13 envc=3 argv0_len=18
+linux: build_stack exit sp=0x7fffceae6b50
+linux: build_stack enter argc=62 envc=3 argv0_len=18
+linux: build_stack exit sp=0x7fffef04d680
+linux: build_stack enter argc=25 envc=3 argv0_len=19
+linux: build_stack exit sp=0x7fffdac01a50
+linux: build_stack enter argc=6 envc=3 argv0_len=14
+linux: build_stack exit sp=0x7fffc9563c40
+linux: build_stack enter argc=7 envc=3 argv0_len=14
+linux: build_stack exit sp=0x7fffcfa34c10
+linux: build_stack enter argc=6 envc=3 argv0_len=30
+linux: build_stack exit sp=0x7fffdc0ddc10
+linux: build_stack enter argc=21 envc=3 argv0_len=18
+linux: build_stack exit sp=0x7fffc50b3af0
+linux: build_stack enter argc=14 envc=3 argv0_len=18
+linux: build_stack exit sp=0x7ffff2dd9ba0
+linux: build_stack enter argc=45 envc=3 argv0_len=18
+linux: build_stack exit sp=0x7fffc29568b0
+linux: build_stack enter argc=19 envc=3 argv0_len=18
+linux: build_stack exit sp=0x7fffe4cafb10
+ffs2: slow commit gen=1278 seq=1277 +meta=12 -freed=12 free=74366 ms=431 n=448
+linux: build_stack enter argc=15 envc=3 argv0_len=19
+linux: build_stack exit sp=0x7fffcfdc1b10
+PYTHON 3.12.3 linux
+PYTHON-EXT _ferrumprobe.cpython-312-x86_64-linux-gnu.so add=42 mix=7
+PYTHON-NATIVE-BUILD /disk/tc/out/native_from_py entry=0x10000400000 size=62496
+PYTHON-OK True total=45 threads=2000
+linux: pid 2 exited (0)
+ferrum:/# linux /disk/bin/dash /disk/tc/wrap/node /disk/tc/src/hello.js
+linux: build_stack enter argc=3 envc=1 argv0_len=14
+linux: build_stack exit sp=0x7ffffc800cb0
+linux: pid 2 started (/disk/bin/dash)
+linux: build_stack enter argc=2 envc=2 argv0_len=22
+linux: build_stack exit sp=0x7fffcb765cb0
+NODE v18.19.1 {"name":"ferrum","n":1000,"sum":332833500,"map":["alpha","beta","gamma"]}
+NODE-OK true
+NODE-TIME 1930.000
+linux: pid 2 exited (0)
+ferrum:/# linux /disk/bin/dash /disk/tc/wrap/node /disk/tc/src/nodeprobe.js
+linux: build_stack enter argc=3 envc=1 argv0_len=14
+linux: build_stack exit sp=0x7fffdaeedcb0
+linux: pid 2 started (/disk/bin/dash)
+linux: build_stack enter argc=2 envc=2 argv0_len=22
+linux: build_stack exit sp=0x7fffc0378cb0
+NODE v18.19.1 linux
+linux: build_stack enter argc=9 envc=2 argv0_len=14
+linux: build_stack exit sp=0x7fffe28fac30
+linux: build_stack enter argc=13 envc=2 argv0_len=18
+linux: build_stack exit sp=0x7fffd4127b90
+linux: build_stack enter argc=62 envc=2 argv0_len=18
+linux: build_stack exit sp=0x7fffcda396b0
+linux: build_stack enter argc=25 envc=2 argv0_len=19
+linux: build_stack exit sp=0x7fffc19eca90
+NODE-ADDON ferrumaddon.node add=42 mix=7
+linux: build_stack enter argc=6 envc=2 argv0_len=14
+linux: build_stack exit sp=0x7fffdfa66c60
+linux: build_stack enter argc=7 envc=2 argv0_len=14
+linux: build_stack exit sp=0x7fffe5665c30
+linux: build_stack enter argc=6 envc=3 argv0_len=30
+linux: build_stack exit sp=0x7fffc25d8c10
+linux: build_stack enter argc=21 envc=3 argv0_len=18
+linux: build_stack exit sp=0x7fffe6e06af0
+linux: build_stack enter argc=15 envc=3 argv0_len=19
+linux: build_stack exit sp=0x7ffffe63fb10
+NODE-NATIVE-BUILD /disk/tc/out/native_from_node entry=0x10000400000 size=62496
+NODE-OK true hash=55ff221f gzip=29
+linux: pid 2 exited (0)
+ferrum:/# linux /disk/bin/dash /disk/tc/wrap/node /disk/tc/src/nodehttp.js
+linux: build_stack enter argc=3 envc=1 argv0_len=14
+linux: build_stack exit sp=0x7fffc201ccb0
+linux: pid 2 started (/disk/bin/dash)
+linux: build_stack enter argc=2 envc=2 argv0_len=22
+linux: build_stack exit sp=0x7fffeb948cb0
+NODEHTTP v18.19.1 linux
+NODETIMER order=microtask,promise,timeout,immediate
+NODEHTTP port=49182 status=200 value=42 path=/alpha
+NODEHTTP-SERVER requests=2
+NODEHTTP-FS ok=1
+NODEHTTP-OK true
+linux: pid 2 exited (0)
+ferrum:/# linux /disk/bin/dash /disk/tc/wrap/rustc --edition=2021 -O -o /disk/tc/out/rusthello /disk/tc/src/hello.rs
+linux: build_stack enter argc=7 envc=1 argv0_len=14
+linux: build_stack exit sp=0x7ffff78f6c70
+linux: pid 3 started (/disk/bin/dash)
+linux: build_stack enter argc=12 envc=3 argv0_len=23
+linux: build_stack exit sp=0x7fffc84c6bd0
+linux: build_stack enter argc=50 envc=6 argv0_len=14
+linux: build_stack exit sp=0x7fffc3c301c0
+linux: build_stack enter argc=54 envc=6 argv0_len=18
+linux: build_stack exit sp=0x7fffef0a0120
+linux: build_stack enter argc=62 envc=6 argv0_len=19
+linux: build_stack exit sp=0x7fffebe77060
+ffs2: slow commit gen=1440 seq=1439 +meta=17 -freed=17 free=74224 ms=318 n=512
+ffs2: slow commit gen=1640 seq=1639 +meta=18 -freed=17 free=73998 ms=372 n=576
+ffs2: slow commit gen=1791 seq=1790 +meta=18 -freed=18 free=73836 ms=423 n=640
+ffs2: slow commit gen=1931 seq=1930 +meta=18 -freed=18 free=73734 ms=567 n=704
+ffs2: slow commit gen=2028 seq=2027 +meta=18 -freed=18 free=73623 ms=724 n=768
+ffs2: slow commit gen=2114 seq=2113 +meta=19 -freed=19 free=73521 ms=367 n=832
+ffs2: slow commit gen=2191 seq=2190 +meta=19 -freed=19 free=73435 ms=1076 n=896
+ffs2: slow commit gen=2269 seq=2268 +meta=19 -freed=19 free=73348 ms=416 n=960
+ffs2: slow commit gen=2345 seq=2344 +meta=21 -freed=19 free=73255 ms=389 n=1024
+ffs2: slow commit gen=2435 seq=2434 +meta=19 -freed=19 free=73150 ms=683 n=1088
+linux: pid 3 exited (0)
+ferrum:/# linux /disk/tc/out/rusthello
+linux: build_stack enter argc=1 envc=1 argv0_len=22
+linux: build_stack exit sp=0x7fffe6cf8ce0
+linux: pid 2 started (/disk/tc/out/rusthello)
+RUST x86_64 beta=2 sum=332833500 max=27
+RUST-OK
+linux: pid 2 exited (0)
+ferrum:/# linux /disk/bin/dash /disk/tc/wrap/rustc --edition=2021 -O -o /disk/tc/out/ruststd /disk/tc/src/rust_std.rs
+linux: build_stack enter argc=7 envc=1 argv0_len=14
+linux: build_stack exit sp=0x7fffeef67c60
+linux: pid 2 started (/disk/bin/dash)
+linux: build_stack enter argc=12 envc=3 argv0_len=23
+linux: build_stack exit sp=0x7fffd9821bd0
+linux: build_stack enter argc=51 envc=6 argv0_len=14
+linux: build_stack exit sp=0x7ffff5a04180
+linux: build_stack enter argc=55 envc=6 argv0_len=18
+linux: build_stack exit sp=0x7fffcdb1f0f0
+linux: build_stack enter argc=63 envc=6 argv0_len=19
+linux: build_stack exit sp=0x7fffe5b9b030
+ffs2: slow commit gen=2517 seq=2516 +meta=20 -freed=20 free=73073 ms=301 n=1152
+ffs2: slow commit gen=2628 seq=2627 +meta=20 -freed=20 free=72946 ms=376 n=1216
+ffs2: slow commit gen=2726 seq=2725 +meta=20 -freed=20 free=72827 ms=493 n=1280
+ffs2: slow commit gen=2802 seq=2801 +meta=20 -freed=20 free=72739 ms=304 n=1344
+ffs2: slow commit gen=2891 seq=2890 +meta=21 -freed=21 free=72644 ms=450 n=1408
+ffs2: slow commit gen=2972 seq=2971 +meta=21 -freed=21 free=72563 ms=744 n=1472
+ffs2: slow commit gen=3047 seq=3046 +meta=21 -freed=21 free=72487 ms=738 n=1536
+ffs2: slow commit gen=3126 seq=3125 +meta=21 -freed=21 free=72408 ms=676 n=1600
+ffs2: slow commit gen=3198 seq=3197 +meta=22 -freed=22 free=72328 ms=667 n=1664
+ffs2: slow commit gen=3287 seq=3286 +meta=22 -freed=22 free=72223 ms=316 n=1728
+ffs2: slow commit gen=3373 seq=3372 +meta=22 -freed=22 free=72126 ms=250 n=1792
+ffs2: slow commit gen=3467 seq=3466 +meta=24 -freed=24 free=72011 ms=323 n=1856
+ffs2: slow commit gen=3558 seq=3557 +meta=24 -freed=24 free=71917 ms=382 n=1920
+linux: pid 2 exited (0)
+ferrum:/# linux /disk/tc/out/ruststd
+linux: build_stack enter argc=1 envc=1 argv0_len=20
+linux: build_stack exit sp=0x7fffe5ac0ce0
+linux: pid 3 started (/disk/tc/out/ruststd)
+RUSTSTD x86_64 beta=2 squares=10 total=385 text=rust-std-3 threads=1000 file=written by in-guest rustc std area=42
+RUSTSTD OK
+linux: pid 3 exited (0)
+ferrum:/# linux /disk/bin/dash /disk/tc/wrap/ferrum-cc -O2 -o /disk/tc/out/native-hello /disk/tc/native/src/native_hello.c
+linux: build_stack enter argc=6 envc=1 argv0_len=14
+linux: build_stack exit sp=0x7fffde9c4c70
+linux: pid 2 started (/disk/bin/dash)
+linux: build_stack enter argc=7 envc=2 argv0_len=14
+linux: build_stack exit sp=0x7fffff0f3c40
+linux: build_stack enter argc=6 envc=3 argv0_len=30
+linux: build_stack exit sp=0x7fffd1034c10
+linux: build_stack enter argc=21 envc=3 argv0_len=18
+linux: build_stack exit sp=0x7fffd7e78af0
+linux: build_stack enter argc=15 envc=3 argv0_len=19
+linux: build_stack exit sp=0x7fffc78c6b10
+ffs2: slow commit gen=3654 seq=3653 +meta=23 -freed=23 free=71867 ms=1513 n=1984
+linux: pid 2 exited (0)
+ferrum:/# run /disk/tc/out/native-hello
+run: pid 2 started
+NATIVE-BUILD ok sorted=12345 str=native-5
+run: pid 2 exited (0)
+ferrum:/# linux /disk/bin/dash /disk/tc/wrap/ferrum-c++ -std=c++17 -O2 -o /disk/tc/out/native-cxx /disk/tc/native/src/cxx_full.cpp
+linux: build_stack enter argc=7 envc=1 argv0_len=14
+linux: build_stack exit sp=0x7fffc029ec60
+linux: pid 2 started (/disk/bin/dash)
+linux: build_stack enter argc=9 envc=2 argv0_len=14
+linux: build_stack exit sp=0x7fffce518c20
+linux: build_stack enter argc=8 envc=3 argv0_len=30
+linux: build_stack exit sp=0x7fffc4e9bc00
+linux: build_stack enter argc=29 envc=3 argv0_len=18
+linux: build_stack exit sp=0x7fffd6215a30
+linux: build_stack enter argc=18 envc=3 argv0_len=19
+linux: build_stack exit sp=0x7fffec28bab0
+ffs2: slow commit gen=3744 seq=3743 +meta=25 -freed=25 free=71775 ms=314 n=2048
+linux: pid 2 exited (0)
+ferrum:/# run /disk/tc/out/native-cxx
+run: pid 2 started
+== C++ exceptions ==
+  ctor depth (live=1)
+  ctor depth (live=2)
+  ctor depth (live=3)
+  ctor depth (live=4)
+  ctor depth (live=5)
+  dtor depth (live=4)
+  dtor depth (live=3)
+  dtor depth (live=2)
+  dtor depth (live=1)
+  dtor depth (live=0)
+  caught runtime_error: deep throw
+  after catch live=0
+== typed catch + unwinding destructors ==
+  caught string: string exception
+== RTTI ==
+  typeid=7Derived name=Derived dynamic_cast=ok
+== std:: containers ==
+  vector sorted: 1 2 3 4 5
+  map alpha=1 beta=2
+  string=hello, world size=12
+  ctor unique (live=1)
+== std::function ==
+  lambda f(21)=42
+== std::algorithm ==
+  min=1 max=5 count_if_even=2
+CXX-FULL OK
+  dtor unique (live=0)
+run: pid 2 exited (0)
+ferrum:/# linux /disk/bin/dash /disk/tc/wrap/ferrum-rustc -O -o /disk/tc/out/native-rust /disk/tc/native/src/native_hello.rs
+linux: build_stack enter argc=6 envc=1 argv0_len=14
+linux: build_stack exit sp=0x7ffff8f49c70
+linux: pid 2 started (/disk/bin/dash)
+linux: build_stack enter argc=7 envc=2 argv0_len=14
+linux: build_stack exit sp=0x7fffe685ec40
+linux: build_stack enter argc=6 envc=3 argv0_len=30
+linux: build_stack exit sp=0x7ffff5fb8c10
+linux: build_stack enter argc=52 envc=4 argv0_len=23
+linux: build_stack exit sp=0x7fffe4fc37e0
+linux: build_stack enter argc=30 envc=7 argv0_len=19
+linux: build_stack exit sp=0x7fffc65cb7c0
+ferrum-rustc: /disk/tc/out/native-rust static native ET_EXEC entry=0x10000400000
+linux: pid 2 exited (0)
+ferrum:/# run /disk/tc/out/native-rust
+run: pid 2 started
+NATIVE-RUST native-rust len=256 sum=97920
+NATIVE-RUST file ok
+NATIVE-RUST pid=2 uname=FerrumOS 0.1.3 x86_64
+NATIVE-RUST OK
+run: pid 2 exited (0)
+ferrum:/# linux /disk/bin/dash /disk/tc/wrap/ferrum-cc -O2 -o /disk/tc/out/native-threads /disk/tc/native/src/threads.c
+linux: build_stack enter argc=6 envc=1 argv0_len=14
+linux: build_stack exit sp=0x7fffe6e10c70
+linux: pid 2 started (/disk/bin/dash)
+linux: build_stack enter argc=7 envc=2 argv0_len=14
+linux: build_stack exit sp=0x7fffc27ecc40
+linux: build_stack enter argc=6 envc=3 argv0_len=30
+linux: build_stack exit sp=0x7fffc5652c20
+linux: build_stack enter argc=21 envc=3 argv0_len=18
+linux: build_stack exit sp=0x7fffdb4a8af0
+linux: build_stack enter argc=15 envc=3 argv0_len=19
+linux: build_stack exit sp=0x7ffff8cd1b10
+linux: pid 2 exited (0)
+ferrum:/# run /disk/tc/out/native-threads
+run: pid 2 started
+  worker 0 done
+  worker 1 done
+  worker 2 done
+  worker 3 done
+  join 0 -> 0
+  join 1 -> 10
+  join 2 -> 20
+  join 3 -> 30
+counter=4000
+THREADS OK
+run: pid 2 exited (0)
+ferrum:/# linux /disk/bin/dash /disk/tc/wrap/ferrum-cc -O2 -o /disk/tc/out/native-tls /disk/tc/native/src/native_tls.c
+linux: build_stack enter argc=6 envc=1 argv0_len=14
+linux: build_stack exit sp=0x7fffd5710c70
+linux: pid 2 started (/disk/bin/dash)
+linux: build_stack enter argc=7 envc=2 argv0_len=14
+linux: build_stack exit sp=0x7fffc7cbfc40
+linux: build_stack enter argc=6 envc=3 argv0_len=30
+linux: build_stack exit sp=0x7fffe3938c20
+linux: build_stack enter argc=21 envc=3 argv0_len=18
+linux: build_stack exit sp=0x7fffda872af0
+linux: build_stack enter argc=15 envc=3 argv0_len=19
+linux: build_stack exit sp=0x7fffd2c75b10
+linux: pid 2 exited (0)
+ferrum:/# run /disk/tc/out/native-tls
+run: pid 2 started
+NATIVE-TLS worker=0 before=1234 zero=0
+NATIVE-TLS worker=1 before=1234 zero=0
+NATIVE-TLS worker=2 before=1234 zero=0
+NATIVE-TLS worker=3 before=1234 zero=0
+NATIVE-TLS main=1234 zero=0 buf0=0
+NATIVE-TLS OK
+run: pid 2 exited (0)
+ferrum:/# run /disk/tc/out/native_from_py
+run: pid 2 started
+NATIVE-BUILD ok sorted=12345 str=native-5
+run: pid 2 exited (0)
+ferrum:/# run /disk/tc/out/native_from_node
+run: pid 2 started
+NATIVE-BUILD ok sorted=12345 str=native-5
+run: pid 2 exited (0)
+ferrum:/# 
