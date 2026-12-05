@@ -191,10 +191,13 @@ COMMANDS = [
      ["LOOP-TCP plain connect=0 errno=0 accept=",
       "LOOP-TCP sequential=3", "LOOP-TCP OK"], 600),
     ("static-c-compile",
-     # -no-pie: `-static` alone still emits an ET_DYN whose first PT_LOAD
-     # lands at 0x200000, below the Linux low window the kernel accepts.
+     # -no-pie and an explicit text segment: this toolchain's `-static`
+     # emits an ET_DYN, and even `-no-pie` leaves the first PT_LOAD at
+     # 0x200000, below the 4 MiB Linux low window.  Linux itself would refuse
+     # to map it there; -Ttext-segment puts the image at 0x400000.
      "linux /disk/bin/dash /disk/tc/wrap/clang -std=c11 -O2 -pthread "
-     "-static -no-pie -o /disk/tc/out/staticc /disk/tc/src/staticc.c -lm",
+     "-static -no-pie -Wl,-Ttext-segment=0x400000 "
+     "-o /disk/tc/out/staticc /disk/tc/src/staticc.c -lm",
      [], 1200),
     ("static-c-run",
      "linux /disk/tc/out/staticc",
@@ -202,8 +205,8 @@ COMMANDS = [
       "buf=static-7-1.41 sqrt=12.0 OK"], 600),
     ("static-cxx-compile",
      "linux /disk/bin/dash /disk/tc/wrap/clang++ -std=c++17 -O2 -pthread "
-     "-static -no-pie -o /disk/tc/out/staticprobe "
-     "/disk/tc/src/staticprobe.cpp",
+     "-static -no-pie -Wl,-Ttext-segment=0x400000 "
+     "-o /disk/tc/out/staticprobe /disk/tc/src/staticprobe.cpp",
      [], 1800),
     ("static-cxx-run",
      "linux /disk/tc/out/staticprobe",
@@ -421,6 +424,7 @@ class Session:
         self.vars = None
         self.fs_copy = None
         self.checked_fs = self.toolchain_fs
+        self.keep = os.environ.get("FERRUM_KEEP_WORKDIR") is not None
 
     def start(self) -> None:
         # A remote KVM host can run the guest while this process keeps the
@@ -524,7 +528,12 @@ class Session:
                 self.proc.wait(10)
             except subprocess.TimeoutExpired:
                 self.proc.kill()
-        shutil.rmtree(self.dir, ignore_errors=True)
+        if os.environ.get("FERRUM_KEEP_WORKDIR") or getattr(self, "keep", False):
+            # Debug aid: keep the per-run volume copy so the host can inspect
+            # exactly what the guest produced (hostfs/readelf on checked_fs).
+            print(f"toolchain: kept workdir {self.dir}", flush=True)
+        else:
+            shutil.rmtree(self.dir, ignore_errors=True)
 
 
 def ffs2_extent(disk: str) -> tuple[int, int]:
@@ -800,6 +809,17 @@ def run_gate(image: str, work: str, timeout: float, keep: bool,
                                + text[-1200:])
         s.serial.send("sync")
         s.serial.read_until(PROMPT, 120)
+        # Debug aid: copy the checked-in-compile artifacts out of the per-run
+        # volume before it is removed, so the host can disassemble exactly what
+        # the guest produced.
+        dump = os.environ.get("FERRUM_ARTIFACT_DUMP")
+        if dump and getattr(s, "checked_fs", None):
+            os.makedirs(dump, exist_ok=True)
+            for rel in ("staticc", "staticprobe", "looptcp"):
+                subprocess.run([HOSTFS, "--image", s.checked_fs, "--get",
+                                f"/tc/out/{rel}", os.path.join(dump, rel)],
+                               stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL)
         s.serial.send("shutdown")
         s.serial.read_until(b"", 20)
         ok = True
