@@ -6012,6 +6012,7 @@ pub struct Ipv6Status {
     pub prefix_valid: bool,
     pub dns: [u8; 16],
     pub dhcp6_server: [u8; 16],
+    pub dhcp6_server_len: u8,
     pub dhcp6_addr: [u8; 16],
     pub dhcp6_valid_lt: u32,
     pub dhcp6_t1: u32,
@@ -6039,6 +6040,7 @@ pub fn ipv6_status() -> Ipv6Status {
             prefix_valid: f.ipv6_prefix_valid,
             dns: f.ipv6_dns,
             dhcp6_server: f.dhcp6_server,
+            dhcp6_server_len: f.dhcp6_server_len,
             dhcp6_addr: f.dhcp6_addr,
             dhcp6_valid_lt: f.dhcp6_valid_lt,
             dhcp6_t1: f.dhcp6_t1,
@@ -6098,12 +6100,28 @@ pub fn ipv6_status_cmd() {
         s.rdnss_installed,
         s.slaac_renewals
     );
-    if s.dhcp6_server != IPV6_UNSPECIFIED {
-        let (srv, sn) = fmt6(&s.dhcp6_server);
+    if s.dhcp6_server_len > 0 {
+        // The server identifier is a DUID, so print its bytes as hex rather
+        // than pretending it is an IPv6 address.
+        let n = (s.dhcp6_server_len as usize).min(s.dhcp6_server.len());
+        let mut hex = [0u8; 96];
+        let mut pos = 0usize;
+        for (i, b) in s.dhcp6_server[..n].iter().enumerate() {
+            if i > 0 && pos < hex.len() {
+                hex[pos] = b':';
+                pos += 1;
+            }
+            for nib in [(b >> 4) & 0xf, b & 0xf] {
+                if pos < hex.len() {
+                    hex[pos] = if nib < 10 { b'0' + nib } else { b'a' + nib - 10 };
+                    pos += 1;
+                }
+            }
+        }
         let (addr, adn) = fmt6(&s.dhcp6_addr);
         crate::kprintln!(
-            "ipv6 dhcp6_server={} dhcp6_addr={} valid_lt={} t1={} t2={}",
-            core::str::from_utf8(&srv[..sn]).unwrap_or("?"),
+            "ipv6 dhcp6_server_duid={} dhcp6_addr={} valid_lt={} t1={} t2={}",
+            core::str::from_utf8(&hex[..pos]).unwrap_or("?"),
             core::str::from_utf8(&addr[..adn]).unwrap_or("?"),
             s.dhcp6_valid_lt,
             s.dhcp6_t1,
@@ -9080,8 +9098,14 @@ pub fn dhcp6(timeout_ms: u32) -> Result<[u8; 16], &'static str> {
         with_net(|n| n.dhcp6_fail = n.dhcp6_fail.saturating_add(1));
         return Err("Reply carried no IA_ADDR");
     }
+    // Count the successful exchange here so a lease (first or renewed) is
+    // visible regardless of which path committed the address.
+    with_net(|n| {
+        n.dhcp6_renews = n.dhcp6_renews.saturating_add(1);
+    });
     with_net(|n| {
         n.ifaces[n.cur].dhcp6_server = r.server_id;
+        n.ifaces[n.cur].dhcp6_server_len = r.server_id_len;
         n.ifaces[n.cur].dhcp6_addr = r.addr;
         n.ifaces[n.cur].dhcp6_preferred_lt = r.preferred;
         n.ifaces[n.cur].dhcp6_valid_lt = r.valid;
@@ -9139,9 +9163,7 @@ pub fn dhcp6(timeout_ms: u32) -> Result<[u8; 16], &'static str> {
 /// renewal" real rather than a one-shot acquisition.
 fn dhcp6_service(n: &mut NetState, now: u32) -> bool {
     let idx = n.cur;
-    if n.ifaces[idx].dhcp6_server == IPV6_UNSPECIFIED
-        || n.ifaces[idx].dhcp6_addr == IPV6_UNSPECIFIED
-    {
+    if n.ifaces[idx].dhcp6_server_len == 0 || n.ifaces[idx].dhcp6_addr == IPV6_UNSPECIFIED {
         return false;
     }
     let t1 = n.ifaces[idx].dhcp6_t1.saturating_mul(1000);

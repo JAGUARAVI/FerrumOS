@@ -127,7 +127,9 @@ pub struct Iface {
     /// DHCPv6 stateful address lease (RFC 8415): DUID, server, IA_NA address,
     /// preferred/valid lifetimes and the T1/T2 renewal timers.  Zero
     /// `dhcp6_server` means no lease.
+    /// The server identifier is an opaque DUID, not an address.
     pub dhcp6_server: [u8; 16],
+    pub dhcp6_server_len: u8,
     pub dhcp6_addr: [u8; 16],
     pub dhcp6_preferred_lt: u32,
     pub dhcp6_valid_lt: u32,
@@ -191,6 +193,7 @@ impl Iface {
             ipv6_dad_active: false,
             ipv6_dad_conflict: false,
             dhcp6_server: [0; 16],
+            dhcp6_server_len: 0,
             dhcp6_addr: [0; 16],
             dhcp6_preferred_lt: 0,
             dhcp6_valid_lt: 0,

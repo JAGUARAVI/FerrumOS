@@ -758,14 +758,9 @@ fn execute(text: &str) {
             }
         }
         "dhcp6" => match crate::net::dhcp6(3000) {
-            Ok(srv) => {
-                let mut buf = [0u8; 64];
-                let len = crate::net::ipv6_to_string(&srv, &mut buf);
-                crate::kprintln!(
-                    "dhcp6: lease from {} ok",
-                    core::str::from_utf8(&buf[..len]).unwrap_or("?")
-                );
-            }
+            // The return value is the server's opaque DUID, not an address;
+            // `ipv6status` prints it in hex together with the lease.
+            Ok(_duid) => crate::kprintln!("dhcp6: lease acquired (see ipv6status)"),
             Err(e) => crate::kprintln!("dhcp6: {}", e),
         },
         "ipv6status" => crate::net::ipv6_status_cmd(),
