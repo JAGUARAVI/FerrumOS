@@ -404,11 +404,23 @@ The receive and send paths are bounded and do not allocate per connection.
 * Every ACK advertises actual free ring space, rounded down by the negotiated
   shift; `recv` sends a window update after draining if the last advertised
   window was below two MSS. The peer's shift is clamped to 14 and option
-  parsing is bounds-checked. Receive is in-order only: out-of-order segments
-  are ACKed but not queued (there is no reassembly queue); the ACK carries no
-  SACK blocks of its own, so a lost segment is recovered from the peer's
-  RTO/fast-retransmit rather than from a selective report. There is no
-  delayed-ACK timer.
+  parsing is bounds-checked. There is no delayed-ACK timer.
+* **Out-of-order receive queue:** up to 8 segments (one MSS each, inline, so
+  `TCP_OOO_SLOTS * TCP_MSS` bytes per connection) are held ahead of the
+  contiguous point. When the hole is filled the whole queued run is appended
+  and `ack` advances, so a reordered segment is delivered instead of
+  retransmitted. A segment beyond the bound is not held and the peer's
+  retransmit recovers it.
+* **SACK generation:** the ACK sent after a gap carries RFC 2018 SACK blocks
+  describing the held ranges (up to four, merged and bounds-checked), so the
+  peer can retransmit only the hole. Together with honouring the peer's
+  blocks (above), SACK is now both generated and consumed for IPv4; the IPv6
+  path still sends a plain ACK for a gap.
+* **Urgent data:** a segment with URG records the urgent pointer and the
+  sequence it marks; the byte stays in the normal stream (BSD default) and
+  `net::socket_take_urgent`/`ioctl(SIOCATMARK)` report the pending mark. No
+  `SO_OOBINLINE` toggle, `MSG_OOB` recv, or urgent-pointer forwarding is
+  implemented, and the stack never sends URG.
 * **SACK (RFC 2018) receive side of the negotiation:** every SYN/SYN-ACK
   carries `SACK_PERMITTED`. The peer's SACK blocks are parsed, bounds-checked
   against `[snd_una, snd_end]`, merged and kept in a 4-entry table; an RTO

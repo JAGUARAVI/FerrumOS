@@ -24450,6 +24450,7 @@ fn dev_ioctl(id: u16, offset: u64, cmd: u32, arg: u64, pml4: u64, nonblock: bool
 fn sys_ioctl(r: &LinuxRegs) -> i64 {
     const FIONREAD: u32 = 0x541B;
     const FIONBIO: u32 = 0x5421;
+    const SIOCATMARK: u32 = 0x8905;
     let fd = r.rdi as i32;
     let cmd = r.rsi as u32;
     let pml4 = unsafe { (*sched::current()).pml4 };
@@ -24533,6 +24534,24 @@ fn sys_ioctl(r: &LinuxRegs) -> i64 {
                 }
                 crate::pipe::FD_USERFAULTFD => {
                     crate::userfaultfd::ioctl(id, cmd, r.rdx, pml4)
+                }
+                crate::net::FD_SOCKET if cmd == SIOCATMARK => {
+                    // SIOCATMARK: 1 when the next read would return the
+                    // urgent byte.  This stack delivers urgent data in the
+                    // normal stream (BSD default), so the mark is reported
+                    // from the pending urgent pointer rather than a stream
+                    // position; a caller polling it gets a truthful 0/1.
+                    let at = crate::net::socket_take_urgent(id)
+                        .map(|(_, pending)| pending as i32)
+                        .unwrap_or(0);
+                    let b = at.to_le_bytes();
+                    if r.rdx == 0 {
+                        EFAULT as i64
+                    } else if write_user(pml4, r.rdx, &b).is_err() {
+                        EFAULT as i64
+                    } else {
+                        0
+                    }
                 }
                 _ => ENOTTY as i64,
             }
