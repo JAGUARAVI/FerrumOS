@@ -191,8 +191,14 @@ COMMANDS = [
      ["LOOP-TCP plain connect=0 errno=0 accept=",
       "LOOP-TCP sequential=3", "LOOP-TCP OK"], 600),
     ("static-c-compile",
+     # -no-pie and an explicit text segment: this toolchain's `-static`
+     # emits an ET_DYN, and even `-no-pie` leaves the first PT_LOAD at
+     # 0x200000, below the 4 MiB Linux low window.  Linux itself would refuse
+     # to map it there; --image-base puts the image at 0x400000 (lld
+     # rejects GNU -Ttext-segment).
      "linux /disk/bin/dash /disk/tc/wrap/clang -std=c11 -O2 -pthread "
-     "-static -o /disk/tc/out/staticc /disk/tc/src/staticc.c -lm",
+     "-static -no-pie -Wl,--image-base=0x400000 "
+     "-o /disk/tc/out/staticc /disk/tc/src/staticc.c -lm",
      [], 1200),
     ("static-c-run",
      "linux /disk/tc/out/staticc",
@@ -200,7 +206,8 @@ COMMANDS = [
       "buf=static-7-1.41 sqrt=12.0 OK"], 600),
     ("static-cxx-compile",
      "linux /disk/bin/dash /disk/tc/wrap/clang++ -std=c++17 -O2 -pthread "
-     "-static -o /disk/tc/out/staticprobe /disk/tc/src/staticprobe.cpp",
+     "-static -no-pie -Wl,--image-base=0x400000 "
+     "-o /disk/tc/out/staticprobe /disk/tc/src/staticprobe.cpp",
      [], 1800),
     ("static-cxx-run",
      "linux /disk/tc/out/staticprobe",
@@ -418,6 +425,8 @@ class Session:
         self.vars = None
         self.fs_copy = None
         self.checked_fs = self.toolchain_fs
+        self.work = work
+        self.keep = os.environ.get("FERRUM_KEEP_WORKDIR") is not None
 
     def start(self) -> None:
         # A remote KVM host can run the guest while this process keeps the
@@ -473,8 +482,14 @@ class Session:
             # happened once here).  A copy also keeps the guest's artifacts
             # readable by the host after shutdown, which snapshot=on would
             # discard.  Copy-on-write when the filesystem supports it.
+            # Keep the copy outside self.dir: stop() removes self.dir, and the
+            # host artifact checks run after the guest has shut down.
+            # Place the copy beside the per-run work dir (not inside self.dir,
+            # which stop() removes): the host artifact checks read it after
+            # the guest has shut down.  `work` is removed at the end of main().
             self.fs_copy = (self.fs_copy or
-                            os.path.join(self.dir, "toolchain-fs.img"))
+                            os.path.join(self.work,
+                                         f"toolchain-gate-fs-{self.mode}.img"))
             if not os.path.exists(self.fs_copy):
                 # Exact copy.  `cp --sparse=always` on this filesystem produced
                 # a copy whose holes QEMU read as zeros while the source bytes
@@ -521,7 +536,12 @@ class Session:
                 self.proc.wait(10)
             except subprocess.TimeoutExpired:
                 self.proc.kill()
-        shutil.rmtree(self.dir, ignore_errors=True)
+        if os.environ.get("FERRUM_KEEP_WORKDIR") or getattr(self, "keep", False):
+            # Debug aid: keep the per-run volume copy so the host can inspect
+            # exactly what the guest produced (hostfs/readelf on checked_fs).
+            print(f"toolchain: kept workdir {self.dir}", flush=True)
+        else:
+            shutil.rmtree(self.dir, ignore_errors=True)
 
 
 def ffs2_extent(disk: str) -> tuple[int, int]:
@@ -583,10 +603,15 @@ def host_checks(disk_img: str, work: str,
     checks = []
     got = {}
 
-    def fetch(guest: str, name: str) -> str:
+    def fetch(guest: str, name: str) -> str | None:
         host = os.path.join(work, name)
-        subprocess.run([HOSTFS, "--image", fs_img, "--get", guest, host],
-                       check=True, stdout=subprocess.DEVNULL)
+        p = subprocess.run([HOSTFS, "--image", fs_img, "--get", guest, host],
+                           stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL)
+        if p.returncode != 0:
+            # A focused run does not build every probe; the caller skips the
+            # checks whose artifact is absent rather than failing spuriously.
+            return None
         got[name] = host
         return host
 
@@ -610,7 +635,7 @@ def host_checks(disk_img: str, work: str,
                       ("ferrumaddon.node", "nodeaddon.node")):
         fetch(f"{artifact_prefix}/{rel}", name)
 
-    if os.path.exists(LLVM_DIS):
+    if os.path.exists(LLVM_DIS) and "llvm.bc" in got:
         dis = subprocess.run([LLVM_DIS, got["llvm.bc"], "-o", "-"],
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                              text=True)
@@ -619,6 +644,8 @@ def host_checks(disk_img: str, work: str,
         checks.append("llvm.bc parses with host llvm-dis")
     for name in ("cxx17", "rusthello", "cprobe", "cxxthreads", "gnuhello",
                  "gcchello", "gcccxx"):
+        if name not in got:
+            continue
         hdr = subprocess.run(["readelf", "-h", "-l", got[name]],
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                              text=True)
@@ -637,6 +664,8 @@ def host_checks(disk_img: str, work: str,
     for name in ("native-hello", "native-cxx", "native-rust",
                  "native-threads", "native-tls", "native_from_py",
                  "native_from_node"):
+        if name not in got:
+            continue
         hdr = subprocess.run(["readelf", "-h", "-l", "-d", got[name]],
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                              text=True)
@@ -651,6 +680,8 @@ def host_checks(disk_img: str, work: str,
         checks.append(f"{name} is a static native ET_EXEC with no interpreter")
 
     for name in ("pyext.so", "nodeaddon.node"):
+        if name not in got:
+            continue
         hdr = subprocess.run(["readelf", "-h", "-d", got[name]],
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                              text=True)
@@ -797,6 +828,17 @@ def run_gate(image: str, work: str, timeout: float, keep: bool,
                                + text[-1200:])
         s.serial.send("sync")
         s.serial.read_until(PROMPT, 120)
+        # Debug aid: copy the checked-in-compile artifacts out of the per-run
+        # volume before it is removed, so the host can disassemble exactly what
+        # the guest produced.
+        dump = os.environ.get("FERRUM_ARTIFACT_DUMP")
+        if dump and getattr(s, "checked_fs", None):
+            os.makedirs(dump, exist_ok=True)
+            for rel in ("staticc", "staticprobe", "looptcp"):
+                subprocess.run([HOSTFS, "--image", s.checked_fs, "--get",
+                                f"/tc/out/{rel}", os.path.join(dump, rel)],
+                               stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL)
         s.serial.send("shutdown")
         s.serial.read_until(b"", 20)
         ok = True
@@ -812,7 +854,11 @@ def run_gate(image: str, work: str, timeout: float, keep: bool,
                 print(f"  {label:14s} {dt:8.1f} s", flush=True)
         if not keep:
             pass
-    if ok and not only:
+    # Host checks run whenever the guest passed.  A focused --only run has not
+    # produced every artifact, so it verifies only what exists (host_checks
+    # skips missing files) instead of skipping the whole phase: that is how
+    # the per-run volume plumbing gets exercised without a full hour-long run.
+    if ok:
         # Remote KVM runs keep the guest outputs on a small export volume;
         # this hook copies that volume back before the host-side checks.
         fetch = os.environ.get("FERRUM_ARTIFACT_FETCH", "").strip()

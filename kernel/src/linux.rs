@@ -3149,6 +3149,10 @@ pub unsafe fn spawn(file: &[u8], name: &str, argv: &[&str], parent: u32) -> Resu
     // with a PT_INTERP to the dynamic path, while a static PIE is ET_DYN with
     // no interpreter and still needs a load bias.
     let policy = main_image_policy();
+    // A static ET_EXEC must start at or above the Linux low window.  A link
+    // that is actually a PIE (for example `-static` without `-no-pie`, whose
+    // first PT_LOAD lands near 0x200000) is rejected with ENOEXEC by the
+    // policy check, exactly as Linux would refuse to map it there.
     let (image, n) = elf::load_segments(file, &policy, &mut segs)
         .map_err(|_| ENOEXEC)?;
     let randomize = aslr_enabled(parent);

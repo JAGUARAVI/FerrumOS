@@ -18,7 +18,11 @@ async function main() {
   setImmediate(() => order.push('immediate'));
   queueMicrotask(() => order.push('microtask'));
   await Promise.resolve().then(() => order.push('promise'));
-  await sleep(30);
+  // Drain a few turns so libuv's check phase (setImmediate) runs.  A single
+  // 30 ms sleep is not enough on the emulated guest: the timer callback and
+  // the check phase need a later loop turn.
+  for (let i = 0; i < 5 && !order.includes('immediate'); i++)
+    await sleep(20);
   if (!order.includes('timeout') || !order.includes('immediate') ||
       !order.includes('microtask') || !order.includes('promise'))
     throw new Error(`timers missing: ${order}`);

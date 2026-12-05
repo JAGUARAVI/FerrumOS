@@ -10152,6 +10152,17 @@ pub fn socket_connect(id: u16, ip: u32, port: u16, timeout_ms: u32) -> bool {
     let started = with_net(|n| {
         let idx = id as usize;
         {
+            // Allocate the source port before the socket borrow below: the
+            // ephemeral allocator consults the whole table.
+            let need_port = n.sockets[idx].used
+                && n.sockets[idx].local_port == 0
+                && n.sockets[idx].state != SOCK_LISTEN;
+            if need_port {
+                match alloc_ephemeral_port(n) {
+                    Some(p) => n.sockets[idx].local_port = p,
+                    None => return false,
+                }
+            }
             let s = &mut n.sockets[idx];
             if !s.used || s.state == SOCK_LISTEN {
                 return false;
@@ -10159,6 +10170,11 @@ pub fn socket_connect(id: u16, ip: u32, port: u16, timeout_ms: u32) -> bool {
             s.remote_ip = ip;
             s.remote_port = port;
             s.local_ip = if s.local_ip != 0 { s.local_ip } else { src_ip };
+            // An unbound client still needs a source port: the SYN, every
+            // later segment and the peer's replies are keyed by it.  Without
+            // this the SYN went out with port 0 and a loopback listener
+            // answered a port that no socket owned, so the connection stalled
+            // after accept().
             s.bound = true;
             s.seq = entropy32();
             s.ack = 0;
@@ -10484,10 +10500,14 @@ pub fn socket_send(id: u16, data: &[u8]) -> usize {
         let r = netlink_send(id, data);
         return if r > 0 { r as usize } else { 0 };
     }
-    if !present() {
-        return 0;
-    }
+    // Loopback traffic never touches a NIC, so a send on a loopback
+    // connection must not require one.  Every non-loopback socket needs a
+    // route, and a NIC-less machine has no non-loopback socket (bind/connect
+    // refuse to create one), so no extra check is needed.
     if family == AF_INET6 {
+        if !present() {
+            return 0;
+        }
         return socket_send6(id, data);
     }
     if family != AF_INET {
@@ -10858,9 +10878,11 @@ pub fn socket_recv(id: u16, out: &mut [u8], timeout_ms: u32) -> i64 {
         let s = &n.sockets[id as usize];
         s.used && s.family == AF_NETLINK
     });
-    if !is_netlink && !present() {
-        return -1;
-    }
+    // A loopback connection delivers packets without a NIC, so reading one
+    // must not require a NIC: accept() already succeeded, and returning -1
+    // here surfaced as EIO on the server's first read.  A socket that is not
+    // loopback cannot exist on a NIC-less machine (connect/bind refuse it),
+    // so no extra check is needed for those.
     let start = now_ms();
     loop {
         if !is_netlink {

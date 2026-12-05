@@ -761,7 +761,13 @@ specialised), `std::map`, `std::vector`, `std::sort`, `std::accumulate`,
 `std::unique_ptr`, a virtual hierarchy with `dynamic_cast`/`typeid`, a thrown
 and caught `std::runtime_error`, `std::function` over a function and a lambda,
 and `std::thread`.  It is compiled with
-`wrap/clang++ -std=c++17 -pthread -static` inside the guest.  The gate
+`wrap/clang++ -std=c++17 -pthread -static -no-pie
+-Wl,--image-base=0x400000` inside the guest.  Two flags are load-bearing:
+`-static` alone still emits an ET_DYN PIE, and even `-no-pie` leaves the
+first `PT_LOAD` at `0x200000`, below the 4 MiB Linux low window.  Linux
+would refuse to map an image there too, so the kernel returns `ENOEXEC`;
+`-Wl,--image-base=0x400000` places the ET_EXEC at the window base
+(lld rejects GNU `-Ttext-segment`).  The gate
 requires:
 
 * the program prints `STATIC OK` and exits 0;
@@ -867,6 +873,7 @@ needs the five externalized builtin scripts at `/usr/share/nodejs`.
 | `make test-sdk-full` | all of the above |
 | `make test-toolchain` | **BIOS + UEFI**: in-guest GCC and Clang/LLVM C, C++17/pthreads, LLVM IR, GNU binutils, Python C extension, Node N-API addon, Rust std, and native-ABI C/C++/Rust/pthread/TLS builds and runs; `-static` C++17 (no interpreter/dynamic section), a CPython REPL and `ssl`/`sqlite3`/HTTP modules, and Node timers/HTTP/fs |
 | `make test-toolchain-pkg` | BIOS: install the self-contained `.fpkg` repository into an **empty** FFS2 through the guest `pkg` manager, then compile and run GCC C/C++17 and Clang C/C++17 from the installed `/disk/tc` paths |
+| `make test-toolchain-full` | the host SDK gate, the four guest SDK gates (subset, full runtime, TinyCC, Rust std), the staged-volume toolchain gate and the packaged `.fpkg` closure in one target |
 | `make test-toolchain-guest` | **BIOS + UEFI**: install the full `.fpkg` closure (GCC/G++, Clang/LLVM/lld, Rust std, CPython, Node, native SDK) into a fresh FFS2, then compile and run C11, C++17/STL/exceptions/threads, Rust std, a CPython C extension and embedding binary, a Node N-API addon and native-ABI C/C++/Rust; plus `-static` C++17, the CPython REPL/ssl/sqlite3/HTTP probe and the Node timers/HTTP/fs probe |
 
 `tests/sdk/sdk_test.py --no-build` reuses an existing sysroot;

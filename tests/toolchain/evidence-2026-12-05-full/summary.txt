@@ -1,0 +1,121 @@
+>>> mount ffs2 ahci1:0 /disk: mounted
+>>> node-support mount: ahci2:0 -> /usr/share/nodejs (ro)
+>>> clang-version: linux /disk/bin/dash /disk/tc/wrap/clang --version
+    52.1s
+>>> c-compile: linux /disk/bin/dash /disk/tc/wrap/clang -O2 -o /disk/tc/out/hello /disk/tc/src/hello.c
+    117.4s
+>>> c-run: linux /disk/tc/out/hello
+    1.2s
+>>> cxx-compile: linux /disk/bin/dash /disk/tc/wrap/clang++ -std=c++17 -O2 -o /disk/tc/out/cxx17 /disk/tc/src/cxx17.cpp
+    137.2s
+>>> cxx-run: linux /disk/tc/out/cxx17
+    0.7s
+>>> llvm-emit: linux /disk/bin/dash /disk/tc/wrap/clang -O1 -emit-llvm -c -o /disk/tc/out/llvm.bc /disk/tc/src/llvm.c
+    8.4s
+>>> llvm-opt: linux /disk/tc/bin/opt -O2 /disk/tc/out/llvm.bc -o /disk/tc/out/llvm.opt.bc
+    4.6s
+>>> llvm-llc: linux /disk/tc/bin/llc -relocation-model=pic -filetype=obj /disk/tc/out/llvm.opt.bc -o /disk/tc/out/llvm.o
+    14.6s
+>>> llvm-link: linux /disk/bin/dash /disk/tc/wrap/clang -o /disk/tc/out/llvm /disk/tc/out/llvm.o
+    27.5s
+>>> llvm-run: linux /disk/tc/out/llvm
+    0.3s
+>>> cprobe-compile: linux /disk/bin/dash /disk/tc/wrap/clang -O2 -pthread -o /disk/tc/out/cprobe /disk/tc/src/cprobe.c
+    18.7s
+>>> cprobe-run: linux /disk/tc/out/cprobe
+    0.6s
+>>> cxx-threads-compile: linux /disk/bin/dash /disk/tc/wrap/clang++ -std=c++17 -O2 -pthread -o /disk/tc/out/cxxthreads /disk/tc/src/cxx_threads.cpp
+    116.1s
+>>> cxx-threads-run: linux /disk/tc/out/cxxthreads
+    1.3s
+>>> binutils-as: linux /disk/tc/binutils/bin/as --version
+    3.0s
+>>> binutils-ld: linux /disk/tc/binutils/bin/ld.bfd --version
+    1.9s
+>>> binutils-ar: linux /disk/tc/binutils/bin/ar --version
+    1.3s
+>>> binutils-objcopy: linux /disk/tc/binutils/bin/objcopy --version
+    2.5s
+>>> gnu-compile: linux /disk/bin/dash /disk/tc/wrap/clang-gnu -O2 -o /disk/tc/out/gnuhello /disk/tc/src/hello.c
+    36.8s
+>>> gnu-run: linux /disk/tc/out/gnuhello
+    0.6s
+>>> binutils-readelf: linux /disk/tc/binutils/bin/readelf -h /disk/tc/out/gnuhello
+    1.6s
+>>> binutils-objdump: linux /disk/tc/binutils/bin/objdump -f /disk/tc/out/gnuhello
+    3.0s
+>>> gcc-cc1-pie: linux /disk/tc/binutils/bin/readelf -h /disk/tc/gcc/libexec/gcc/x86_64-pc-linux-gnu/13.3.0/cc1
+    1.3s
+>>> gcc-cc1plus-pie: linux /disk/tc/binutils/bin/readelf -h /disk/tc/gcc/libexec/gcc/x86_64-pc-linux-gnu/13.3.0/cc1plus
+    1.6s
+>>> gcc-version: linux /disk/bin/dash /disk/tc/wrap/gcc --version
+    4.3s
+>>> gcc-compile: linux /disk/bin/dash /disk/tc/wrap/gcc -v -O2 -o /disk/tc/out/gcchello /disk/tc/src/hello.c
+    125.1s
+>>> gcc-run: linux /disk/tc/out/gcchello
+    2.3s
+>>> gcc-cxx-compile: linux /disk/bin/dash /disk/tc/wrap/g++ -std=c++17 -O2 -pthread -o /disk/tc/out/gcccxx /disk/tc/src/cxx_threads.cpp
+    356.7s
+>>> gcc-cxx-run: linux /disk/tc/out/gcccxx
+    2.8s
+>>> python: linux /disk/bin/dash /disk/tc/wrap/python3 /disk/tc/src/hello.py
+    142.4s
+>>> python-repl: linux /disk/bin/dash /disk/tc/src/repl.sh
+    108.4s
+>>> python-modules: linux /disk/bin/dash /disk/tc/wrap/python3 /disk/tc/src/pyrepl.py --modules
+    318.9s
+>>> looptcp-compile: linux /disk/bin/dash /disk/tc/wrap/clang -O2 -o /disk/tc/out/looptcp /disk/tc/src/looptcp.c
+    113.5s
+>>> looptcp-run: linux /disk/tc/out/looptcp
+    3.4s
+>>> static-c-compile: linux /disk/bin/dash /disk/tc/wrap/clang -std=c11 -O2 -pthread -static -no-pie -Wl,--image-base=0x400000 -o /disk/tc/out/staticc /disk/tc/src/staticc.c -lm
+    300.2s
+>>> static-c-run: linux /disk/tc/out/staticc
+    7.3s
+>>> static-cxx-compile: linux /disk/bin/dash /disk/tc/wrap/clang++ -std=c++17 -O2 -pthread -static -no-pie -Wl,--image-base=0x400000 -o /disk/tc/out/staticprobe /disk/tc/src/staticprobe.cpp
+    453.3s
+>>> static-cxx-run: linux /disk/tc/out/staticprobe
+    6.5s
+>>> static-readelf: linux /disk/tc/binutils/bin/readelf -d /disk/tc/out/staticprobe
+    1.1s
+>>> pyprobe: linux /disk/bin/dash /disk/tc/wrap/python3 /disk/tc/src/pyprobe.py
+    327.6s
+>>> node: linux /disk/bin/dash /disk/tc/wrap/node /disk/tc/src/hello.js
+    89.7s
+>>> nodeprobe: linux /disk/bin/dash /disk/tc/wrap/node /disk/tc/src/nodeprobe.js
+    196.0s
+>>> node-http: linux /disk/bin/dash /disk/tc/wrap/node /disk/tc/src/nodehttp.js
+    64.8s
+>>> rust-compile: linux /disk/bin/dash /disk/tc/wrap/rustc --edition=2021 -O -o /disk/tc/out/rusthello /disk/tc/src/hello.rs
+    1375.2s
+>>> rust-run: linux /disk/tc/out/rusthello
+    15.8s
+>>> rust-std-compile: linux /disk/bin/dash /disk/tc/wrap/rustc --edition=2021 -O -o /disk/tc/out/ruststd /disk/tc/src/rust_std.rs
+    1130.9s
+>>> rust-std-run: linux /disk/tc/out/ruststd
+    16.7s
+>>> native-c-build: linux /disk/bin/dash /disk/tc/wrap/ferrum-cc -O2 -o /disk/tc/out/native-hello /disk/tc/native/src/native_hello.c
+    273.7s
+>>> native-c-run: run /disk/tc/out/native-hello
+    1.7s
+>>> native-cxx-build: linux /disk/bin/dash /disk/tc/wrap/ferrum-c++ -std=c++17 -O2 -o /disk/tc/out/native-cxx /disk/tc/native/src/cxx_full.cpp
+    657.8s
+>>> native-cxx-run: run /disk/tc/out/native-cxx
+    1.0s
+>>> native-rust-build: linux /disk/bin/dash /disk/tc/wrap/ferrum-rustc -O -o /disk/tc/out/native-rust /disk/tc/native/src/native_hello.rs
+    350.6s
+>>> native-rust-run: run /disk/tc/out/native-rust
+    1.1s
+>>> native-threads-build: linux /disk/bin/dash /disk/tc/wrap/ferrum-cc -O2 -o /disk/tc/out/native-threads /disk/tc/native/src/threads.c
+    72.5s
+>>> native-threads-run: run /disk/tc/out/native-threads
+    1.1s
+>>> native-tls-build: linux /disk/bin/dash /disk/tc/wrap/ferrum-cc -O2 -o /disk/tc/out/native-tls /disk/tc/native/src/native_tls.c
+    122.7s
+>>> native-tls-run: run /disk/tc/out/native-tls
+    0.7s
+>>> native-from-py-run: run /disk/tc/out/native_from_py
+    0.8s
+>>> native-from-node-run: run /disk/tc/out/native_from_node
+    0.8s
+TOOLCHAIN: PASS (BIOS: GCC C/C++, Clang C/C++17, LLVM IR, GNU binutils, Python, Node and Rust compiled and run inside FerrumOS; native-ABI C/C++/TLS/pthread images built and run on the OS itself)
