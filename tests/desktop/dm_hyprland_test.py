@@ -185,6 +185,10 @@ def packages_ready() -> bool:
         (os.path.join(ROOT, "system", "hyprland", "bar-style.css"),
          "etc/xdg/waybar/style.css"),
     ]
+    # The UTF-8 locale is a directory payload: require the packaged copy.
+    if not any(rel.startswith("lib/locale/C.utf8/")
+               for rel in files):
+        return False
     for src, rel in stale:
         try:
             with open(src, "rb") as f:

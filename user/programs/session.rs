@@ -661,9 +661,9 @@ fn base_env(session: &Desktop) -> Vec<String> {
     push_env(&mut env, "XDG_SESSION_DESKTOP", &session.id);
     push_env(&mut env, "PATH", "/bin:/disk/bin:/usr/bin:/disk/usr/bin");
     push_env(&mut env, "HOME", "/tmp/home");
-    // glibc 2.35+ provides C.UTF-8 without a locale archive.  Plain "C" is
-    // not a UTF-8 locale and foot refuses to start on it ("'C' is not a
-    // UTF-8 locale, and failed to find a fallback").
+    // The C.utf8 locale is shipped by the session package (the base image
+    // has no locale archive); glibc 2.39 resolves "C.UTF-8" to it.  A plain
+    // "C" is not a UTF-8 locale and foot refuses to start on it.
     push_env(&mut env, "LANG", "C.UTF-8");
     push_env(&mut env, "LC_ALL", "C.UTF-8");
     push_env(&mut env, "LD_LIBRARY_PATH", "/disk/lib:/lib:/disk/lib64:/lib64");

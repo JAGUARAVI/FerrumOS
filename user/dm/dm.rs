@@ -1323,6 +1323,8 @@ fn build_session_env(
         env_set(&mut env, "PATH", "/bin:/disk/bin");
     }
     if !env.iter().any(|s| s.starts_with("LANG=")) {
+        // C.utf8 is shipped by the desktop session packages; the display manager
+        // and the session must agree on a UTF-8 locale.
         env_set(&mut env, "LANG", "C.UTF-8");
     }
     env

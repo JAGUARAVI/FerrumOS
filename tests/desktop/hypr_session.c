@@ -65,12 +65,18 @@ int main(void)
     /* Two terminals tile under `layout = master`: with a single tiled
      * client there is no stack, so the Super+J master/stack swap would be
      * unobservable.  Both are real foot clients with a Linux-ABI shell. */
+    /* `sh` with a pipe stdin reads EOF and exits, and foot then tears the
+     * window down; give the terminal a long-lived child so the window is a
+     * stable session member the gate can see in Hyprland's client list.
+     * `-H` additionally keeps foot open after that child exits. */
     char *term1[] = {
         (char *)TERMINAL,
         (char *)"-T", (char *)TERM_TITLE,
         (char *)"-a", (char *)"foot",
         (char *)"-w", (char *)"600x360",
         (char *)"-H",
+        (char *)"-e", (char *)"/disk/bin/sh", (char *)"-c",
+        (char *)"sleep 3600",
         NULL,
     };
     spawn(term1, "TERMINAL", TERM_SHELL);
@@ -80,6 +86,8 @@ int main(void)
         (char *)"-a", (char *)"foot",
         (char *)"-w", (char *)"600x360",
         (char *)"-H",
+        (char *)"-e", (char *)"/disk/bin/sh", (char *)"-c",
+        (char *)"sleep 3600",
         NULL,
     };
     spawn(term2, "TERMINAL2", TERM_SHELL);

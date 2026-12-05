@@ -296,6 +296,13 @@ def package_hyprland(out: str, stage_root: str) -> str:
     else:
         raise SystemExit("hypr-session missing: " + helper +
                          " (run the Hyprland gate build step)")
+    # A UTF-8 locale is part of the session contract: foot calls
+    # setlocale(LC_ALL, "") and refuses a non-UTF-8 locale, and the base image
+    # ships no locale archive.  C.utf8 is 12 small files (408 KiB).
+    locale_dir = "/usr/lib/locale/C.utf8"
+    if not os.path.isdir(locale_dir):
+        raise SystemExit("host C.utf8 locale missing: " + locale_dir)
+    copy_into(stage, locale_dir, "lib/locale/C.utf8")
     copy_into(stage,
               os.path.join(ROOT, "system/hyprland/bar-config.jsonc"),
               "etc/xdg/waybar/config.jsonc")
