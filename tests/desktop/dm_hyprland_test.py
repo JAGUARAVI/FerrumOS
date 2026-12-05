@@ -586,9 +586,22 @@ def main() -> int:
         else:
             s = hypr.new_session(disk, args.keep, gpu)
             s.start()
-        boot = s.serial.read_until(b"ferrum:/#", 600)
+        # Under TCG the serial can deliver the kernel banner long before the
+        # shell prompt; read_until() returns whatever it has at its timeout,
+        # which is not a booted guest.  Require the prompt itself and retry.
+        boot = b""
+        end = time.time() + 1200
+        while time.time() < end:
+            boot += s.serial.read_until(b"ferrum:/#", 120)
+            if boot.rstrip().endswith(b"ferrum:/#"):
+                break
+            if b"FerrumOS" not in boot:
+                break
         if b"FerrumOS" not in boot:
             fail("kernel did not boot")
+        if not boot.rstrip().endswith(b"ferrum:/#"):
+            fail("kernel booted but never reached a shell prompt:\n"
+                 + boot.decode(errors="replace")[-4000:])
         out("  booted FerrumOS")
         # The shell starts dm before printing its prompt, so the autostart
         # line can precede the prompt we just consumed.  Search the fresh
