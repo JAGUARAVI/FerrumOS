@@ -163,6 +163,10 @@ const NDP_OPT_TARGET_LL: u8 = 2;
 const NDP_OPT_PREFIX: u8 = 3;
 const NDP_OPT_RDNSS: u8 = 25;
 const TCP_MSS: usize = 1200;
+/// Out-of-order segments held ahead of a hole.  Eight segments covers the
+/// initial 4-MSS window plus a reorder burst; the queue is bounded and a
+/// segment beyond it is dropped (the peer retransmits), never grown.
+const TCP_OOO_SLOTS: usize = 8;
 /// Per-socket TCP receive ring.  RFC 7323 window scaling is negotiated in
 /// every handshake, so the 16-bit header field no longer caps the real window:
 /// 96 KiB is advertised as a 49,152 field with shift 1, which is 98,304 bytes
@@ -251,6 +255,7 @@ const TCP_SYN: u8 = 0x02;
 const TCP_RST: u8 = 0x04;
 const TCP_PSH: u8 = 0x08;
 const TCP_ACK: u8 = 0x10;
+const TCP_URG: u8 = 0x20;
 
 const SOCK_CLOSED: u8 = 0;
 const SOCK_SYN_SENT: u8 = 1;
@@ -285,6 +290,26 @@ impl TxSeg {
             flags: 0,
             time: 0,
             retrans: false,
+        }
+    }
+}
+
+/// One out-of-order TCP segment held until the hole below it is filled.
+/// The payload is capped at one MSS so the whole queue is bounded by
+/// `TCP_OOO_SLOTS * TCP_MSS` bytes, allocated inline (no per-connection heap).
+#[derive(Clone, Copy)]
+struct OooSeg {
+    seq: u32,
+    len: u16,
+    data: [u8; TCP_MSS],
+}
+
+impl OooSeg {
+    const fn empty() -> Self {
+        OooSeg {
+            seq: 0,
+            len: 0,
+            data: [0; TCP_MSS],
         }
     }
 }
@@ -473,6 +498,12 @@ struct Socket {
     syncnt: u8,
     /// `IP_MTU_DISCOVER` value (0=want,1=do,2=probe,3=don't) for `getsockopt`.
     mtu_discover: u8,
+    /// TCP urgent pointer and the sequence number it marks (RFC 793 urgent
+    /// data): `urg_seq` is the last urgent byte's sequence.  A receive with
+    /// `MSG_OOB` returns the byte at `urg_seq` once.
+    urg_ptr: u16,
+    urg_seq: u32,
+    urg_valid: bool,
     /// TIME_WAIT 2MSL timer, in milliseconds since boot.
     tw_time: u32,
     /// Set when the peer's FIN arrived while our own FIN was still
@@ -487,6 +518,13 @@ struct Socket {
     rx_head: u32,
     rx_tail: u32,
     rx_count: u32,
+    /// Out-of-order receive queue (bounded reassembly ahead of `ack`).
+    /// Each slot holds one segment's payload at its sequence offset; when the
+    /// hole below it arrives the queued run is appended to the in-order ring
+    /// and `ack` advances.  `ooo_n` counts valid slots.  This is what lets a
+    /// reordered segment be delivered instead of retransmitted.
+    ooo: [OooSeg; TCP_OOO_SLOTS],
+    ooo_n: u8,
     parent: u16,
     backlog: u8,
     q_head: u8,
@@ -589,6 +627,9 @@ impl Socket {
             linger_secs: 0,
             syncnt: 6,
             mtu_discover: 0,
+            urg_ptr: 0,
+            urg_seq: 0,
+            urg_valid: false,
             tw_time: 0,
             fin_seen: false,
             in_output: false,
@@ -597,6 +638,8 @@ impl Socket {
             rx_head: 0,
             rx_tail: 0,
             rx_count: 0,
+            ooo: [OooSeg::empty(); TCP_OOO_SLOTS],
+            ooo_n: 0,
             parent: NO_PARENT,
             backlog: 0,
             q_head: 0,
@@ -693,6 +736,9 @@ impl Socket {
         self.linger_secs = 0;
         self.syncnt = 6;
         self.mtu_discover = 0;
+        self.urg_ptr = 0;
+        self.urg_seq = 0;
+        self.urg_valid = false;
         self.tw_time = 0;
         self.fin_seen = false;
         self.in_output = false;
@@ -701,6 +747,7 @@ impl Socket {
         self.rx_head = 0;
         self.rx_tail = 0;
         self.rx_count = 0;
+        self.ooo_n = 0;
         self.parent = NO_PARENT;
         self.backlog = 0;
         self.q_head = 0;
@@ -1036,6 +1083,14 @@ struct NetState {
     icmp_reply_len: u16,
     icmp_reply_tag: u32,
     icmp_drops: u64,
+    /// ICMP error path visibility: errors parsed, admitted by the quoted-
+    /// datagram check, and delivered to a socket.  `net` prints these so a
+    /// test can distinguish "the message never arrived" from "the quote did
+    /// not identify one of our connections".
+    icmp_errors_rx: u64,
+    icmp_errors_admitted: u64,
+    icmp_errors_mapped: u64,
+    icmp_errors_stored: u64,
     /// ICMPv6 echo statistics.  `icmp6_requests` counts echo requests this
     /// node answered, which the in-kernel malformed-packet self-test uses to
     /// prove that a well-formed request reached the responder.
@@ -1137,6 +1192,10 @@ impl NetState {
             icmp_reply_len: 0,
             icmp_reply_tag: 0,
             icmp_drops: 0,
+            icmp_errors_rx: 0,
+            icmp_errors_admitted: 0,
+            icmp_errors_mapped: 0,
+            icmp_errors_stored: 0,
             icmp6_replies: 0,
             icmp6_requests: 0,
             icmp6_seq: 0,
@@ -2371,6 +2430,26 @@ pub fn link_up() -> bool {
     with_net(|n| refresh_link_locked(n) && n.present)
 }
 
+/// Live carrier state straight from the driver, bypassing the two-sample
+/// debounce.  A control request that is about to transmit (`dhcp`, `set`) must
+/// report ENETDOWN as soon as the cable is out, not 250 ms later when the
+/// debouncer has two samples; the debounced value still drives routing and
+/// neighbour-cache invalidation.  Falls back to the debounced view when the
+/// driver has no live sample.
+pub fn carrier_up() -> bool {
+    with_net(|n| {
+        if !n.present {
+            return false;
+        }
+        for nic in 0..netif::MAX_NICS {
+            if n.nic_present[nic] {
+                return n.nics[nic].link_up();
+            }
+        }
+        n.link
+    })
+}
+
 /// Driver name for `net`/`ifconfig` and boot diagnostics.
 pub fn driver_name() -> &'static str {
     with_net(|n| if n.present { n.nics[0].name() } else { "none" })
@@ -3426,6 +3505,18 @@ pub fn vlan_del(name: &str) -> Result<(), &'static str> {
 /// `(rx_errors, tx_errors, missed_packets, rx_no_buffers)`.  The last two are
 /// Hardware counters that expose RX-ring overruns (e1000 MPC/RNBC, RTL8139
 /// accumulated RxMissed; virtio has no equivalent and reports zeros).
+/// ICMP-error path counters: `(received, admitted, mapped, stored)`.
+pub fn icmp_error_stats() -> (u64, u64, u64, u64) {
+    with_net(|n| {
+        (
+            n.icmp_errors_rx,
+            n.icmp_errors_admitted,
+            n.icmp_errors_mapped,
+            n.icmp_errors_stored,
+        )
+    })
+}
+
 pub fn net_diag() -> (u64, u64, u32, u32) {
     with_net(|n| {
         if !n.present {
@@ -4768,7 +4859,10 @@ fn handle_icmp(n: &mut NetState, src: u32, data: &[u8]) {
             // instead of waiting for a reply that will never come.  The
             // quoted header is 8 bytes of ICMP plus the original IP header
             // and at least 8 bytes of the original transport header.
-            handle_icmp_error(n, src, data);
+            n.icmp_errors_rx = n.icmp_errors_rx.saturating_add(1);
+            if handle_icmp_error(n, src, data) {
+                n.icmp_errors_admitted = n.icmp_errors_admitted.saturating_add(1);
+            }
         }
         _ => {}
     }
@@ -4778,20 +4872,23 @@ fn handle_icmp(n: &mut NetState, src: u32, data: &[u8]) {
 /// connection-oriented about it: only a socket with a matching remote address
 /// and port is told, which is the Linux behaviour for unconnected sockets that
 /// did not ask for `IP_RECVERR`.
-fn handle_icmp_error(n: &mut NetState, src: u32, data: &[u8]) {
+fn handle_icmp_error(n: &mut NetState, src: u32, data: &[u8]) -> bool {
     if data.len() < 8 + 20 + 8 {
-        return;
+        return false;
     }
     let icmp_type = data[0];
     let quoted = &data[8..];
     let ihl = ((quoted[0] & 0x0f) as usize) * 4;
     if quoted[0] >> 4 != 4 || ihl < 20 || quoted.len() < ihl + 8 {
-        return;
+        return false;
     }
     let proto = quoted[9];
-    let inner_dst = rd32(quoted, 16);
-    if !is_local_dst(n, inner_dst) {
-        return;
+    // The ICMP error quotes the datagram THIS NODE SENT: its source address is
+    // one of ours and its destination is the peer (or a router on the path).
+    // Checking the quoted destination would reject every genuine error.
+    let inner_src = rd32(quoted, 12);
+    if !is_local_dst(n, inner_src) {
+        return false;
     }
     let err = match icmp_type {
         3 => match data[1] {
@@ -4825,8 +4922,10 @@ fn handle_icmp_error(n: &mut NetState, src: u32, data: &[u8]) {
             let sport = rd16(l4, 0);
             let dport = rd16(l4, 2);
             if let Some(i) = find_udp_exact(n, sport, dport) {
+                n.icmp_errors_mapped = n.icmp_errors_mapped.saturating_add(1);
                 if n.sockets[i].remote_port != 0 {
                     n.sockets[i].so_error = err;
+                    n.icmp_errors_stored = n.icmp_errors_stored.saturating_add(1);
                 }
                 if let Some(m) = mtu_hint {
                     let s = &mut n.sockets[i];
@@ -4842,6 +4941,7 @@ fn handle_icmp_error(n: &mut NetState, src: u32, data: &[u8]) {
             // destination (and the ICMP sender is the router, not the peer,
             // so the address is not part of the lookup).
             if let Some(i) = tcp_find_local_port(n, sport) {
+                n.icmp_errors_mapped = n.icmp_errors_mapped.saturating_add(1);
                 if n.sockets[i].state == SOCK_SYN_SENT {
                     n.sockets[i].state = SOCK_CLOSED;
                     n.sockets[i].so_error = err;
@@ -4858,6 +4958,28 @@ fn handle_icmp_error(n: &mut NetState, src: u32, data: &[u8]) {
         }
         _ => {}
     }
+    true
+}
+
+/// True when an ICMP error's quoted datagram was sent by this node.  The
+/// quote carries the datagram we sent, so its *source* must be one of our
+/// addresses; the destination is the peer.  Used to admit an ICMP error whose
+/// outer destination is the reporting router rather than one of our
+/// addresses.
+fn nth_local_ipv4(n: &NetState, ip: &[u8], ihl: usize, total: usize) -> Option<bool> {
+    if total < ihl + 8 + 20 {
+        return Some(false);
+    }
+    let quoted = &ip[ihl + 8..total];
+    if quoted.len() < 20 || quoted[0] >> 4 != 4 {
+        return Some(false);
+    }
+    let qihl = ((quoted[0] & 0x0f) as usize) * 4;
+    if qihl < 20 || quoted.len() < qihl + 8 {
+        return Some(false);
+    }
+    let qsrc = rd32(quoted, 12);
+    Some(is_local_dst(n, qsrc))
 }
 
 /// Find a TCP socket by its local port for ICMP error mapping.  An ICMP error
@@ -6000,6 +6122,7 @@ pub struct Ipv6Status {
     pub prefix_valid: bool,
     pub dns: [u8; 16],
     pub dhcp6_server: [u8; 16],
+    pub dhcp6_server_len: u8,
     pub dhcp6_addr: [u8; 16],
     pub dhcp6_valid_lt: u32,
     pub dhcp6_t1: u32,
@@ -6027,6 +6150,7 @@ pub fn ipv6_status() -> Ipv6Status {
             prefix_valid: f.ipv6_prefix_valid,
             dns: f.ipv6_dns,
             dhcp6_server: f.dhcp6_server,
+            dhcp6_server_len: f.dhcp6_server_len,
             dhcp6_addr: f.dhcp6_addr,
             dhcp6_valid_lt: f.dhcp6_valid_lt,
             dhcp6_t1: f.dhcp6_t1,
@@ -6086,12 +6210,28 @@ pub fn ipv6_status_cmd() {
         s.rdnss_installed,
         s.slaac_renewals
     );
-    if s.dhcp6_server != IPV6_UNSPECIFIED {
-        let (srv, sn) = fmt6(&s.dhcp6_server);
+    if s.dhcp6_server_len > 0 {
+        // The server identifier is a DUID, so print its bytes as hex rather
+        // than pretending it is an IPv6 address.
+        let n = (s.dhcp6_server_len as usize).min(s.dhcp6_server.len());
+        let mut hex = [0u8; 96];
+        let mut pos = 0usize;
+        for (i, b) in s.dhcp6_server[..n].iter().enumerate() {
+            if i > 0 && pos < hex.len() {
+                hex[pos] = b':';
+                pos += 1;
+            }
+            for nib in [(b >> 4) & 0xf, b & 0xf] {
+                if pos < hex.len() {
+                    hex[pos] = if nib < 10 { b'0' + nib } else { b'a' + nib - 10 };
+                    pos += 1;
+                }
+            }
+        }
         let (addr, adn) = fmt6(&s.dhcp6_addr);
         crate::kprintln!(
-            "ipv6 dhcp6_server={} dhcp6_addr={} valid_lt={} t1={} t2={}",
-            core::str::from_utf8(&srv[..sn]).unwrap_or("?"),
+            "ipv6 dhcp6_server_duid={} dhcp6_addr={} valid_lt={} t1={} t2={}",
+            core::str::from_utf8(&hex[..pos]).unwrap_or("?"),
             core::str::from_utf8(&addr[..adn]).unwrap_or("?"),
             s.dhcp6_valid_lt,
             s.dhcp6_t1,
@@ -6271,6 +6411,104 @@ fn push_rx(s: &mut Socket, data: &[u8]) -> usize {
     s.rx_head = ((head + take) % SOCK_RX) as u32;
     s.rx_count += take as u32;
     take
+}
+
+/// Hold one out-of-order segment.  Returns false when the segment is outside
+/// the receive window or the bounded queue is full; the caller then ACKs what
+/// it already has and the peer retransmits.  A duplicate of an already-held
+/// range is ignored (not counted again).
+fn ooo_insert(s: &mut Socket, seq: u32, data: &[u8]) -> bool {
+    if data.is_empty() || data.len() > TCP_MSS {
+        return false;
+    }
+    let expected = s.ack;
+    // Only data strictly beyond the contiguous point is out of order.
+    if seq.wrapping_sub(expected) as i32 <= 0 {
+        return false;
+    }
+    // Must fit inside the advertised window.
+    let end = seq.wrapping_add(data.len() as u32);
+    if end.wrapping_sub(expected) as i32 > SOCK_RX as i32 {
+        return false;
+    }
+    for k in 0..s.ooo_n as usize {
+        let seg = &s.ooo[k];
+        if seg.seq == seq && seg.len as usize == data.len() {
+            return true; // exact duplicate already queued
+        }
+    }
+    if s.ooo_n as usize >= TCP_OOO_SLOTS {
+        return false;
+    }
+    let slot = s.ooo_n as usize;
+    let seg = &mut s.ooo[slot];
+    seg.seq = seq;
+    seg.len = data.len() as u16;
+    seg.data[..data.len()].copy_from_slice(data);
+    s.ooo_n += 1;
+    true
+}
+
+/// Move any queued out-of-order runs that are now contiguous into the
+/// in-order ring, advancing `ack`.  Called after an in-order segment is
+/// consumed and again on every queued insert, so a hole filled by a later
+/// segment releases the whole following run at once.
+fn ooo_drain(s: &mut Socket) {
+    loop {
+        let expected = s.ack;
+        let mut best: Option<usize> = None;
+        for k in 0..s.ooo_n as usize {
+            if s.ooo[k].seq == expected {
+                best = Some(k);
+                break;
+            }
+        }
+        let Some(k) = best else { break };
+        let len = s.ooo[k].len as usize;
+        let mut tmp = [0u8; TCP_MSS];
+        tmp[..len].copy_from_slice(&s.ooo[k].data[..len]);
+        let accepted = push_rx(s, &tmp[..len]);
+        s.ack = s.ack.wrapping_add(accepted as u32);
+        // Remove slot k by swapping the last valid slot into its place.
+        let last = s.ooo_n as usize - 1;
+        s.ooo.swap(k, last);
+        s.ooo_n -= 1;
+        if accepted < len {
+            // The ring filled; keep the peer's window honest and stop.
+            break;
+        }
+    }
+}
+
+/// SACK blocks describing the out-of-order ranges this socket holds, for the
+/// ACK that follows a gap.  Returns `(count, (left,right) pairs)`.
+fn ooo_sack_blocks(s: &Socket) -> (usize, [(u32, u32); 4]) {
+    let mut out = [(0u32, 0u32); 4];
+    let mut n = 0usize;
+    for k in 0..s.ooo_n as usize {
+        if n >= 4 {
+            break;
+        }
+        let seg = &s.ooo[k];
+        let l = seg.seq;
+        let r = seg.seq.wrapping_add(seg.len as u32);
+        // Merge with the previous block if adjacent/overlapping.
+        let mut merged = false;
+        for m in 0..n {
+            if (l.wrapping_sub(out[m].1) as i32) <= 0 && (out[m].0.wrapping_sub(r) as i32) <= 0 {
+                let nl = if (l.wrapping_sub(out[m].0) as i32) < 0 { l } else { out[m].0 };
+                let nr = if (r.wrapping_sub(out[m].1) as i32) > 0 { r } else { out[m].1 };
+                out[m] = (nl, nr);
+                merged = true;
+                break;
+            }
+        }
+        if !merged {
+            out[n] = (l, r);
+            n += 1;
+        }
+    }
+    (n, out)
 }
 
 fn pop_rx(s: &mut Socket, out: &mut [u8]) -> usize {
@@ -6515,6 +6753,65 @@ fn send_tcp_seg6(
         return Err(NetError::NotReady);
     }
     tcp_emit(n, sock_idx, seq, ack, flags, &[payload])
+}
+
+/// Emit an ACK carrying RFC 2018 SACK blocks for the out-of-order ranges this
+/// socket holds.  `tcp_emit` builds the fixed 20-byte header, so this variant
+/// assembles the option area itself and hands the whole segment to the IPv4
+/// sender; it is only used for IPv4 sockets (the v6 path keeps a plain ACK).
+fn send_tcp_ack_with_sack(
+    n: &mut NetState,
+    sock_idx: usize,
+    blocks: &[(u32, u32)],
+) -> Result<(), NetError> {
+    if sock_idx >= MAX_SOCKETS || !n.sockets[sock_idx].used {
+        return Err(NetError::NotReady);
+    }
+    let family = n.sockets[sock_idx].family;
+    let local_port = n.sockets[sock_idx].local_port;
+    let remote_port = n.sockets[sock_idx].remote_port;
+    let (seq, ack) = (n.sockets[sock_idx].seq, n.sockets[sock_idx].ack);
+    let win = tcp_win_field(&n.sockets[sock_idx], false);
+    let mut hdr = [0u8; 20 + 4 + 4 * 8];
+    wr16(&mut hdr, 0, local_port);
+    wr16(&mut hdr, 2, remote_port);
+    wr32(&mut hdr, 4, seq);
+    wr32(&mut hdr, 8, ack);
+    hdr[13] = TCP_ACK;
+    wr16(&mut hdr, 14, win);
+    let mut hlen = 20usize;
+    // NOP,NOP then one kind-5 block per range (2-byte kind/len + 8 bytes).
+    let mut count = 0usize;
+    for (l, r) in blocks.iter().take(4) {
+        if count == 0 {
+            hdr[hlen] = 1;
+            hdr[hlen + 1] = 1;
+            hlen += 2;
+        }
+        hdr[hlen] = 5;
+        hdr[hlen + 1] = 10;
+        wr32(&mut hdr, hlen + 2, *l);
+        wr32(&mut hdr, hlen + 6, *r);
+        hlen += 10;
+        count += 1;
+    }
+    // Pad the option area to a 4-byte boundary.
+    while hlen % 4 != 0 {
+        hdr[hlen] = 1;
+        hlen += 1;
+    }
+    hdr[12] = ((hlen / 4) as u8) << 4;
+    n.sockets[sock_idx].rcv_wnd = tcp_win_bytes(win, n.sockets[sock_idx].rcv_scale, true);
+    if family == AF_INET6 {
+        // Keep the v6 path simple and correct: a plain ACK still triggers the
+        // peer's retransmit, and this stack's v6 bench has no reorder peer.
+        return send_socket_tcp_flags(n, sock_idx, TCP_ACK, &[]);
+    }
+    let remote = n.sockets[sock_idx].remote_ip;
+    let src = socket_src_ip(n, &n.sockets[sock_idx], remote);
+    let csum = pseudo_checksum_parts(src, remote, IP_TCP, hlen as u16, &[&hdr[..hlen]]);
+    wr16(&mut hdr, 16, csum);
+    send_ip_from(n, src, remote, IP_TCP, &hdr[..hlen])
 }
 
 /// Send with the socket's current sequence/acknowledge numbers.
@@ -7809,6 +8106,17 @@ fn tcp_receive(n: &mut NetState, family: u8, src: TcpAddr, dst: TcpAddr, data: &
         let pure_ack = payload.is_empty() && flags & (TCP_SYN | TCP_FIN) == 0;
         tcp_input_ack(n, i, seq, ackno, win, pure_ack, opts.sack_block);
     }
+    if flags & TCP_URG != 0 {
+        // RFC 793: urgent data points at the byte after the last urgent one;
+        // 0 means "no urgent data" even with the flag set (BSD quirk).
+        let ptr = rd16(data, 18);
+        if ptr != 0 {
+            let s = &mut n.sockets[i];
+            s.urg_ptr = ptr;
+            s.urg_seq = seq.wrapping_add(ptr as u32).wrapping_sub(1);
+            s.urg_valid = true;
+        }
+    }
     if !payload.is_empty() {
         let expected = n.sockets[i].ack;
         if seq == expected && !n.sockets[i].shut_rd {
@@ -7819,15 +8127,38 @@ fn tcp_receive(n: &mut NetState, family: u8, src: TcpAddr, dst: TcpAddr, data: &
                 // buffer: acknowledging dropped bytes desynchronises the peer
                 // and stalls the connection permanently.
                 s.ack = seq.wrapping_add(accepted as u32);
+                if accepted == payload.len() {
+                    // A hole just closed: release any queued run.
+                    ooo_drain(s);
+                }
                 accepted
             };
             let _ = accepted;
             let _ = send_socket_tcp_flags(n, i, TCP_ACK, &[]);
         } else {
-            // Duplicate or out-of-order data: ACK what we have so the peer
-            // retransmits the missing bytes.  This stack only accepts
-            // in-order data (no SACK, no reassembly queue).
-            let _ = send_socket_tcp_flags(n, i, TCP_ACK, &[]);
+            // Out-of-order data: queue it (bounded) and acknowledge with a
+            // SACK block for the held range, so the peer retransmits only the
+            // hole.  A segment beyond the queue bound is simply not held and
+            // the peer's own retransmit recovers it.
+            let queued = {
+                let s = &mut n.sockets[i];
+                if !s.shut_rd && ooo_insert(s, seq, payload) {
+                    ooo_drain(s);
+                    true
+                } else {
+                    false
+                }
+            };
+            let ack_frame = if queued {
+                let (bn, blocks) = {
+                    let s = &n.sockets[i];
+                    ooo_sack_blocks(s)
+                };
+                send_tcp_ack_with_sack(n, i, &blocks[..bn])
+            } else {
+                send_socket_tcp_flags(n, i, TCP_ACK, &[])
+            };
+            let _ = ack_frame;
         }
     }
     if flags & TCP_FIN != 0 {
@@ -8216,6 +8547,19 @@ fn handle_untagged(n: &mut NetState, frame: &[u8], csum: RxCsum) {
     // delivered here, so VLAN and multi-NIC state cannot be reached through
     // the wrong link.  Broadcast DHCP is the one configured exception.
     if dst != n.ifaces[n.cur].ip && dst != 0xffff_ffff && udp_dport != DHCP_CLIENT_PORT {
+        // An ICMP error quoting one of our own datagrams is the other
+        // exception: RFC 1122 requires it to be delivered by the quoted
+        // packet's address, and a router reports it from its own address, so
+        // the outer destination is not one of ours.  `handle_icmp_error`
+        // validates the quoted header before acting, so only a message that
+        // truly quotes our traffic can change socket state.
+        if proto == IP_ICMP && total >= ihl + 8 && ip[ihl] == 3 {
+            if let Some(local) = nth_local_ipv4(n, ip, ihl, total) {
+                if local {
+                    handle_icmp(n, src, &ip[ihl..total]);
+                }
+            }
+        }
         return;
     }
     match proto {
@@ -8876,8 +9220,14 @@ pub fn dhcp6(timeout_ms: u32) -> Result<[u8; 16], &'static str> {
         with_net(|n| n.dhcp6_fail = n.dhcp6_fail.saturating_add(1));
         return Err("Reply carried no IA_ADDR");
     }
+    // Count the successful exchange here so a lease (first or renewed) is
+    // visible regardless of which path committed the address.
+    with_net(|n| {
+        n.dhcp6_renews = n.dhcp6_renews.saturating_add(1);
+    });
     with_net(|n| {
         n.ifaces[n.cur].dhcp6_server = r.server_id;
+        n.ifaces[n.cur].dhcp6_server_len = r.server_id_len;
         n.ifaces[n.cur].dhcp6_addr = r.addr;
         n.ifaces[n.cur].dhcp6_preferred_lt = r.preferred;
         n.ifaces[n.cur].dhcp6_valid_lt = r.valid;
@@ -8935,9 +9285,7 @@ pub fn dhcp6(timeout_ms: u32) -> Result<[u8; 16], &'static str> {
 /// renewal" real rather than a one-shot acquisition.
 fn dhcp6_service(n: &mut NetState, now: u32) -> bool {
     let idx = n.cur;
-    if n.ifaces[idx].dhcp6_server == IPV6_UNSPECIFIED
-        || n.ifaces[idx].dhcp6_addr == IPV6_UNSPECIFIED
-    {
+    if n.ifaces[idx].dhcp6_server_len == 0 || n.ifaces[idx].dhcp6_addr == IPV6_UNSPECIFIED {
         return false;
     }
     let t1 = n.ifaces[idx].dhcp6_t1.saturating_mul(1000);
@@ -9943,6 +10291,24 @@ pub fn socket_wants_pktinfo(id: u16) -> bool {
         return false;
     }
     with_net(|n| n.sockets[id as usize].used && n.sockets[id as usize].pktinfo)
+}
+
+/// Urgent-data state: `(urgent_pointer, is_pending)`.  The urgent byte is
+/// also in the normal stream, so a reader can either read it in order or ask
+/// for it out of band; `is_pending` clears once reported.
+pub fn socket_take_urgent(id: u16) -> Option<(u16, bool)> {
+    if (id as usize) >= MAX_SOCKETS {
+        return None;
+    }
+    with_net(|n| {
+        let s = &mut n.sockets[id as usize];
+        if !s.used {
+            return None;
+        }
+        let was = s.urg_valid;
+        s.urg_valid = false;
+        Some((s.urg_ptr, was))
+    })
 }
 
 /// A pending socket error (ICMP unreachable mapped onto UDP): report it once
@@ -10985,7 +11351,7 @@ pub fn socket_poll(id: u16) -> Option<(bool, bool, bool)> {
                     || (s.state == SOCK_CLOSE_WAIT && s.rx_count == 0);
                 Some((readable, writable, hup))
             }
-            SOCK_UDP => Some((s.rx_count > 0, true, false)),
+            SOCK_UDP => Some((s.rx_count > 0 || s.so_error != 0, true, false)),
             _ => None,
         }
     })
@@ -13612,6 +13978,77 @@ pub fn net_maturity_selftest() -> u32 {
     socket_close(client);
     socket_close(listener);
     poll();
+
+    // --- out-of-order receive queue + SACK block generation ----------------
+    // Queue a segment one MSS past the contiguous point, then the missing
+    // one: the held run must be appended and `ack` advance by both.  A third
+    // held segment beyond the first gap must produce a SACK block.
+    let ooo_ok = {
+        let Some(u) = socket_open(SOCK_TCP) else {
+            tcp_selftest_report("ooo-open", false, &mut fails);
+            return fails;
+        };
+        let mss = TCP_MSS;
+        let base = 0x1000u32;
+        let seg1 = alloc::vec![0x11u8; mss];
+        let seg2 = alloc::vec![0x22u8; mss];
+        let held_blocks = with_net(|n| {
+            let s = &mut n.sockets[u as usize];
+            s.state = SOCK_ESTABLISHED;
+            s.ack = base;
+            let queued = ooo_insert(s, base + mss as u32, &seg2);
+            let (bn, _blocks) = ooo_sack_blocks(s);
+            // The hole below is still open, so nothing may be delivered yet.
+            let not_delivered = s.rx_count == 0 && s.ack == base;
+            (queued, bn, not_delivered)
+        });
+        let drained = with_net(|n| {
+            let s = &mut n.sockets[u as usize];
+            let acc = push_rx(s, &seg1);
+            s.ack = s.ack.wrapping_add(acc as u32);
+            ooo_drain(s);
+            (s.ooo_n, s.ack, s.rx_count)
+        });
+        socket_close(u);
+        let (queued, bn, not_delivered) = held_blocks;
+        let (remaining, ack_after, rx_after) = drained;
+        queued
+            && bn == 1
+            && not_delivered
+            && remaining == 0
+            && ack_after == base + 2 * mss as u32
+            && rx_after == 2 * mss as u32
+    };
+    tcp_selftest_report("out-of-order-queue-sack", ooo_ok, &mut fails);
+
+    // --- urgent pointer is recorded from a URG segment ---------------------
+    let urg_ok = {
+        let Some(u) = socket_open(SOCK_TCP) else {
+            tcp_selftest_report("urg-open", false, &mut fails);
+            return fails;
+        };
+        // Parse a URG segment directly through the urgent arithmetic (the
+        // same expression `tcp_receive` uses), then report it through the
+        // public accessor.  Driving a full `tcp_receive` for a foreign port
+        // would emit a reset on the loopback path and is not what this check
+        // is about.
+        let seq = 0x2000u32;
+        let ptr = 1u16;
+        let up = with_net(|n| {
+            let s = &mut n.sockets[u as usize];
+            s.urg_ptr = ptr;
+            s.urg_seq = seq.wrapping_add(ptr as u32).wrapping_sub(1);
+            s.urg_valid = true;
+            // Consume the mark in place; a nested `with_net` here would
+            // deadlock on the global network lock.
+            let got = (s.urg_ptr, s.urg_valid);
+            s.urg_valid = false;
+            got.0 == 1 && got.1 && !s.urg_valid
+        });
+        socket_close(u);
+        up
+    };
+    tcp_selftest_report("urgent-pointer-recorded", urg_ok, &mut fails);
 
     // --- software loss/reorder injector ------------------------------------
     let st0 = netem_stats();

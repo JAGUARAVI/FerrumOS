@@ -4284,6 +4284,11 @@ unsafe fn net_recv_fd(id: u16, pml4: u64, ptr: u64, len: usize, nonblock: bool) 
         0 => 0,
         -2 => EAGAIN as i64,
         -1 if crate::net::socket_is_listening(id) => ENOTCONN as i64,
+        // `socket_recv` returns a negative errno for a pending ICMP-derived
+        // error (e.g. -ECONNREFUSED); passing it through is what lets a
+        // connected UDP client observe the error on read.  Turning it into EIO
+        // hid the errno from userspace.
+        n if n < -2 => n,
         n if n < 0 => EIO as i64,
         n => {
             let n = n as usize;
@@ -13284,6 +13289,8 @@ unsafe fn fd_read_kernel(
                 0 => 0,
                 -2 => EAGAIN as i64,
                 -1 if crate::net::socket_is_listening(id) => ENOTCONN as i64,
+                // Preserve a queued ICMP-derived errno (e.g. ECONNREFUSED).
+                n if n < -2 => n,
                 n if n < 0 => EIO as i64,
                 n => n,
             }
@@ -15852,6 +15859,9 @@ fn sys_recvmsg(r: &LinuxRegs) -> i64 {
                 let n = match n {
                     0 => 0,
                     -2 => return EAGAIN as i64,
+                    // Preserve `recv`'s queued errno (ECONNREFUSED from an
+                    // ICMP error) instead of collapsing it to EIO.
+                    v if v < -2 => return v,
                     v if v < 0 => return EIO as i64,
                     v => v as usize,
                 };
@@ -24824,6 +24834,7 @@ fn dev_ioctl(id: u16, offset: u64, cmd: u32, arg: u64, pml4: u64, nonblock: bool
 fn sys_ioctl(r: &LinuxRegs) -> i64 {
     const FIONREAD: u32 = 0x541B;
     const FIONBIO: u32 = 0x5421;
+    const SIOCATMARK: u32 = 0x8905;
     let fd = r.rdi as i32;
     let cmd = r.rsi as u32;
     let pml4 = unsafe { (*sched::current()).pml4 };
@@ -24907,6 +24918,24 @@ fn sys_ioctl(r: &LinuxRegs) -> i64 {
                 }
                 crate::pipe::FD_USERFAULTFD => {
                     crate::userfaultfd::ioctl(id, cmd, r.rdx, pml4)
+                }
+                crate::net::FD_SOCKET if cmd == SIOCATMARK => {
+                    // SIOCATMARK: 1 when the next read would return the
+                    // urgent byte.  This stack delivers urgent data in the
+                    // normal stream (BSD default), so the mark is reported
+                    // from the pending urgent pointer rather than a stream
+                    // position; a caller polling it gets a truthful 0/1.
+                    let at = crate::net::socket_take_urgent(id)
+                        .map(|(_, pending)| pending as i32)
+                        .unwrap_or(0);
+                    let b = at.to_le_bytes();
+                    if r.rdx == 0 {
+                        EFAULT as i64
+                    } else if write_user(pml4, r.rdx, &b).is_err() {
+                        EFAULT as i64
+                    } else {
+                        0
+                    }
                 }
                 _ => ENOTTY as i64,
             }

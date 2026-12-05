@@ -61,6 +61,12 @@ pub struct Console {
     legacy: bool,
     // Benchmark-only switch: do not mirror to COM1 or the dmesg ring.
     quiet: bool,
+    /// True while the current line has non-prompt output on it.  The shell's
+    /// prompt is printed without a trailing newline, so an asynchronous kernel
+    /// message (`netd` link change, a driver notice) would otherwise appear on
+    /// the same line as the prompt and break line-oriented serial harnesses.
+    /// Cleared by a newline and by a carriage return to column 0.
+    line_dirty: bool,
     /// This console renders into a DRM dumb buffer instead of firmware VGA.
     /// `fb` then points at the resource's attached backing pages, so every
     /// glyph store is already in the memory the device reads; the scanout
@@ -158,6 +164,7 @@ impl Console {
             scroll_pending: 0,
             legacy: false,
             quiet: false,
+            line_dirty: false,
             drm_text: false,
             drm_dirty_rows: 0,
             drm_lo: 0,
@@ -847,9 +854,13 @@ impl Console {
                 0x1b => {
                     self.state = State::Escape;
                 }
-                b'\n' => self.newline(),
+                b'\n' => {
+                    self.newline();
+                    self.line_dirty = false;
+                }
                 b'\r' => {
                     self.x = 0;
+                    self.line_dirty = false;
                     self.vga_cursor();
                 }
                 b'\t' => {
@@ -870,6 +881,7 @@ impl Console {
                     self.vga_cursor();
                 }
                 0x20..=0x7e => {
+                    self.line_dirty = true;
                     self.draw_cell(b, self.x, self.y, self.fg, self.bg);
                     self.x += 1;
                     if self.x >= self.cols {
@@ -1265,6 +1277,29 @@ pub fn _print(args: fmt::Arguments) {
     unsafe { cpu::restore_flags(flags) };
 }
 
+/// Begin a kernel message on a fresh line.
+///
+/// The interactive shell prints its prompt without a trailing newline.  An
+/// asynchronous `kprintln!` (the `netd` link-change notice, a driver message)
+/// must not append to that prompt: the serial harness reads a prompt as a
+/// complete line, and a line such as `ferrum:/#   net: link down ...` is not a
+/// prompt at all.  If the console cursor is mid-line this writes one newline
+/// first, so the message starts at column 0; on a clean line it is a no-op.
+pub fn ensure_line_start() {
+    if !ready() {
+        return;
+    }
+    let _g = CONSOLE_LOCK.lock();
+    unsafe {
+        let c = &mut *core::ptr::addr_of_mut!(CONSOLE);
+        if c.line_dirty {
+            c.write_byte(b'\n');
+            c.line_dirty = false;
+        }
+        c.flush();
+    }
+}
+
 pub fn write_str(s: &str) {
     if !ready() {
         crate::serial::write_str(s);
@@ -1385,6 +1420,11 @@ macro_rules! kprint {
 macro_rules! kprintln {
     () => { $crate::console::write_str("\n") };
     ($($arg:tt)*) => {{
+        // Kernel messages are line-oriented: never append one to a partially
+        // written line (in particular the shell prompt, which has no trailing
+        // newline).  Doing so would produce `ferrum:/#   net: link down ...`,
+        // which is not a prompt and breaks line-oriented serial harnesses.
+        $crate::console::ensure_line_start();
         $crate::console::_print(format_args!($($arg)*));
         $crate::console::write_str("\n");
     }};

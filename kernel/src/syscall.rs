@@ -5600,7 +5600,9 @@ unsafe fn sys_netctl(req_ptr: u64, resp_ptr: u64) -> i64 {
     } else if op == NETCTL_OP_DHCP {
         if !crate::net::present() {
             err = ENODEV;
-        } else if !crate::net::link_up() {
+        } else if !crate::net::carrier_up() {
+            // Live carrier, not the debounced view: a DHCP request on a
+            // just-unplugged link must fail ENETDOWN immediately.
             err = ENETDOWN;
         } else {
             let timeout = if req.timeout_ms == 0 {

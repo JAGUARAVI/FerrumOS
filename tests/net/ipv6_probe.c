@@ -6,7 +6,7 @@
  *   - TCP listen/accept/connect/send/recv/getpeername across fork
  *   - UDP bind/sendto/recvfrom with source address and port
  *   - honest failures: non-local bind is EADDRNOTAVAIL, non-local connect and
- *     IPv4-mapped connect are ENETUNREACH (no NDP/dual-stack yet)
+ *     a v4-mapped destination is attempted as IPv4 when IPV6_V6ONLY=0
  *
  * Every check prints one IPV6-PROBE-OK or IPV6-PROBE-FAIL line.  The final
  * line is IPV6-GUEST-OK failures=0 or IPV6-GUEST-FAIL failures=N.
@@ -119,18 +119,25 @@ static int test_tcp(void) {
     check(getsockopt(s, SOL_SOCKET, SO_TYPE, &type, &tl) == 0 &&
               type == SOCK_STREAM,
           "tcp6-so-type-stream");
+    /* Linux defaults IPV6_V6ONLY to 0 and allows both values.  This stack now
+     * implements v4-mapped destinations when it is clear, so the default and
+     * both setsockopt outcomes must match Linux rather than the old
+     * v6-only-only stub. */
     errno = 0;
     check(getsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, &vl) == 0 &&
-              v6only == 1,
-          "tcp6-ipv6-v6only-is-1");
+              v6only == 0,
+          "tcp6-ipv6-v6only-default-0");
     int one = 1, zero = 0;
     errno = 0;
     check(setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof(one)) == 0,
           "tcp6-set-v6only-1");
     errno = 0;
-    check(setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof(zero)) != 0 &&
-              errno == EOPNOTSUPP,
-          "tcp6-set-v6only-0-eopnotsupp");
+    check(setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof(zero)) == 0,
+          "tcp6-set-v6only-0");
+    errno = 0;
+    check(getsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, &vl) == 0 &&
+              v6only == 0,
+          "tcp6-v6only-reads-back-0");
 
     struct sockaddr_in6 sa;
     fill_addr(&sa, "::1", TCP_PORT);
@@ -318,13 +325,15 @@ static int test_failures(void) {
         close(s);
     }
 
-    /* IPv4-mapped destinations are not implemented in this stack. */
+    /* A v4-mapped destination is accepted with IPV6_V6ONLY=0 (the default):
+     * the connection is attempted as real IPv4, so a loopback port with no
+     * listener is ECONNREFUSED rather than the old blanket ENETUNREACH. */
     s = socket(AF_INET6, SOCK_STREAM, 0);
     fill_addr(&sa, "::ffff:127.0.0.1", 9300);
     errno = 0;
     check(s >= 0 && connect(s, (struct sockaddr *)&sa, sizeof(sa)) != 0 &&
-              errno == ENETUNREACH,
-          "connect-mapped-enetunreach");
+              errno == ECONNREFUSED,
+          "connect-mapped-v4-loopback-refused");
     if (s >= 0) {
         close(s);
     }

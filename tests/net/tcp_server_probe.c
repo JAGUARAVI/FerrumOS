@@ -429,8 +429,9 @@ static int loopback_test(void) {
     check(ugr != 0 && errno == ENOPROTOOPT, "unsupported-getsockopt-enoprotoopt");
     close(uo);
 
-    /* SO_REUSEPORT is accepted as an option but duplicate binds are still
-     * EADDRINUSE: this stack does not load-balance two listeners. */
+    /* SO_REUSEPORT: Linux lets a second socket join the same port group, so
+     * the second bind must succeed.  A plain bind without REUSEPORT is still
+     * EADDRINUSE (checked further down). */
     int rp1 = socket(AF_INET, SOCK_STREAM, 0);
     int rp2 = socket(AF_INET, SOCK_STREAM, 0);
     memset(&sa, 0, sizeof(sa));
@@ -445,7 +446,7 @@ static int loopback_test(void) {
           "reuseport-bind-first");
     errno = 0;
     br = bind(rp2, (struct sockaddr *)&sa, sizeof(sa));
-    check(br != 0 && errno == EADDRINUSE, "reuseport-no-load-balance-eaddrinuse");
+    check(br == 0, "reuseport-second-bind");
     close(rp1);
     close(rp2);
 

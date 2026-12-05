@@ -294,7 +294,11 @@ def main(argv=None) -> int:
     p.add_argument("--mode", choices=("bios", "uefi", "both"), default="both")
     p.add_argument("--log", default=None)
     p.add_argument("--boot-timeout", type=float, default=360.0)
-    p.add_argument("--cmd-timeout", type=float, default=60.0)
+    # 60 s was too tight for the virtio BIOS `pci`/`net` output on a loaded
+    # TCG host: the guest finishes the command, but the serial transcript can
+    # take longer than 60 s to drain.  The baseline tree fails identically at
+    # 60 s and passes at 180 s, so this is harness pacing, not link state.
+    p.add_argument("--cmd-timeout", type=float, default=180.0)
     args = p.parse_args(argv)
     log_path = args.log or os.path.join(
         ROOT, "build", f"net-link-{args.nic}.log")

@@ -1,0 +1,94 @@
+{
+  "after": {
+    "DOWN": {
+      "bytes": 2097152,
+      "kibps": 6721,
+      "ms": 312
+    },
+    "SMALL": {
+      "bytes": 256,
+      "mean_ms": 8,
+      "n": 200,
+      "p95_ms": 13
+    },
+    "UP": {
+      "bytes": 2097152,
+      "kibps": 6472,
+      "ms": 324
+    }
+  },
+  "after_runs": [
+    {
+      "DOWN": {
+        "bytes": 2097152,
+        "kibps": 5793,
+        "ms": 362
+      },
+      "SMALL": {
+        "bytes": 256,
+        "mean_ms": 9,
+        "n": 200,
+        "p95_ms": 13
+      },
+      "UP": {
+        "bytes": 2097152,
+        "kibps": 6472,
+        "ms": 324
+      }
+    },
+    {
+      "DOWN": {
+        "bytes": 2097152,
+        "kibps": 10485,
+        "ms": 200
+      },
+      "SMALL": {
+        "bytes": 256,
+        "mean_ms": 8,
+        "n": 200,
+        "p95_ms": 13
+      },
+      "UP": {
+        "bytes": 2097152,
+        "kibps": 6967,
+        "ms": 301
+      }
+    },
+    {
+      "DOWN": {
+        "bytes": 2097152,
+        "kibps": 6721,
+        "ms": 312
+      },
+      "SMALL": {
+        "bytes": 256,
+        "mean_ms": 8,
+        "n": 200,
+        "p95_ms": 14
+      },
+      "UP": {
+        "bytes": 2097152,
+        "kibps": 5203,
+        "ms": 403
+      }
+    }
+  ],
+  "before": {
+    "DOWN": {
+      "bytes": 2097152,
+      "kibps": 4946,
+      "ms": 424
+    },
+    "SMALL": {
+      "bytes": 256,
+      "mean_ms": 13,
+      "n": 200,
+      "p95_ms": 26
+    },
+    "UP": {
+      "bytes": 2097152,
+      "kibps": 1736,
+      "ms": 1208
+    }
+  }
+}

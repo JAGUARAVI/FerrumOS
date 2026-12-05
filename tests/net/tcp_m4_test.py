@@ -451,7 +451,7 @@ def main() -> int:
                 failures.append("self-test did not enter TIME_WAIT")
 
             # --- sockstat reports the hold with scales and age ------------------
-            out = ser.send("sockstat", 60)
+            out = ser.send("sockstat", 180)
             text = strip(out)
             transcript += text
             m = re.search(r"SOCKSTAT tcp=(\d+) listen=(\d+) established=(\d+) time_wait=(\d+)", text)
@@ -618,9 +618,12 @@ def main() -> int:
                 )
 
         # --- the 2MSL hold expires ------------------------------------------
-        out = ser.send(f"sleep {args.tw_wait_ms}", 240)
+        # `sleep` prints nothing, so give the wait itself plus serial drain a
+        # generous bound: a loaded TCG host can take longer than the nominal
+        # sleep to deliver the next prompt.
+        out = ser.send(f"sleep {args.tw_wait_ms}", args.tw_wait_ms // 1000 + 300)
         transcript += strip(out)
-        out = ser.send("sockstat", 60)
+        out = ser.send("sockstat", 180)
         text = strip(out)
         transcript += text
         m = re.search(r"SOCKSTAT tcp=(\d+) listen=(\d+) established=(\d+) time_wait=(\d+)", text)

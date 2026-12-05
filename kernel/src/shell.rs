@@ -69,6 +69,7 @@ pub extern "C" fn run() -> ! {
         // Bounded poll of a queued down->up transition; DHCP itself only runs
         // after the service is armed and only in this schedulable context.
         crate::net::service_link_events();
+        crate::console::ensure_line_start();
         crate::kprint!("{}", PROMPT);
         let n = read_line(&mut line);
         if n == 0 {
@@ -168,6 +169,8 @@ fn read_line(buf: &mut [u8; MAX_LINE]) -> usize {
 
 fn redraw(buf: &[u8], len: usize) {
     crate::kprint!("\r\x1b[K{}", PROMPT);
+    // The CR above clears the console's `line_dirty` flag; nothing else is
+    // needed for the redraw path.
     if let Ok(s) = core::str::from_utf8(&buf[..len]) {
         crate::kprint!("{}", s);
     }
@@ -795,14 +798,9 @@ fn execute(text: &str) {
             }
         }
         "dhcp6" => match crate::net::dhcp6(3000) {
-            Ok(srv) => {
-                let mut buf = [0u8; 64];
-                let len = crate::net::ipv6_to_string(&srv, &mut buf);
-                crate::kprintln!(
-                    "dhcp6: lease from {} ok",
-                    core::str::from_utf8(&buf[..len]).unwrap_or("?")
-                );
-            }
+            // The return value is the server's opaque DUID, not an address;
+            // `ipv6status` prints it in hex together with the lease.
+            Ok(_duid) => crate::kprintln!("dhcp6: lease acquired (see ipv6status)"),
             Err(e) => crate::kprintln!("dhcp6: {}", e),
         },
         "ipv6status" => crate::net::ipv6_status_cmd(),
@@ -2789,6 +2787,14 @@ fn net_info() {
         tx_errors,
         missed,
         nobuf
+    );
+    let (ier, iea, iem, ies) = crate::net::icmp_error_stats();
+    crate::kprintln!(
+        "  icmp-errors rx={} admitted={} mapped={} stored={}",
+        ier,
+        iea,
+        iem,
+        ies
     );
     let (off, off_on, rx_hw) = crate::net::offload_info();
     crate::kprintln!(

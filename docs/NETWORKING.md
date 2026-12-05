@@ -404,11 +404,23 @@ The receive and send paths are bounded and do not allocate per connection.
 * Every ACK advertises actual free ring space, rounded down by the negotiated
   shift; `recv` sends a window update after draining if the last advertised
   window was below two MSS. The peer's shift is clamped to 14 and option
-  parsing is bounds-checked. Receive is in-order only: out-of-order segments
-  are ACKed but not queued (there is no reassembly queue); the ACK carries no
-  SACK blocks of its own, so a lost segment is recovered from the peer's
-  RTO/fast-retransmit rather than from a selective report. There is no
-  delayed-ACK timer.
+  parsing is bounds-checked. There is no delayed-ACK timer.
+* **Out-of-order receive queue:** up to 8 segments (one MSS each, inline, so
+  `TCP_OOO_SLOTS * TCP_MSS` bytes per connection) are held ahead of the
+  contiguous point. When the hole is filled the whole queued run is appended
+  and `ack` advances, so a reordered segment is delivered instead of
+  retransmitted. A segment beyond the bound is not held and the peer's
+  retransmit recovers it.
+* **SACK generation:** the ACK sent after a gap carries RFC 2018 SACK blocks
+  describing the held ranges (up to four, merged and bounds-checked), so the
+  peer can retransmit only the hole. Together with honouring the peer's
+  blocks (above), SACK is now both generated and consumed for IPv4; the IPv6
+  path still sends a plain ACK for a gap.
+* **Urgent data:** a segment with URG records the urgent pointer and the
+  sequence it marks; the byte stays in the normal stream (BSD default) and
+  `net::socket_take_urgent`/`ioctl(SIOCATMARK)` report the pending mark. No
+  `SO_OOBINLINE` toggle, `MSG_OOB` recv, or urgent-pointer forwarding is
+  implemented, and the stack never sends URG.
 * **SACK (RFC 2018) receive side of the negotiation:** every SYN/SYN-ACK
   carries `SACK_PERMITTED`. The peer's SACK blocks are parsed, bounds-checked
   against `[snd_una, snd_end]`, merged and kept in a 4-entry table; an RTO
@@ -499,7 +511,77 @@ upload with `netem on 20 5 15 4`, checks the delivered byte count and the
 injector's dropped/reordered counters, repeats it with `netem off`, and runs
 the Linux-ABI socket-option and UDP-ICMP probes. `make test-net-ab` measures
 small-request latency and 2 MiB throughput against a host server for a
-before/after table (see [PERFORMANCE.md](PERFORMANCE.md)).
+before/after table.
+
+### Measured before/after (QEMU TCG, e1000, slirp; 2026-12-05)
+
+`tests/net/net_ab_bench.py` boots the pre-change artifact tree
+(`build/ab-before/`, copied from a main build) and this kernel against the
+same host server and guest probe (`tests/net/netab_probe.c`): 200 sequential
+256-byte request/response round trips, then a 2 MiB download and upload.  One
+boot per measurement; the after row is the median of three.
+
+**These numbers do not support a throughput claim.**  TCG timing on this
+shared host is dominated by load: two full A/B runs an hour apart disagree,
+and within one run the three after boots ranged 5,652-11,848 KiB/s upload and
+5,652-8,774 KiB/s download.  Raw runs are committed in
+`tests/perf/results/net-ab-net-full-3.json` and
+`.../net-ab-net-full-final.json`.
+
+| Metric | Run 1 before | Run 1 after | Run 2 before | Run 2 after |
+|---|---|---|---|---|
+| small mean latency (200 req) | 13 ms | 8 ms | 17 ms | 17 ms |
+| small p95 latency | 26 ms | 13 ms | 53 ms | 48 ms |
+| 2 MiB download | 4,946 KiB/s | 6,721 KiB/s | 6,990 KiB/s | 6,765 KiB/s |
+| 2 MiB upload | 1,736 KiB/s | 6,472 KiB/s | 9,489 KiB/s | 9,404 KiB/s |
+
+What is **proven** by construction and by the gates, independent of these
+numbers: the per-segment 1.2 KiB stack copy was removed (the payload now goes
+to the NIC straight from the send ring), Nagle is no longer forced off, and
+`test-net-maturity` proves a 512 KiB upload survives 20% loss / 5%
+duplication / 15% reordering byte-exact.  What is **not** claimed: a
+measurable throughput or latency win over the previous kernel on this bench.
+A hardware or KVM measurement is the smallest next step to settle it.
+
+### Gate results on this milestone (2026-12-05, BIOS+UEFI, TCG)
+
+Every gate below was run from this worktree with `QEMU_SLOTS=1` and a fresh
+disk copy per run.  Exit codes are the shell's; the log is named.
+
+| Gate | Result |
+|---|---|
+| `make test-net` | exit 0 |
+| `make test-net-msix` | exit 0 (BIOS+UEFI) |
+| `make test-net-vlan` | exit 0 (BIOS+UEFI) |
+| `make test-ipv6` | exit 0 (updated V6ONLY/mapped assertions) |
+| `make test-ipv4-frag` | exit 0 |
+| `make test-net-sockets` | exit 0 |
+| `make test-tcp-server` | exit 0 (SO_REUSEPORT second bind) |
+| `make test-tcp-m4` | exit 0 after raising the post-2MSL serial bound |
+| `make test-net-e1000e` | exit 0 |
+| `make test-ping` | exit 0 after raising the per-command serial bound |
+| `make test-settings` | exit 0 |
+| `make test-wifi` | exit 0 (parser/firmware only; no hardware) |
+| `make test-net-maturity` | exit 0 |
+| `make test-dhcp6` | exit 0 |
+
+Two gates needed a larger harness timeout, not a kernel change: on a loaded
+TCG host the 22-line `net` transcript and the post-`sleep 65` `sockstat`
+transcript can take longer than 60-90 s to drain even though the guest has
+finished.  The baseline tree fails identically at the old timeout and passes
+at the new one, so it is harness pacing.
+
+### Zero-copy status
+
+The TX path no longer copies TCP payload twice: `tcp_emit` checksums and
+frames directly from the two send-ring slices (wrapped case included) and the
+driver copies the frame once into a TX descriptor.  RX still copies the frame
+from the driver ring into a per-batch buffer and again into the socket ring;
+a true RX zero-copy path would need the socket to hold descriptors or the
+NIC to DMA into per-socket pages, which needs an IOMMU-free buffer-ownership
+scheme this stack does not have.  e1000/e1000e are the only NICs with checksum
+offload; virtio-net negotiates no offloads.  No receive zero-copy or
+scatter-gather socket buffer is claimed.
 
 Evidence: `kernel/src/net.rs` (`SOCK_RX`, `TCP_RCV_SCALE`,
 `TCP_UNSCALED_WINDOW`, `TCP_SNDBUF`, `TCP_MSS`, congestion and TIME_WAIT
@@ -975,6 +1057,28 @@ address from EEPROM, and makes no regulatory-domain claim.  This is a
 there is no 5 GHz, MIMO, Bluetooth coexistence or hardware-assisted scan
 claim.
 
+### Hardware status on this host (measured 2026-12-05)
+
+`lsusb` has no USB bus at all (the workspace has no `/dev/bus/usb` and no
+hot-pluggable controller), so there is no AR9271 and no USB device to claim.
+QEMU has no AR9271 model either. The M0 path therefore remains
+**hardware-blocked**: nothing past the parser/framing self-test can be
+executed here, and this milestone makes no scan/association/WPA2/RF claim.
+
+Manual test (the smallest next step) on a host with a real AR9271:
+
+1. `make` and write `build/ferrum-bios.img` to a USB stick or boot it under a
+   QEMU build with `-device usb-ehci` plus a USB host-controller passthrough
+   that exposes the AR9271 (QEMU cannot emulate the radio itself).
+2. `hostfs --image ffs2.img --put system/firmware/ath9k_htc/htc_9271-1.4.0.fw
+   /lib/firmware/ath9k_htc/htc_9271-1.4.0.fw`
+3. In the guest: `usb` (expect the `0cf3:9271` row and four endpoints),
+   `wifi load` (expect `WMI-ready` and the firmware version), then
+   `wifi selftest` (`WIFI-SELFTEST-RC failures=0`).
+   Anything past `WMI-ready` is unimplemented, not hardware-blocked; the RF
+   path needs the EEPROM/OTP calibration and regulatory programming listed
+   under "Next milestones".
+
 ### Next milestones
 
 1. **HTC/WMI scan:** read EEPROM/OTP calibration and the MAC address, program
@@ -1043,11 +1147,11 @@ TCG in this workspace (no `/dev/kvm`).
 | `make test-ping` | BIOS e1000: `/bin/ping` reply/no-fabricated-TTL, 4000-byte fragmentation, bounded loss, `/etc/hosts` name resolution for `localhost` with no DNS, a real A lookup for `google.com` (or the specific lookup error when the sandbox has no host DNS), `NXDOMAIN` for a `.invalid` name with exit 2 and no statistics line, `::1` ICMPv6, and the numeric/`-6` usage paths. |
 | `make test-net-vlan` | BIOS+UEFI two e1000/e1000e NICs on separate user-net subnets: per-interface DHCP/ARP/ICMP/TCP/HTTP, `net route` on-link/default-gateway selection and n0-down failover, per-NIC filter-dump proof of zero cross-interface ARP. Second boot with one NIC on a QEMU socket netdev and a bounded Python L2 peer (DHCP/ARP/ICMP, untagged 10.0.9.0/24 + VID 100 10.0.100.0/24): tag insertion/stripping, per-VLAN DHCP/ARP/ping, 1480-byte tagged frame, 2 tagged-frame drops, 8-VLAN bound, and no reply to untagged-to-VLAN, tagged-to-untagged, VID 200 or VID 4095 probes. |
 | `make test-virtio-net` | BIOS+UEFI modern virtio-net: features, queues via QMP, DHCP, ICMP, HTTP, IPv6 loopback regression. |
-| `make test-net-sockets`, `test-tcp-server`, `test-linux` | Linux poll/select and `getaddrinfo`; guest listener/UDP matrix and host→guest HTTP through `hostfwd`; broader Linux ABI socket regression. |
+| `make test-net-sockets`, `test-tcp-server`, `test-linux` | Linux poll/select and `getaddrinfo`; guest listener/UDP matrix, a successful second `SO_REUSEPORT` bind, and host→guest HTTP through `hostfwd`; broader Linux ABI socket regression. |
 | `make test-tcp-m4` | Window scaling, 8 KiB scaled transfer, TIME_WAIT 2MSL expiry, duplicate FIN, reuse rules. |
 | `make test-net-maturity` | `netselftest` (SACK negotiation, Nagle/cork, keepalive values, option matrix, UDP ICMP error, PMTU need-frag, netem ratios), a 512 KiB upload through 20% loss/5% dup/15% reorder, `netem off` repeat, Linux-ABI option round-trip and UDP ECONNREFUSED probe, `ipv6status` counters. |
 | `make test-net-ab` | Small-request mean/p95 latency and 2 MiB download/upload throughput against a host server, before/after table. |
-| `make test-ipv6` | BIOS e1000/slirp: link-local, RS/RA SLAAC, DAD, `ping6 ::1`/`fe80::2`/`fec0::2`, `ipv6selftest`, AF_INET6 and netlink probes, external TCP against a host IPv6 server (or labelled fallback). |
+| `make test-ipv6` | BIOS e1000/slirp: link-local, RS/RA SLAAC, DAD, `ping6 ::1`/`fe80::2`/`fec0::2`, `ipv6selftest`, AF_INET6 and netlink probes, external TCP against a host IPv6 server (or labelled fallback), and the updated Linux V6ONLY (default 0, both setsockopt values, mapped-loopback ECONNREFUSED) assertions. |
 | `tests/wifi/run.sh` | Host-only AR9271 parser/framing tests and vendored-firmware SHA-256/license check; no hardware. |
 | `wifi selftest` | In-kernel pure USB-config/HTC/WMI/802.11/RSN/CCMP bounds matrix; no device or RF. |
 

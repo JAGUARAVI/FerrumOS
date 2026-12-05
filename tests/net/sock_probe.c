@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -186,16 +187,44 @@ static void udperr(const char *ip, int port) {
     fflush(stdout);
     if (send(fd, "probe", 5, 0) < 0)
         printf("UDPerr-SEND-FAIL %d\n", errno);
+    /* The harness reads this marker and only then injects the ICMP error, so
+       the wait below cannot race the send. */
+    puts("UDPerr-WAIT");
     fflush(stdout);
-    /* Block for the injected ICMP port-unreachable.  The harness sends it
-       after reading UDPerr-SPORT; the kernel maps it to SO_ERROR. */
+    /* Wait up to 10 s for the ICMP port-unreachable QEMU user-net returns for
+       a closed host port.  An ICMP error wakes the socket as readable and is
+       consumed like Linux delivers it: recv() returns -1/ECONNREFUSED. */
     int err = 0;
     socklen_t el = sizeof(err);
-    for (int i = 0; i < 200; i++) {
+    /* The kernel reports an ICMP-derived error through getsockopt(SO_ERROR)
+       and also wakes poll(); either path is valid, so poll for readiness but
+       always confirm through SO_ERROR. */
+    struct pollfd pf = {.fd = fd, .events = POLLIN};
+    for (int i = 0; i < 1200; i++) {
         err = 0;
-        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &el) == 0 && err != 0)
+        el = sizeof(err);
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &el) != 0) {
+            err = errno;
             break;
-        usleep(50000);
+        }
+        if (err == ECONNREFUSED)
+            break;
+        if (poll(&pf, 1, 100) > 0) {
+            // A queued ICMP error makes the socket readable; recv then
+            // returns -1 with the errno (Linux semantics).
+            char b[8];
+            if (recv(fd, b, sizeof(b), MSG_DONTWAIT) < 0 && errno == ECONNREFUSED) {
+                err = errno;
+                break;
+            }
+        }
+    }
+    if (err == 0) {
+        /* An error queued while the socket was not readable is still
+           visible through SO_ERROR; check it once more before giving up. */
+        el = sizeof(err);
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &el) != 0)
+            err = errno;
     }
     if (err == ECONNREFUSED) {
         puts("UDPerr-RESULT ECONNREFUSED");

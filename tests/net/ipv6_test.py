@@ -427,8 +427,10 @@ def main() -> int:
             failures.append("AF_INET6 probe reported FAIL lines")
         for marker in (
             "IPV6-PROBE-OK tcp6-so-domain-af-inet6",
-            "IPV6-PROBE-OK tcp6-ipv6-v6only-is-1",
-            "IPV6-PROBE-OK tcp6-set-v6only-0-eopnotsupp",
+            "IPV6-PROBE-OK tcp6-ipv6-v6only-default-0",
+            "IPV6-PROBE-OK tcp6-set-v6only-1",
+            "IPV6-PROBE-OK tcp6-set-v6only-0",
+            "IPV6-PROBE-OK tcp6-v6only-reads-back-0",
             "IPV6-PROBE-OK tcp6-bind-::1",
             "IPV6-PROBE-OK tcp6-getsockname",
             "IPV6-PROBE-OK tcp6-listen",

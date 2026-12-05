@@ -264,7 +264,7 @@ def main() -> int:
             "TCP-PROBE-OK so-reuseaddr",
             "TCP-PROBE-OK so-reuseport",
             "TCP-PROBE-OK unsupported-setsockopt-enoprotoopt",
-            "TCP-PROBE-OK reuseport-no-load-balance-eaddrinuse",
+            "TCP-PROBE-OK reuseport-second-bind",
             "TCP-PROBE-OK child-poll-readable",
             "TCP-PROBE-OK client-poll-writable",
             "TCP-PROBE-OK udp-bind-conflict",

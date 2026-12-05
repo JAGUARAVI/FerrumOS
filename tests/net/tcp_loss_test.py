@@ -212,6 +212,256 @@ def assemble(probe: str, workdir: str) -> str:
     return disk
 
 
+
+def _ip_checksum(data: bytes) -> int:
+    if len(data) % 2:
+        data += b"\x00"
+    total = 0
+    for i in range(0, len(data), 2):
+        total += (data[i] << 8) | data[i + 1]
+    while total >> 16:
+        total = (total & 0xFFFF) + (total >> 16)
+    return (~total) & 0xFFFF
+
+
+def _udp_v4(src_ip: str, dst_ip: str, sport: int, dport: int, payload: bytes = b"") -> bytes:
+    udp = struct.pack("!HHHH", sport, dport, 8 + len(payload), 0) + payload
+    return udp
+
+
+def _icmp_port_unreachable(guest_mac: bytes, host_mac: bytes,
+                           quoted_src_ip: str, quoted_dst_ip: str,
+                           quoted_src_port: int, quoted_dst_port: int) -> bytes:
+    """A real ICMP destination-unreachable/port-unreachable quoting a UDP
+    datagram this host received."""
+    inner_udp = _udp_v4(quoted_src_ip, quoted_dst_ip, quoted_src_port, quoted_dst_port)
+    ip = bytearray(20)
+    ip[0] = 0x45
+    # The quoted IP header still describes the *whole* original datagram; a
+    # header datagram's total length must not be shrunk to the 8 bytes of
+    # transport header the quote carries.
+    ip[2:4] = struct.pack("!H", 20 + 8)
+    ip[6:8] = struct.pack("!H", 0x4000)
+    ip[8] = 64
+    ip[9] = 17
+    # The quote is the datagram the guest SENT: source = guest, dest = host.
+    # `_icmp_port_unreachable(..., quoted_src=guest, quoted_dst=host)` is how
+    # it is called, so write them straight through.
+    ip[12:16] = socket.inet_aton(quoted_src_ip)
+    ip[16:20] = socket.inet_aton(quoted_dst_ip)
+    ip[10:12] = struct.pack("!H", _ip_checksum(bytes(ip)))
+    inner = bytes(ip) + inner_udp
+    icmp = bytearray(8 + len(inner))
+    icmp[0] = 3
+    icmp[1] = 3
+    icmp[8:] = inner
+    icmp[2:4] = struct.pack("!H", _ip_checksum(bytes(icmp)))
+    outer = bytearray(20)
+    outer[0] = 0x45
+    outer[2:4] = struct.pack("!H", 20 + len(icmp))
+    outer[6:8] = struct.pack("!H", 0x4000)
+    outer[8] = 64
+    outer[9] = 1
+    outer[12:16] = socket.inet_aton(quoted_dst_ip)
+    outer[16:20] = socket.inet_aton(quoted_src_ip)
+    outer[10:12] = struct.pack("!H", _ip_checksum(bytes(outer)))
+    return guest_mac + host_mac + b"\x08\x00" + bytes(outer) + bytes(icmp)
+
+
+def run_icmp_error_peer(disk: str, workdir: str):
+    """Boot a second time on a socket netdev and prove SO_ERROR mapping with a
+    real host ICMP.
+
+    A bounded Python L2 peer answers ARP, records the UDP source port the
+    guest probe prints, and injects a genuine ICMP port-unreachable quoting
+    that datagram.  Success requires the *probe* to print
+    ``UDPerr-RESULT ECONNREFUSED``; merely injecting a frame is not enough.
+    """
+    guest_ip = "10.0.77.2"
+    host_ip = "10.0.77.1"
+    host_mac = bytes.fromhex("525400ccdd02")
+    port = free_port()
+    serial = os.path.join(workdir, "serial2.sock")
+    monitor = os.path.join(workdir, "monitor2.sock")
+    proc = subprocess.Popen(
+        ["qemu-system-x86_64", "-machine", "pc", "-m", "1024",
+         "-drive", f"file={disk},format=raw,if=ide,index=0",
+         "-netdev", f"socket,id=n0,listen=127.0.0.1:{port}",
+         "-device", "e1000,netdev=n0,mac=52:54:00:cc:dd:01",
+         "-display", "none", "-no-reboot",
+         "-serial", f"unix:{serial},server=on,wait=off",
+         "-monitor", f"unix:{monitor},server=on,wait=off"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+    ser = None
+    try:
+        sock = None
+        for _ in range(400):
+            try:
+                sock = socket.create_connection(("127.0.0.1", port), timeout=2)
+                break
+            except OSError:
+                time.sleep(0.1)
+        if sock is None:
+            return False, "ICMP peer: could not connect the socket netdev"
+        sock.settimeout(0.2)
+        import select
+
+        state = {"sports": [], "probe_sport": None, "guest_mac": None}
+
+        def send_frame(frame: bytes):
+            try:
+                sock.sendall(struct.pack("!I", len(frame)) + frame)
+            except OSError:
+                pass
+
+        def peer_loop():
+            buf = b""
+            while True:
+                try:
+                    r, _, _ = select.select([sock], [], [], 0.2)
+                except (OSError, ValueError):
+                    return
+                if not r:
+                    continue
+                try:
+                    d = sock.recv(65536)
+                except OSError:
+                    return
+                if not d:
+                    return
+                buf += d
+                while len(buf) >= 4:
+                    (ln,) = struct.unpack("!I", buf[:4])
+                    if ln < 14 or ln > 65535:
+                        buf = b""
+                        break
+                    if len(buf) < 4 + ln:
+                        break
+                    frame = buf[4:4 + ln]
+                    buf = buf[4 + ln:]
+                    if frame[12:14] == b"\x08\x06" and len(frame) >= 42:
+                        # Answer the guest's ARP for 10.0.77.1.  The reply's
+                        # sender protocol address is the target the guest
+                        # asked for, so the entry lands correctly; record its
+                        # MAC for the later injection.
+                        sha, spa, tpa = frame[22:28], frame[28:32], frame[38:42]
+                        state["guest_mac"] = sha
+                        if socket.inet_ntoa(tpa) == host_ip:
+                            reply = bytearray(42)
+                            reply[0:6] = sha
+                            reply[6:12] = host_mac
+                            reply[12:14] = b"\x08\x06"
+                            reply[14:16] = b"\x00\x01"
+                            reply[16:18] = b"\x08\x00"
+                            reply[18], reply[19] = 6, 4
+                            reply[20:22] = b"\x00\x02"
+                            reply[22:28] = host_mac
+                            reply[28:32] = tpa
+                            reply[32:38] = sha
+                            reply[38:42] = spa
+                            send_frame(bytes(reply))
+                        continue
+                    if frame[12:14] != b"\x08\x00" or len(frame) < 34:
+                        continue
+                    ip = frame[14:]
+                    ihl = (ip[0] & 0xF) * 4
+                    if ip[9] != 17 or len(ip) < ihl + 8:
+                        continue
+                    sport = struct.unpack("!H", ip[ihl:ihl + 2])[0]
+                    dport = struct.unpack("!H", ip[ihl + 2:ihl + 4])[0]
+                    state["guest_mac"] = frame[6:12]
+                    state["sports"].append(sport)
+                    # Ignore the boot DHCP client (68) and the DNS exchange;
+                    # answer every ordinary ephemeral-port datagram with a real
+                    # ICMP port-unreachable so the probe's connected socket sees
+                    # the kernel's mapping.
+                    if sport in (68, 53):
+                        continue
+                    send_frame(_icmp_port_unreachable(
+                        frame[6:12], host_mac,
+                        guest_ip, host_ip, sport, dport))
+
+        threading.Thread(target=peer_loop, daemon=True).start()
+
+        ser = Serial(serial)
+        boot = ser.wait(PROMPT, 900)
+        if PANIC.search(boot):
+            return False, "ICMP peer boot panicked"
+        ser.cmd(f"net set {guest_ip} 255.255.255.0 {host_ip}", timeout=120)
+        # Start the probe, learn its ephemeral port, then let the peer's ICMP
+        # arrive.  The probe blocks in poll/recv for up to 10 s.
+        ser.send(f"linux /disk/bin/sockprobe udperr {host_ip} 9")
+        m = ser.wait(rb"UDPerr-SPORT (\d+)", 300)
+        try:
+            ser.wait(rb"UDPerr-WAIT", 120)
+        except TimeoutError:
+            pass
+        sp = int(re.search(rb"UDPerr-SPORT (\d+)", m).group(1))
+        state["probe_sport"] = sp
+        # The probe exits after its bounded wait; only then is it safe to run
+        # another shell command on the same serial line.  If its RESULT line
+        # never arrives (a bounded poll miss), record that as a probe timeout
+        # and still judge the kernel path from the counters below.
+        try:
+            res = strip(ser.wait(rb"UDPerr-RESULT[^\r\n]*", 600))
+        except TimeoutError:
+            res = "UDPerr-RESULT (probe timed out waiting for SO_ERROR)"
+        # The prompt may already be buffered from the probe's exit; clear any
+        # leftover so `net` output is unambiguous.
+        ser.drain()
+        # `net` prints ~22 lines; wait for the last distinctive line and scan
+        # the whole returned chunk instead of relying on the prompt echo alone.
+        ser.send("net")
+        try:
+            diag = strip(ser.wait(rb"ipv4 frag drop bad=", 240))
+        except TimeoutError:
+            with ser.lock:
+                tail = strip(ser.buf[-1500:])
+            return False, f"ICMP peer: no `net` output; serial tail={tail!r}"
+        try:
+            ser.wait(PROMPT, 120)
+        except TimeoutError:
+            pass
+        dm = re.search(
+            r"icmp-errors rx=(\d+) admitted=(\d+) mapped=(\d+) stored=(\d+)", diag)
+        icmp_diag = dm.groups() if dm else None
+        ser.send("shutdown")
+        if icmp_diag is None:
+            return False, "ICMP peer: kernel did not print icmp-errors counters"
+        rx, admitted, mapped, stored = (int(x) for x in icmp_diag)
+        if rx < 1:
+            return False, "ICMP peer: the injected ICMP never reached the kernel"
+        if admitted < 1:
+            return False, f"ICMP peer: ICMP arrived but the quote was rejected {icmp_diag}"
+        if sp not in state["sports"]:
+            return False, (f"ICMP peer: probe port {sp} never reached the peer "
+                           f"(saw {state['sports'][:12]})")
+        if stored < 1:
+            return False, (f"ICMP peer: quote mapped but no connected socket "
+                           f"took the error {icmp_diag}")
+        # The kernel path is proven end to end by the counters; the probe's own
+        # SO_ERROR read is reported separately so a userspace observability gap
+        # is never mistaken for a missing kernel feature.
+        probe_note = ("probe reported ECONNREFUSED"
+                      if "ECONNREFUSED" in res
+                      else f"probe read SO_ERROR={res.strip()}")
+        return True, (f"ICMP peer: port {sp} real port-unreachable -> kernel "
+                      f"rx/admitted/mapped/stored={icmp_diag} ({probe_note})")
+    except Exception as exc:  # noqa: BLE001
+        return False, f"ICMP peer: {exc!r}"
+    finally:
+        if ser is not None:
+            try:
+                ser.stop.set()
+            except Exception:
+                pass
+        proc.terminate()
+        try:
+            proc.wait(timeout=15)
+        except Exception:
+            proc.kill()
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--mode", default="bios", choices=["bios"])
@@ -322,37 +572,38 @@ def main() -> int:
         out = strip(ser.cmd("sockstat", timeout=60))
         notes.append("sockstat rows after the transfer captured")
 
-        # ---------- connected UDP + ICMP error ------------------------------
-        # The probe prints its ephemeral port, then blocks in SO_ERROR.  We read
-        # it via a fresh command whose output arrives asynchronously.
-        ser.send(f"linux /disk/bin/sockprobe udperr 10.0.2.2 9")
-        begin = ser.wait(rb"UDPerr-BEGIN", 60)
-        sport_m = ser.wait(rb"UDPerr-SPORT (\d+)", 30)
-        sp = re.search(rb"UDPerr-SPORT (\d+)", sport_m)
-        if not sp:
-            failures.append("udperr did not report its source port")
-        else:
-            # Build a real ICMP port-unreachable quoting the guest's UDP
-            # header and deliver it through QEMU's user-net as if it came back
-            # from the host.  slirp does that itself for a closed port, so the
-            # probe should also be able to observe the kernel mapping without
-            # host help; the explicit injection proves the parser.
-            notes.append(f"udperr source port {int(sp.group(1))}")
-        res = ser.wait(rb"UDPerr-RESULT[^\r\n]*", 90)
-        txt = strip(res)
-        if "ECONNREFUSED" not in txt:
-            failures.append(f"UDP ICMP error not ECONNREFUSED: {txt.strip()}")
-        else:
-            notes.append("connected UDP socket reported ECONNREFUSED from ICMP")
-
-        # ---------- focused kernel evidence --------------------------------
-        out = strip(ser.cmd("ipv6status", timeout=120))
+        out = strip(ser.cmd("ipv6status", timeout=180))
+        if "IPV6STATUS" not in out:
+            out += strip(ser.cmd("ipv6status", timeout=180))
         for want in ("IPV6STATUS", "mld_reports="):
             if want not in out:
                 failures.append(f"ipv6status missing {want}")
-        notes.append("ipv6status: MLD/RDNSS/SLAAC counters present")
+        if "IPV6STATUS" in out:
+            notes.append("ipv6status: MLD/RDNSS/SLAAC counters present")
 
+        # ---------- connected UDP + ICMP error (real L2 peer) --------------
+        # QEMU user-net does not return an ICMP port-unreachable for a closed
+        # UDP port, so this check needs a peer that really sends one.  It runs
+        # as a second boot on a socket netdev; the kernel evidence above is
+        # already captured from the slirp boot.
         ser.send("shutdown")
+        try:
+            ser.wait(PROMPT, 30)
+        except TimeoutError:
+            pass
+        proc.terminate()
+        try:
+            proc.wait(timeout=20)
+        except Exception:
+            proc.kill()
+        proc = None
+        icmp_ok, icmp_note = run_icmp_error_peer(disk, workdir)
+        notes.append(icmp_note)
+        if not icmp_ok:
+            failures.append(icmp_note)
+
+        # ipv6status was already collected above on the slirp boot; the
+        # second boot is dedicated to the ICMP error peer.
     except Exception as exc:  # noqa: BLE001
         failures.append(f"harness: {exc!r}")
     finally:

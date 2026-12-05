@@ -107,7 +107,10 @@ class MonitorLite:
         self.buf = text[idx + len("(qemu)"):].encode()
         return text
 
-    def command(self, line: str, timeout: float = 20.0) -> str:
+    # The HMP connection is non-blocking and `select`-driven; 5 s was too
+    # tight for `info network` on a loaded TCG host, which made the whole
+    # link-down section raise before it ran any command.
+    def command(self, line: str, timeout: float = 30.0) -> str:
         self.sock.sendall(line.encode() + b"\n")
         return self._until_prompt(timeout)
 
@@ -130,7 +133,7 @@ class MonitorLite:
         self._flush_greeting()
         for _ in range(4):
             try:
-                text = self.command("info network", 5.0)
+                text = self.command("info network", 30.0)
             except TestError:
                 return None
             for line in text.splitlines():
@@ -142,7 +145,7 @@ class MonitorLite:
         return None
 
     def set_link(self, name: str, up: bool) -> str:
-        text = self.command(f"set_link {name} {'on' if up else 'off'}", 5.0)
+        text = self.command(f"set_link {name} {'on' if up else 'off'}", 30.0)
         if "Error" in text:
             raise TestError(
                 f"set_link {name} {'on' if up else 'off'} failed: "
@@ -203,7 +206,9 @@ def main(argv=None) -> int:
     p.add_argument("--log", default=None)
     p.add_argument("--screenshot", default=None)
     p.add_argument("--boot-timeout", type=float, default=300.0)
-    p.add_argument("--cmd-timeout", type=float, default=90.0)
+    # A loaded TCG host can take well over a minute to deliver the `net`
+    # transcript (22 lines) even though the guest finished the command.
+    p.add_argument("--cmd-timeout", type=float, default=240.0)
     p.add_argument("--keep", action="store_true", help="keep the temp workdir")
     # `build_qemu_cmd` (shared with net_test.py) reads these two; without them
     # this script died with AttributeError before QEMU ever started.
@@ -474,8 +479,11 @@ def main(argv=None) -> int:
         netdev = monitor.netdev_name()
         if not netdev:
             warnings.append("link-down hosts check: could not read the netdev name")
+            transcript.append("\n### DIAG netdev_name=None (monitor info network failed)")
         else:
+            transcript.append(f"\n### DIAG netdev {netdev!r}")
             monitor.set_link(netdev, False)
+            transcript.append("\n### DIAG set_link off returned")
             # The kernel debounces two link samples and netd samples every
             # 250 ms, so wait for the state to be visible instead of guessing.
             down_seen = False
