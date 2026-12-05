@@ -761,7 +761,17 @@ fn parse_xml(
                     // no context change
                 }
             } else if name == "limit" {
-                if let (Some(lname), Some(lvalue)) = (attr(&attrs, "name"), attr(&attrs, "value")) {
+                // dbus config spells limits as <limit name="...">VALUE</limit>;
+                // the value is element text, not an attribute.  Accept the
+                // attribute form too for tolerance.
+                let lname = attr(&attrs, "name");
+                if let Some(lname) = lname {
+                    let text_value = text[k + 1..]
+                        .split('<')
+                        .next()
+                        .unwrap_or("")
+                        .trim();
+                    let lvalue = attr(&attrs, "value").unwrap_or(text_value);
                     if let Some(v) = parse_num(lvalue) {
                         if limits.len() >= 64 {
                             return Err("too many limit elements");
