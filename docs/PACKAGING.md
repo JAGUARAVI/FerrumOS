@@ -77,9 +77,10 @@ These are the missing features this alpha does not pretend to have:
     `MAX_INDEX_BYTES` (the 26-package toolchain index is about 1.6 MiB; a
     repository that also holds the 245 MiB `ferrum-gnome` package reaches
     1,095,224 bytes because that package alone records 3,410 file SHA-256
-    entries worth 1,029,547 bytes).  `make test-pkg-repo` pins both sides:
-    an index just over the retired 1 MiB cap must load, and one over 4 MiB
-    must still be rejected as out of bounds;
+    entries worth 1,029,547 bytes).  `make test-pkg-repo` pins both sides and
+    was run green: a 1,114,112-byte index loads (`base 1.0.0` resolves from
+    `/disk/bigrepo`), while a 4,259,840-byte one is refused with
+    `repository index size out of bounds` instead of being mapped;
 16. no `fsync` call; a `/disk` install brackets its file operations with
     native `SYS_FS_TXN` (110), so FFS2 defers all COW metadata to one
     in-memory dirty overlay and publishes one superblock per package instead
