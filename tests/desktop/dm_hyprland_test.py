@@ -948,6 +948,10 @@ def main() -> int:
         # Its two-band palette (dark blue over green) and the white clock
         # strip must be visible in the QMP frame; that proves Hyprland
         # composited a layer-surface client, not just accepted the protocol.
+        def terms_mapped() -> bool:
+            text = bytes(s.serial.all)
+            return text.count(b"DE-TERM-MAP ") >= 2
+
         shot_bar = os.path.join(work, "hypr-bar.ppm")
         bar_hits = None
         blue = green_band = white = []
@@ -963,7 +967,12 @@ def main() -> int:
             time.sleep(0.15)
             s.qmp.abs(60, 60)
             time.sleep(0.25)
-            if attempt in (3, 8, 15, 22):
+            # Only repaint once every toplevel has been configured: a
+            # workspace switch while the terminals are still waiting for
+            # their first xdg_surface.configure leaves them unconfigured in
+            # Hyprland's layout (observed once as two `de-term` windows with
+            # no DE-TERM-MAP and no client-list entry).
+            if attempt in (3, 8, 15, 22) and terms_mapped():
                 combo(s, "meta_l", "2")
                 time.sleep(0.6)
                 combo(s, "meta_l", "1")
@@ -1002,6 +1011,15 @@ def main() -> int:
         # foot constructs its window asynchronously (font config, PTY, first
         # frame); under TCG it can take a minute after the helper's pid
         # marker.  Wait for it to appear instead of sampling once.
+        # Hyprland must configure each toplevel before it can map.  Under
+        # heavy TCG load that configure has been observed to stall for
+        # minutes; require it explicitly so a compositor stall is reported as
+        # such instead of as a missing client later on.
+        if not has_marker(s, b"DE-TERM-MAP w=", session_start, 420):
+            fail("Hyprland never sent the terminal an xdg_surface configure "
+                 "(no DE-TERM-MAP); Hyprland created the Window objects but "
+                 "left them unconfigured:\n"
+                 + all_text(s)[session_start:].decode(errors="replace")[-6000:])
         r = probe(s, "clients")
         for _ in range(48):
             # Both terminals must have mapped, not just the first.

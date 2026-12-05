@@ -1171,6 +1171,15 @@ mistaken for the replacement greeter closing its socket and restart it.
 The gate asserts the returned greeter's card/field/button pixels and then
 uses that greeter's Power off control, not a serial-side logind call.
 
+The nested path has one observed presentation limit: the native parent
+composites only damaged regions, and Hyprland's output FBO readback can keep
+a pre-layer-surface frame even while the bar commits new buffers (one run
+showed 67 `DE-BAR-DRAW` frames and zero bar pixels in the readback; three
+other runs had the palette in 131-622 frames).  The layer shell itself is
+correct, and a pointer nudge plus a workspace toggle forces the full-output
+repaint the gate then judges.  This is a frame-damage/readback artefact of
+the nested `wl_shm` path, not a claim of correct damage tracking.
+
 Non-claims: this is a nested `wl_shm` presentation session; the GPU path is
 Mesa virgl on the virtio-gpu render node with an explicit CPU FBO readback,
 not dmabuf import/presentation or DRM scanout.  The bar is a real
