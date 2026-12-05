@@ -919,7 +919,8 @@ def main() -> int:
         # marker.  Wait for it to appear instead of sampling once.
         r = probe(s, "clients")
         for _ in range(48):
-            if b"class=de-term" in r or b"class=foot" in r or b"class=org.freedesktop.weston" in r:
+            # Both terminals must have mapped, not just the first.
+            if r.count(b"class=de-term") >= 2 or b"class=foot" in r:
                 break
             time.sleep(5.0)
             r = probe(s, "clients")
@@ -1007,9 +1008,16 @@ def main() -> int:
             fail("master/stack layout needs two tiled clients, got "
                  f"{before_order}")
         # `layoutmsg swapwithmaster` acts on the focused *tiled* window and
-        # returns early for the floating GTK shell, so focus a terminal first.
-        click(s, width * 3 // 4, height // 2, width, height)
-        time.sleep(1.0)
+        # returns early for the floating GTK shell, so move focus into the
+        # tiled layout first.  `movefocus r` uses Hyprland's own focus path,
+        # which is independent of QMP pointer coordinates in the nested
+        # output.
+        for _ in range(4):
+            aw = probe(s, "activewindow")
+            if b"floating=0" in aw:
+                break
+            combo(s, "meta_l", "right")
+            time.sleep(1.0)
         aw_before = probe(s, "activewindow")
         m = re.search(rb"HYPRPROBE-ACTIVEWINDOW[^\n]*?address=(?:0x)?([0-9a-f]+)", aw_before)
         if not m:
@@ -1076,9 +1084,14 @@ def main() -> int:
         out("== close a client through Hyprland (Super+Q / killactive)")
         before_close = probe(s, "clients")
         n_before = len(re.findall(rb"HYPRPROBE-CLIENT ", before_close))
-        # Focus a tiled terminal by clicking in the right half of the nested
-        # output (the floating GTK shell occupies the left margin).
-        click(s, width * 3 // 4, height // 2, width, height)
+        # Focus a tiled terminal through Hyprland's focus path (`movefocus`
+        # is unbound from pointer coordinates in the nested output).
+        for _ in range(4):
+            aw = probe(s, "activewindow")
+            if b"floating=0" in aw:
+                break
+            combo(s, "meta_l", "right")
+            time.sleep(1.0)
         time.sleep(1.0)
         combo(s, "meta_l", "q")
         closed = False
