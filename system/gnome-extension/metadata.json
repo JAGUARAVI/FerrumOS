@@ -1,0 +1,8 @@
+{
+  "uuid": "ferrum-gnome-test.ferrum.invalid",
+  "name": "Ferrum GNOME Test Control",
+  "description": "Test-only control surface used by the FerrumOS installable-GNOME gate. It enables the shell's development unsafe mode and exports the shell's own window/overview/notification state on the session bus.",
+  "shell-version": ["46"],
+  "version": 1,
+  "url": "https://ferrum.invalid/"
+}

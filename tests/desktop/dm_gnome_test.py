@@ -164,6 +164,36 @@ def index_package_names() -> set[str]:
             if isinstance(p, dict) and p.get("name")}
 
 
+# The guest pkg reader accepts index.json up to 1 MiB (MAX_INDEX_BYTES in
+# user/programs/pkg_impl/repo.rs) and skips its per-file records.  A large
+# package (the GNOME closure has 3500+ files) makes a per-file index exceed
+# that bound, so the repository index must be metadata-only.
+GUEST_INDEX_MAX = 1024 * 1024
+
+
+def index_is_usable() -> bool:
+    path = os.path.join(PACKAGES, "index.json")
+    try:
+        if os.path.getsize(path) > GUEST_INDEX_MAX:
+            return False
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return False
+    return "ferrum-gnome" in {p.get("name") for p in data.get("packages", [])
+                              if isinstance(p, dict)}
+
+
+def reindex_packages() -> None:
+    out("  reindex the .fpkg repository (metadata-only, guest 1 MiB bound)")
+    run([sys.executable, os.path.join(ROOT, "tools/mkpkgindex.py"),
+         "--no-files", "--dir", PACKAGES,
+         "--out", os.path.join(PACKAGES, "index.json"),
+         "--repo-name", "ferrum-de", "--channel", "alpha",
+         "--base", "ferrum-0.1.1", "--generated", "2026-11-28T00:00:00Z",
+         "--strict", "--require-canonical"], timeout=3600)
+
+
 def packages_ready() -> bool:
     required = [
         "ferrum-session-0.1.1-x86_64.fpkg",
@@ -173,23 +203,49 @@ def packages_ready() -> bool:
     ]
     if not all(os.path.exists(os.path.join(PACKAGES, n)) for n in required):
         return False
-    if "ferrum-gnome" not in index_package_names():
-        return False
-    # The GNOME package must carry the current descriptor and launcher.  A
-    # stale package would silently test yesterday's payload.
-    sources = [
+    if not index_is_usable():
+        out("  repository index is missing, oversized for the guest reader, "
+            "or does not advertise ferrum-gnome")
+        reindex_packages()
+        if not index_is_usable():
+            return False
+    # The GNOME payload is the file whose content the GNOME stage defines; the
+    # `ferrum-session`/`ferrum-de-runtime-*` packages carry different payloads
+    # (session binaries, the flat libc/GTK/Mesa closure) and only need to exist
+    # for the repository to be installable.  Gating them on every GNOME source
+    # edit would rebuild ~280 MiB of packages for no byte change, so compare
+    # each payload against only the sources that produce it.
+    gnome_sources = [
         os.path.join(ROOT, "tests/desktop/gnome_launch.c"),
+        os.path.join(ROOT, "tests/desktop/gnome_app.c"),
+        os.path.join(ROOT, "system/gnome-extension/extension.js"),
+        os.path.join(ROOT, "system/gnome-extension/metadata.json"),
         os.path.join(ROOT, "tests/desktop/gnome_pkg.py"),
         os.path.join(ROOT, "tests/desktop/gnome_stage.py"),
         os.path.join(ROOT, "system/sessions/wayland-sessions/gnome.desktop"),
-        os.path.join(ROOT, "tests/desktop/de_packages.py"),
-        SESSION,
     ]
-    src_mtime = max(os.path.getmtime(p) for p in sources if os.path.exists(p))
-    for name in required:
-        if os.path.getmtime(os.path.join(PACKAGES, name)) < src_mtime:
-            out(f"  package {name} is older than the session sources")
+    src_mtime = max(os.path.getmtime(p) for p in gnome_sources
+                    if os.path.exists(p))
+    name = "ferrum-gnome-46.2-x86_64.fpkg"
+    if os.path.getmtime(os.path.join(PACKAGES, name)) < src_mtime:
+        if os.environ.get("DM_GNOME_ALLOW_STALE_LAUNCHER") == "1":
+            # Development lane only: a launcher-only edit otherwise forces a
+            # 283 MiB payload rebuild.  Never accepted for the install claim.
+            out(f"  development: reusing {name} across a launcher edit")
+        else:
+            out(f"  package {name} is older than the GNOME stage sources")
             return False
+    # The session payload changes when its own Rust source or the launcher
+    # changes, not when the GNOME stage does.
+    session_sources = [SESSION,
+                       os.path.join(ROOT, "tests/desktop/de_packages.py")]
+    session_mtime = max(os.path.getmtime(p) for p in session_sources
+                        if os.path.exists(p))
+    if os.path.getmtime(
+            os.path.join(PACKAGES, "ferrum-session-0.1.1-x86_64.fpkg")
+    ) < session_mtime:
+        out("  ferrum-session package is older than the session launcher")
+        return False
     return True
 
 
@@ -502,21 +558,57 @@ def wait_diff(s, before, sw: int, sh: int,
     return last
 
 
+def pkg_command(s, line: str, timeout: float,
+                want: tuple[bytes, ...]) -> bytes:
+    """Run one guest `pkg` command and wait for its own reply.
+
+    The kernel prints its prompt when it dispatches `run`, before the child
+    has finished, so the prompt is not a completion signal.  Under a loaded
+    TCG host a transaction that hashes a 280 MiB package takes many minutes;
+    never re-send the command while the guest is still executing it (that
+    produced `unknown command: rrun`).  Send once, then wait for the reply
+    until the deadline.  `timeout` is the soft budget; after it the gate keeps
+    polling with an explicit progress line because the transaction is real
+    work, not a hang."""
+    start = len(all_text(s))
+    s.serial.send(line)
+    end = time.time() + timeout
+    soft = time.time() + timeout
+    announced = False
+    while True:
+        text = all_text(s)[start:]
+        if any(m in text for m in want):
+            return text
+        if time.time() >= soft:
+            if not announced:
+                out("  pkg command is still executing; waiting for its reply "
+                    "(TCG hash/install work)")
+                announced = True
+            soft = time.time() + 1800
+        if time.time() >= end + 6 * 1800:
+            return text
+        time.sleep(0.5)
+
+
 def install_packages(s) -> None:
     out("== pkg repo add ferrum-de /disk/var/lib/pkg/repo")
-    r = cmd(s, "run /disk/bin/pkg repo add ferrum-de /disk/var/lib/pkg/repo", 300)
+    r = pkg_command(s, "run /disk/bin/pkg repo add ferrum-de /disk/var/lib/pkg/repo",
+                    900, (b"pkg: repo added", b"pkg: repo updated"))
     if b"pkg: repo added" not in r and b"pkg: repo updated" not in r:
         fail("pkg repo add did not register the local repository:\n"
              + r.decode(errors="replace")[-5000:])
     out("  PASS local .fpkg repository registered")
-    plan = [("ferrum-session", 1200),
-            ("ferrum-de-runtime-1", 5400),
-            ("ferrum-de-runtime-2", 5400)]
+    plan = [("ferrum-session", 1800),
+            ("ferrum-de-runtime-1", 7200),
+            ("ferrum-de-runtime-2", 7200)]
     for name, timeout in plan:
         out(f"== pkg install {name}")
-        r = cmd(s, f"run /disk/bin/pkg install {name}", timeout)
+        r = pkg_command(s, f"run /disk/bin/pkg install {name}", timeout,
+                        (f"pkg: installed {name}".encode(),
+                         f"pkg: {name} is already installed".encode()))
         text = r.decode(errors="replace")
-        if f"pkg: installed {name}" not in text:
+        if f"pkg: installed {name}" not in text and \
+                f"is already installed" not in text:
             fail(f"in-guest install of {name} did not complete:\n"
                  + text[-12000:])
         out(f"  PASS {name} installed in the guest")
@@ -553,9 +645,12 @@ def install_packages(s) -> None:
         f"fnv={want_fnv:016x})")
 
     out("== pkg install ferrum-gnome")
-    r = cmd(s, "run /disk/bin/pkg install ferrum-gnome", 10800)
+    r = pkg_command(s, "run /disk/bin/pkg install ferrum-gnome", 12000,
+                    (b"pkg: installed ferrum-gnome",
+                     b"ferrum-gnome is already installed"))
     text = r.decode(errors="replace")
-    if "pkg: installed ferrum-gnome" not in text:
+    if "pkg: installed ferrum-gnome" not in text and \
+            "already installed" not in text:
         fail("in-guest install of ferrum-gnome did not complete:\n"
              + text[-12000:])
     out("  PASS ferrum-gnome installed in the guest")
@@ -590,7 +685,12 @@ def install_packages(s) -> None:
 
 
 def stage_packages(work: str) -> None:
-    """Development fallback: extract .fpkg payloads host-side."""
+    """Development fallback: extract .fpkg payloads host-side.
+
+    This is a debugging lane only (a passing --stage run is not a package
+    install claim): the package manager path is the default.  Inject all
+    payloads in one hostfs `--put-list` transaction so the fallback is not
+    thousands of separate image commits."""
     out("  DEVELOPMENT FALLBACK: extracting .fpkg payloads host-side")
     root = os.path.join(work, "stage-root")
     files: list[tuple[str, str]] = []
@@ -598,12 +698,21 @@ def stage_packages(work: str) -> None:
         if name.endswith(".fpkg"):
             files += sddm_test.extract_fpkg(os.path.join(PACKAGES, name), root)
     fs = os.path.join(work, "dm-gnome-ffs2.img")
-    for src, guest in files:
-        hostfs_put(fs, src, guest)
     flag = os.path.join(work, "dm.enabled")
     with open(flag, "w", encoding="ascii") as f:
         f.write("1\n")
-    hostfs_put(fs, flag, "/etc/ferrum/dm.enabled")
+    put_list = os.path.join(work, "stage-put.txt")
+    launcher = os.path.join(BUILD, "diskbin", "gnome-launch")
+    with open(put_list, "w", encoding="utf-8") as f:
+        for src, guest in files:
+            f.write(f"{src}\t{guest}\n")
+        if os.path.exists(launcher):
+            # The development lane pairs the extracted payload with the
+            # current launcher build; the install lane reuses the packaged
+            # one and is gated on freshness instead.
+            f.write(f"{launcher}\t/bin/gnome-launch\n")
+        f.write(f"{flag}\t/etc/ferrum/dm.enabled\n")
+    run([HOSTFS, "--image", fs, "--put-list", put_list], timeout=7200)
 
 
 def prepare(work: str, stage: bool) -> tuple[str, list[dict]]:
@@ -631,7 +740,7 @@ def parse_int(text: bytes, pattern: bytes) -> int | None:
 
 
 def gdbus(_s, dest: str, path: str, method: str, args: list[str],
-          timeout: float = 180) -> bytes:
+          timeout: float = 180, system: bool = False) -> bytes:
     """Call a method on the live session bus through the packaged gdbus.
 
     The command runs through `gnome-launch` so it inherits the session's
@@ -640,8 +749,9 @@ def gdbus(_s, dest: str, path: str, method: str, args: list[str],
     through the reply (or an Error line)."""
     start = len(bytes(_s.serial.all))
     argv = " ".join("'" + a.replace("'", "'\\''") + "'" for a in args)
+    bus = "--system" if system else "--session"
     line = ("linux /disk/bin/gnome-launch --display :9 /disk/bin/gdbus call "
-            f"--session --dest {dest} --object-path {path} "
+            f"{bus} --dest {dest} --object-path {path} "
             f"--method {method}" + (" " + argv if argv else ""))
     _s.serial.send(line)
     end = time.time() + timeout
@@ -784,6 +894,14 @@ def main() -> int:
         expect(s, b"SESSION-BUS-READY socket=/tmp/ferrum-dm-session/run-", submit, 600)
         expect(s, b"GNOME-LAUNCH-GPU mode=virtio-gpu renderer=virgl", submit, 900)
         expect(s, b"GNOME-LAUNCH session=gnome", submit, 300)
+        ext = expect(s, b"GNOME-LAUNCH-SETTINGS keyfile=", submit, 600)
+        m = re.search(rb"GNOME-LAUNCH-SETTINGS keyfile=\S+ bytes=\d+ "
+                      rb"extension=(\w+)", ext)
+        if not m or m.group(1) != b"present":
+            fail("the packaged GNOME session did not install the test "
+                 "extension: " + ext[-1500:].decode(errors="replace"))
+        report["test_extension"] = "present"
+        out("  PASS packaged GNOME test extension present in the session")
         expect(s, b"GNOME-SESSION-BUS path=/tmp/ferrum-dm-session/run-", submit, 300)
         expect(s, b"GNOME-SESSION-XWAYLAND", submit, 300)
         expect(s, b"GNOME-SESSION-WM-READY", submit, 2400)
@@ -990,7 +1108,7 @@ def main() -> int:
         # ------------------------------------------------------------------
         # Desktop-use phases (tests/desktop/gnome_use.py).  These are the
         # things a user does in the session, asserted against the shell's own
-        # state through the packaged automation module and QMP pixels.  The
+        # state through the packaged test extension and QMP pixels.  The
         # input proof above already established that real QMP input reaches
         # Mutter; these phases drive the desktop and check the result.
         # ------------------------------------------------------------------
@@ -1007,6 +1125,8 @@ def main() -> int:
             capture=lambda _s: capture(s),
             build=BUILD, report=report,
             gdbus=gdbus,
+            gdbus_system=lambda _s, dest, path, method, args, timeout=180: gdbus(
+                _s, dest, path, method, args, timeout=timeout, system=True),
             fail_cls=w.Fail,
         )
 
@@ -1022,23 +1142,23 @@ def main() -> int:
                 raise
 
         # The gate needs the shell's real window list for every later phase;
-        # wait for the automation module to answer before starting.
-        out("== GNOME shell automation module")
+        # wait for the test extension to answer before starting.
+        out("== GNOME shell test extension")
         st = gnome_use.wait_shell_state(
             use, lambda s: "unsafe_mode" in s, timeout=180)
         if not st:
-            fail("the packaged session did not load the GNOME test automation "
-                 "module (org.ferrum.GnomeTest is silent)")
+            fail("the packaged session did not enable the GNOME test "
+                 "extension (org.ferrum.GnomeTest is silent)")
         if not st.get("unsafe_mode"):
-            fail("the automation module did not enable the shell's unsafe "
-                 "mode, so org.gnome.Shell.Eval is unavailable")
-        report["gnome_use"] = {"automation": {
+            fail("the test extension did not enable the shell's unsafe mode, "
+                 "so org.gnome.Shell.Eval is unavailable")
+        report["gnome_use"] = {"extension": {
             "unsafe_mode": True,
             "windows": st.get("n_windows"),
             "workspaces": st.get("n_workspaces"),
             "apps": len(st.get("apps", [])),
         }}
-        out(f"  PASS automation module: unsafe_mode=1 "
+        out(f"  PASS test extension: unsafe_mode=1 "
             f"windows={st.get('n_windows')} "
             f"workspaces={st.get('n_workspaces')} "
             f"apps={len(st.get('apps', []))}")

@@ -673,7 +673,12 @@ def main() -> int:
             "gnome), GSettings schemas, and PAM/logind handoff are absent.  "
             "`session list` reports this descriptor unavailable.",
             depends=["ferrum-sway"]))
+    # The guest pkg reader caps index.json at 1 MiB and skips the per-file
+    # 'files' field (it reads every `.fpkg` and its sidecar directly).  A
+    # 3500-file GNOME package pushes the per-file index past that bound, so
+    # keep the index metadata-only and inside the reader's limit.
     run([sys.executable, os.path.join(ROOT, "tools/mkpkgindex.py"),
+         "--no-files",
          "--dir", args.out,
          "--out", os.path.join(args.out, "index.json"),
          "--repo-name", "ferrum-de", "--channel", "alpha",

@@ -35,7 +35,8 @@ class Ctx:
     """Adapter the phases use to talk to the live guest session."""
 
     def __init__(self, s, out, fail, cmd, expect, all_text, click, key,
-                 type_text, shot, capture, build, report, gdbus, fail_cls):
+                 type_text, shot, capture, build, report, gdbus, fail_cls,
+                 gdbus_system=None):
         self.s = s
         self.out = out
         self.fail = fail
@@ -50,6 +51,7 @@ class Ctx:
         self.build = build
         self.report = report
         self.gdbus = gdbus
+        self.gdbus_system = gdbus_system or gdbus
         self.Fail = fail_cls
 
 
@@ -222,7 +224,7 @@ def phase_overview(ctx: Ctx, wx: int, wy: int, ww: int, wh: int) -> dict:
     st = wait_shell_state(ctx, lambda s: "overview_visible" in s, timeout=60)
     if not st:
         ctx.fail("org.ferrum.GnomeTest did not answer; the packaged session "
-                 "did not load the automation module")
+                 "did not load the test extension")
     report["unsafe_mode"] = st.get("unsafe_mode")
     if not st.get("unsafe_mode"):
         ctx.fail("the shell did not enter unsafe mode; org.gnome.Shell.Eval "
@@ -332,7 +334,7 @@ def phase_app_grid(ctx: Ctx, wx: int, wy: int, ww: int, wh: int) -> dict:
                           timeout=90)
     grid = st.get("app_grid_active")
     if not grid:
-        # The automation path is the same showApps() the binding calls; use it
+        # The extension path is the same showApps() the binding calls; use it
         # so the gate can still prove the grid renders, and report that the
         # key chord itself did not reach the shell.
         ctx.out("  note: Super+A did not activate the app grid; using the "
@@ -353,7 +355,7 @@ def phase_app_grid(ctx: Ctx, wx: int, wy: int, ww: int, wh: int) -> dict:
     if d < 0.10:
         ctx.fail(f"the app grid frame barely changed ({d:.4f})")
     # The packaged app grid must contain the Ferrum GNOME App entry.  Query the
-    # shell's app system through the automation module (it shares the shell's
+    # shell's app system through the test extension (it shares the shell's
     # process, so this is the real grid content, not a host directory scan).
     st = shell_test(ctx)
     names = []
@@ -453,7 +455,7 @@ def phase_window_management(ctx: Ctx, wx: int, wy: int, ww: int, wh: int) -> dic
     # Meta.Window.move_frame() is what the grab calls.
     ok, _ = shell_eval(
         ctx,
-        "(() => { const ws = global.display.get_tab_list(Meta.TabList.NORMAL, "
+        "(() => { const ws = global.display.get_tab_list(Meta.TabList.NORMAL_ALL, "
         "null); const w = ws.find(w => w.get_title() === 'Ferrum GNOME App'); "
         "if (!w) return false; w.move_frame(true, 60, 70); return true; })()")
     if not ok:
@@ -473,7 +475,7 @@ def phase_window_management(ctx: Ctx, wx: int, wy: int, ww: int, wh: int) -> dic
     # --- resize through the same frame API the resize grab uses.
     ok, _ = shell_eval(
         ctx,
-        "(() => { const ws = global.display.get_tab_list(Meta.TabList.NORMAL, "
+        "(() => { const ws = global.display.get_tab_list(Meta.TabList.NORMAL_ALL, "
         "null); const w = ws.find(w => w.get_title() === 'Ferrum GNOME App'); "
         "if (!w) return false; w.move_resize_frame(true, 60, 70, 520, 400); "
         "return true; })()")
@@ -503,7 +505,7 @@ def phase_window_management(ctx: Ctx, wx: int, wy: int, ww: int, wh: int) -> dic
     # --- maximize / restore through Mutter's maximized state.
     ok, _ = shell_eval(
         ctx,
-        "(() => { const ws = global.display.get_tab_list(Meta.TabList.NORMAL, "
+        "(() => { const ws = global.display.get_tab_list(Meta.TabList.NORMAL_ALL, "
         "null); const w = ws.find(w => w.get_title() === 'Ferrum GNOME App'); "
         "if (!w) return false; w.maximize(Meta.MaximizeFlags.BOTH); "
         "return true; })()")
@@ -527,7 +529,7 @@ def phase_window_management(ctx: Ctx, wx: int, wy: int, ww: int, wh: int) -> dic
 
     ok, _ = shell_eval(
         ctx,
-        "(() => { const ws = global.display.get_tab_list(Meta.TabList.NORMAL, "
+        "(() => { const ws = global.display.get_tab_list(Meta.TabList.NORMAL_ALL, "
         "null); const w = ws.find(w => w.get_title() === 'Ferrum GNOME App'); "
         "if (!w) return false; w.unmaximize(Meta.MaximizeFlags.BOTH); "
         "return true; })()")
@@ -609,7 +611,7 @@ def phase_workspace(ctx: Ctx, wx: int, wy: int, ww: int, wh: int) -> dict:
         ctx.fail("no app window to move to the second workspace")
     ok, _ = shell_eval(
         ctx,
-        "(() => { const ws = global.display.get_tab_list(Meta.TabList.NORMAL, "
+        "(() => { const ws = global.display.get_tab_list(Meta.TabList.NORMAL_ALL, "
         "null); const w = ws.find(w => w.get_title() === 'Ferrum GNOME App'); "
         "if (!w) return false; const ws2 = global.workspace_manager."
         "get_workspace_by_index(1); w.change_workspace(ws2); "
@@ -666,14 +668,10 @@ def phase_settings(ctx: Ctx, wx: int, wy: int, ww: int, wh: int) -> dict:
         ctx.report.setdefault("gnome_use", {})["settings"] = report
         return report
     start = len(ctx.all_text(ctx.s))
-    ok, out = shell_eval(
-        ctx,
-        "Main.overview.hide(); "
-        "GLib.spawn_command_line_async('/disk/bin/gnome-control-center system'); "
-        "true")
-    if not ok:
+    out = shell_call(ctx, "LaunchSettings", ["system"])
+    if b"Error:" in out:
         ctx.fail("starting gnome-control-center from the Shell failed: "
-                 + out[:400])
+                 + out[-1500:].decode(errors="replace"))
     # Wait for the control center's own window to appear in the shell list.
     def has_settings(s):
         for win in s.get("windows", []):
@@ -722,7 +720,7 @@ def phase_settings(ctx: Ctx, wx: int, wy: int, ww: int, wh: int) -> dict:
 def phase_shell_dbus(ctx: Ctx, wx: int, wy: int, ww: int, wh: int) -> dict:
     """The Shell's own D-Bus interfaces answer real requests."""
     report: dict = {"stage": "shell-dbus"}
-    # 1. org.gnome.Shell.Eval (enabled by the packaged automation module).
+    # 1. org.gnome.Shell.Eval (enabled by the packaged test extension).
     ok, val = eval_shell(ctx, "Main.overview.visible")
     # The shell only answers Eval for its development-sender allowlist
     # (org.gnome.Settings / org.gnome.SettingsDaemon.MediaKeys) unless unsafe
@@ -914,35 +912,52 @@ def phase_lock(ctx: Ctx, wx: int, wy: int, ww: int, wh: int) -> dict:
 
 
 def phase_inhibit(ctx: Ctx, wx: int, wy: int, ww: int, wh: int) -> dict:
-    """A real logind suspend inhibitor prevents the idle/suspend path."""
+    """A real logind suspend inhibitor is held for the session's lifetime.
+
+    The D-Bus method returns a UNIX_FD, which gdbus cannot request (it does
+    not negotiate FD passing), so the gate uses the native `loginctl inhibit`
+    client, which asks for the fd and keeps the inhibitor open for a bounded
+    hold.  Then it verifies the inhibitor is visible through ListInhibitors
+    and that CanSuspend honestly reports sleep as unavailable."""
     report: dict = {"stage": "inhibit"}
-    text = ctx.gdbus(ctx, "org.freedesktop.login1", "/org/freedesktop/login1",
-                     "org.freedesktop.login1.Manager.Inhibit",
-                     ["sleep", "ferrum-gnome-gate", "desktop-use gate",
-                      "block"], 180)
-    report["inhibit_reply"] = text.decode("utf-8", "replace")[-200:].strip()
-    if b"Error:" in text:
-        ctx.fail("logind Inhibit(sleep) failed: " + report["inhibit_reply"])
-    if b"h" not in text and b"unix" not in text.lower():
-        # The reply is a UNIX_FD handle ('h'); the serial line shows it as a
-        # number.  Any non-error reply means the inhibitor is held.
-        pass
-    listing = ctx.gdbus(ctx, "org.freedesktop.login1",
-                       "/org/freedesktop/login1",
-                       "org.freedesktop.login1.Manager.ListInhibitors", [], 180)
+    start = len(ctx.all_text(ctx.s))
+    # 120 s of hold is longer than any single later phase and short enough
+    # that the gate cannot hang on it; the pid is recorded and released by
+    # the phase's own hold window.
+    ctx.s.serial.send(
+        "spawn /bin/loginctl inhibit --what sleep --who ferrum-gnome-gate "
+        "--why 'desktop-use gate' --mode block --hold-ms 120000")
+    end = time.time() + 180
+    ready = b""
+    while time.time() < end:
+        text = ctx.all_text(ctx.s)[start:]
+        if b"LOGINCTL-INHIBIT-READY" in text or b"LOGINCTL-ERROR" in text:
+            ready = text
+            break
+        time.sleep(1)
+    report["ready"] = ready[-400:].decode("utf-8", "replace").strip()
+    if b"LOGINCTL-INHIBIT-READY" not in ready:
+        ctx.fail("loginctl inhibit did not hold a suspend inhibitor: "
+                 + report["ready"])
+    listing = ctx.gdbus_system(
+        ctx, "org.freedesktop.login1", "/org/freedesktop/login1",
+        "org.freedesktop.login1.Manager.ListInhibitors", [], 180)
     listing_text = listing.decode("utf-8", "replace")
     report["listed"] = "ferrum-gnome-gate" in listing_text
     if not report["listed"]:
         ctx.fail("logind does not list the inhibitor: "
                  + listing_text[-1500:])
     # CanSuspend must honestly report that sleep is blocked, not pretend it
-    # succeeded.
-    can = ctx.gdbus(ctx, "org.freedesktop.login1", "/org/freedesktop/login1",
-                    "org.freedesktop.login1.Manager.CanSuspend", [], 120)
+    # succeeded.  This logind answers "na" (no suspend support), which is also
+    # a truthful refusal but a different one; record the exact value.
+    can = ctx.gdbus_system(
+        ctx, "org.freedesktop.login1", "/org/freedesktop/login1",
+        "org.freedesktop.login1.Manager.CanSuspend", [], 120)
     report["can_suspend"] = can.decode("utf-8", "replace")[-100:].strip()
     if b"(true" in can or b"yes" in can:
         ctx.fail("logind CanSuspend reported yes while a block inhibitor is "
                  "held: " + report["can_suspend"])
-    ctx.out(f"  PASS logind suspend inhibitor held; CanSuspend={report['can_suspend']}")
+    ctx.out("  PASS logind suspend inhibitor held; CanSuspend="
+            + report["can_suspend"])
     ctx.report.setdefault("gnome_use", {})["inhibit"] = report
     return report
