@@ -1685,6 +1685,7 @@ def main() -> int:
                 b"PARITY-SEAL-EXEC-OK", b"PARITY-MFD-NOEXEC-OK",
                 b"PARITY-CFR-XDEV-OK",
                 b"PARITY-RSEQ-OK", b"PARITY-RSEQ-ERR-OK",
+                b"PARITY-TEE-FLAGS-OK", b"PARITY-VMSPLICE-FLAGS-OK",
                 b"PARITY-VMA-OK", b"PARITY-STATX-OK", b"PARITY-OK",
             ):
                 if marker not in out_parity:

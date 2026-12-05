@@ -572,6 +572,76 @@ static void test_rseq(void) {
     }
 }
 
+static void test_splice_flags(void) {
+    /* Linux accepts every defined splice hint bit (0x1..0x8) on tee(2) and
+     * vmsplice(2) and rejects undefined bits (>=0x10) with EINVAL.  Being
+     * stricter than the target kernel breaks callers that pass a shared flag
+     * word; a 7.0 host confirms 0x1..0x8 succeed. */
+#ifndef SPLICE_F_MOVE
+#define SPLICE_F_MOVE 1
+#endif
+#ifndef SPLICE_F_NONBLOCK
+#define SPLICE_F_NONBLOCK 2
+#endif
+#ifndef SPLICE_F_MORE
+#define SPLICE_F_MORE 4
+#endif
+#ifndef SPLICE_F_GIFT
+#define SPLICE_F_GIFT 8
+#endif
+    int p1[2], p2[2];
+    if (pipe(p1) != 0 || pipe(p2) != 0) {
+        printf("PARITY-SKIP splice-flags (pipe errno=%d)\n", errno);
+        return;
+    }
+    CHECK_RET(write(p1[1], "abcde", 5), 5, "splice-flags fill");
+    unsigned bits[] = {SPLICE_F_MOVE, SPLICE_F_NONBLOCK, SPLICE_F_MORE,
+                       SPLICE_F_GIFT};
+    int ok = 1;
+    for (unsigned i = 0; i < sizeof(bits) / sizeof(bits[0]); i++) {
+        errno = 0;
+        /* tee leaves the source intact, so repeating is safe. */
+        if (syscall(SYS_tee, p1[0], p2[1], 1, bits[i]) != 1) {
+            ok = 0;
+        }
+    }
+    errno = 0;
+    if (syscall(SYS_tee, p1[0], p2[1], 1, 0x10) != -1 || errno != EINVAL) {
+        ok = 0;
+    }
+    if (!ok) {
+        printf("PARITY-FAIL tee flag set\n");
+        failures++;
+    } else {
+        printf("PARITY-TEE-FLAGS-OK\n");
+    }
+    /* vmsplice accepts the same set; each call appends 1 byte to p2. */
+    ok = 1;
+    char b = 'Z';
+    struct iovec_local {
+        void *base;
+        size_t len;
+    } iv = {&b, 1};
+    for (unsigned i = 0; i < sizeof(bits) / sizeof(bits[0]); i++) {
+        errno = 0;
+        if (syscall(SYS_vmsplice, p2[1], &iv, 1, bits[i]) != 1) ok = 0;
+    }
+    errno = 0;
+    if (syscall(SYS_vmsplice, p2[1], &iv, 1, 0x10) != -1 || errno != EINVAL) {
+        ok = 0;
+    }
+    if (!ok) {
+        printf("PARITY-FAIL vmsplice flag set\n");
+        failures++;
+    } else {
+        printf("PARITY-VMSPLICE-FLAGS-OK\n");
+    }
+    close(p1[0]);
+    close(p1[1]);
+    close(p2[0]);
+    close(p2[1]);
+}
+
 static void test_sched_util_clamp(void) {
     struct sched_attr_local a;
     memset(&a, 0, sizeof(a));
@@ -633,6 +703,7 @@ int main(void) {
     test_memfd_seal_exec();
     test_copy_file_range_xdev();
     test_rseq();
+    test_splice_flags();
     test_sched_util_clamp();
 
     printf("PARITY-VMA-OK\n");

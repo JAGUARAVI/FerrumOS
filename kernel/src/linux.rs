@@ -13643,9 +13643,13 @@ fn sys_tee(r: &LinuxRegs) -> i64 {
     let out_fd = r.rsi as i32;
     let len = (r.rdx as usize).min(DATA_MOVE_MAX);
     let flags = r.r10 as u32;
-    // tee(2) only gives SPLICE_F_NONBLOCK a meaning.  Linux rejects every
-    // other splice flag bit for this call rather than ignoring it.
-    if flags & !SPLICE_F_NONBLOCK != 0 {
+    // tee(2) gives only SPLICE_F_NONBLOCK a meaning, but Linux accepts the
+    // other defined splice hint bits rather than rejecting them (verified
+    // against a 7.0 host: flags 0x1..0x8 all succeed and only undefined bits
+    // >= 0x10 are EINVAL).  Rejecting MOVE/MORE/GIFT was stricter than the
+    // kernel being emulated and could fail a caller that passes a shared flag
+    // word.
+    if flags & !SPLICE_FLAG_MASK != 0 {
         return EINVAL as i64;
     }
     unsafe {
@@ -35710,7 +35714,11 @@ fn sys_vmsplice(r: &LinuxRegs) -> i64 {
     let iov_ptr = r.rsi;
     let cnt = r.rdx as i64;
     let flags = r.r10;
-    if flags & !((SPLICE_F_MOVE | SPLICE_F_NONBLOCK | SPLICE_F_GIFT) as u64) != 0 {
+    // Linux accepts every defined splice hint here (0x1..0x8); only undefined
+    // bits are EINVAL (verified on a 7.0 host, where 0x4 also succeeds).  The
+    // hints are advisory for a copy-based implementation; rejecting 0x4 was
+    // stricter than the kernel being emulated.
+    if flags & !(SPLICE_FLAG_MASK as u64) != 0 {
         return EINVAL as i64;
     }
     if cnt < 0 || cnt as u64 > 1024 {
