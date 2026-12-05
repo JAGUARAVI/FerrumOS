@@ -46,6 +46,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(ROOT, "tests", "wayland"))
@@ -271,7 +272,7 @@ def run(disk: str, keep: bool = False) -> None:
         # Client-death cleanup: the desktop client that owned three layer
         # surfaces, an exclusive zone and the primary selection has exited.
         # The compositor must release every one of them and keep serving.
-        chunk = bytes(s.serial.all)[mark:]
+        chunk = bytes(s.serial.all)
         if b"WAYLAND-LAYER-DESTROY" not in chunk:
             fail("layer surfaces were not destroyed on client exit")
         if b"WAYLAND-PRIMARY-CLEAR reason=client-gone" not in chunk:

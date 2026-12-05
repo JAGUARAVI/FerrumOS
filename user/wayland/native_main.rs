@@ -63,6 +63,7 @@ extern "C" fn on_drop_clients(_sig: i32) {
     }
 }
 
+
 fn usage() -> ! {
     println!("usage: wayland-native [--socket PATH] [--width N] [--height N]");
     println!("  --fb                 present through the firmware framebuffer even when card0 exists");
@@ -441,6 +442,7 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
             }
             server.drop_all_clients();
         }
+
         polled.clear();
         polled.push(crate::PollFd::new(listener as i32, crate::POLLIN));
         for cfd in server.poll_fds() {

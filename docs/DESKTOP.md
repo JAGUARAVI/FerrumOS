@@ -546,6 +546,14 @@ vblank routing, atomic commits, async flips, hardware cursor/overlay planes,
 or a second physical CRTC. The synthetic companion head is mirrored onto the
 one virtio-gpu scanout.
 
+Runtime **hotplug is absent at the session level**. The compositor has a
+`set_companion_output(on)` path that would announce/retract the second
+`wl_output` with `wl_registry.global`/`global_remove` and `wl_surface.leave`,
+but no control surface is wired to it, and the kernel DRM driver has no
+connector hotplug event (`docs/DRIVERS.md`: "no hotplug" on the KMS side).
+The two outputs are configured at startup with `--output WxH`; adding or
+removing a head while a client is connected is not exercised by any gate.
+
 ### Window and input policy
 
 The compositor owns a small policy layer; no private protocol was added.
