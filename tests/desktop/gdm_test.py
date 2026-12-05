@@ -182,9 +182,11 @@ def run(image: str, keep: bool) -> tuple[bool, str, bytes]:
             raise w.Fail("kernel did not boot")
         out("  booted")
         start = 0
-        if not full.has_marker(s, b"gdm: autostart enabled", 0, 600):
-            s.serial.send("gdm")
-            start = len(s.serial.all)
+        # Installing `ferrum-gdm` writes /etc/gdm.enabled, so the kernel must
+        # select this greeter on its own.  A manual `gdm` command would hide a
+        # packaging/selector regression (this lane found exactly that class of
+        # bug: the flag used to land in /etc/ferrum/).
+        full.expect(s, b"gdm: autostart enabled by /disk/etc/gdm.enabled", 0, 900)
         full.expect(s, b"GDM-READY", start, 900)
         full.expect(s, b"GDM-LOGIND-READY", start, 900)
         full.expect(s, b"WAYLAND-READY", start, 600)

@@ -550,9 +550,11 @@ def run(work: str, image: str, keep: bool) -> tuple[bool, str, bytes]:
             raise w.Fail("kernel did not boot")
         out("  booted")
         start = 0
-        if not has_marker(s, b"sddm: autostart enabled", 0, 600):
-            s.serial.send("sddm")
-            start = len(s.serial.all)
+        # Installing `ferrum-sddm` writes /etc/sddm.enabled, so the kernel must
+        # select this greeter on its own.  A manual `sddm` command would hide a
+        # packaging/selector regression (this lane found one: the flag used to
+        # land in /etc/ferrum/, which shell.rs never checks).
+        expect(s, b"sddm: autostart enabled by /disk/etc/sddm.enabled", 0, 900)
         expect(s, b"SDDM-READY", start, 900)
         expect(s, b"SDDM-LOGIND-READY", start, 900)
         expect(s, b"WAYLAND-READY", start, 600)
