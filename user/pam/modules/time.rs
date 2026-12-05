@@ -232,7 +232,15 @@ unsafe fn allowed(user: &[u8], service: &[u8], tty: &[u8]) -> Option<bool> {
     let path: &[u8] = b"/etc/security/time.conf";
     let mut buf = [0u8; MAX_CONFIG];
     let mut found = false;
-    let now = clock_realtime_ns() / 1_000_000_000;
+    // Time-of-day policy is a security decision: use the authoritative
+    // clock_gettime syscall, not the vDSO extrapolation, which a freshly
+    // spawned process may read stale.
+    let mut ts = Timespec::zeroed();
+    let now = if clock_gettime(CLOCK_REALTIME, &mut ts) == 0 && ts.tv_sec > 0 {
+        ts.tv_sec as u64
+    } else {
+        clock_realtime_ns() / 1_000_000_000
+    };
     let (day_index, minutes) = civil_day_minutes(now as u64);
     for prefix in [&b"/disk/etc/security/time.conf"[..], path] {
         let Some(n) = read_file(prefix, &mut buf) else {

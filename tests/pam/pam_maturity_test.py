@@ -223,6 +223,8 @@ def run_one(mode: str, work: str, keep: bool) -> tuple[bool, str, bytes]:
         print(f"  {tag}: PASS pam_mkhomedir home + skel", flush=True)
 
         # ---- pam_faillock unlock_time resets the tally ------------------
+        # The window is measured from the authoritative realtime clock, so a
+        # shell `sleep 21` (unlock_time=20) must clear it.
         # pamlock has deny=2 unlock_time=20; two failures lock, a third
         # failure after expiry must count as the *first* of a new window, so
         # a second post-expiry failure locks again rather than a wrong-password

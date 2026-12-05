@@ -299,9 +299,12 @@ $(LINUX_FIXTURE): compat/linux_hello.S compat/linux_hello.ld compat/build-fixtur
 	@mkdir -p compat/artifacts
 	@sh compat/build-fixture.sh >/dev/null
 
+# The stamp changes only when the initrd *bytes* change.  It must not be
+# touched on an identical rebuild: the kernel target compares its mtime, and
+# a touch would force a relink for an unchanged image.
 $(INITRD_STAMP): $(INITRD)
 	@sha256sum $(INITRD) | cut -d' ' -f1 > $@.tmp
-	@if cmp -s $@.tmp $@; then rm -f $@.tmp; touch $@; else mv $@.tmp $@; fi
+	@if cmp -s $@.tmp $@; then rm -f $@.tmp; else mv $@.tmp $@; fi
 
 $(KERNEL_BIN): $(INITRD_STAMP) $(KERNEL_SRCS) $(LINUX_FIXTURE)
 	@mkdir -p $(BUILD)
