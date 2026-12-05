@@ -1,0 +1,11 @@
+== full C/C++ runtime (musl + libc++)
+ferrum-musl: /home/ubuntu/ferrum-worktrees/toolchain-full/tools/ferrum-sdk/build/musl/libc.a (2471180 bytes), headers in /home/ubuntu/ferrum-worktrees/toolchain-full/tools/ferrum-sdk/build/musl/include
+ferrum-cxx: /home/ubuntu/ferrum-worktrees/toolchain-full/tools/ferrum-sdk/build/cxx/libunwind.a (116626 bytes), /home/ubuntu/ferrum-worktrees/toolchain-full/tools/ferrum-sdk/build/cxx/libc++abi.a (516970 bytes), /home/ubuntu/ferrum-worktrees/toolchain-full/tools/ferrum-sdk/build/cxx/libc++.a (1803852 bytes)
+== in-guest C compiler (TinyCC)
+ferrum-tcc: /home/ubuntu/ferrum-worktrees/toolchain-full/tools/ferrum-sdk/build/tcc/tcc (523032 bytes), sysroot in /home/ubuntu/ferrum-worktrees/toolchain-full/tools/ferrum-sdk/build/tcc/sysroot
+== in-guest C compiler gate (BIOS + UEFI)
+PASS bios: PASS (compiler ran in the guest; 3 compile+run cases, -c and object link)
+  log: /home/ubuntu/ferrum-worktrees/toolchain-full/build/sdk-cc-bios.log  (125.8s)
+PASS uefi: PASS (compiler ran in the guest; 3 compile+run cases, -c and object link)
+  log: /home/ubuntu/ferrum-worktrees/toolchain-full/build/sdk-cc-uefi.log  (216.0s)
+SDK-CC-GUEST: PASS (2 firmware target(s))

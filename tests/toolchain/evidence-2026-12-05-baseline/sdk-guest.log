@@ -1,0 +1,38 @@
+== build native SDK sysroot
+sdk sysroot: /home/ubuntu/ferrum-worktrees/toolchain-full/tools/ferrum-sdk/sysroot
+== native SDK host gate (ELF/ABI, syscall table, no Linux surface)
+  build hello.c -> build/sdk/hello
+  build fileio.c -> build/sdk/fileio
+  build alloc.c -> build/sdk/alloc
+  build cxx.cpp -> build/sdk/cxx
+  build tls.c -> build/sdk/tls
+  build rust.rs -> build/sdk/rust
+  build rust-tls.rs -> build/sdk/rust-tls
+  build ../abitest.c -> build/sdk/abitest
+  build ../alloctest.c -> build/sdk/alloctest
+PASS ELF/ABI guard: 9 programs static native ET_EXEC
+  layout hello.c: entry 0x10000400000, text 24630 B RX, data 2696 B RW, TLS=no, 39104 B
+  layout fileio.c: entry 0x10000400000, text 26230 B RX, data 2696 B RW, TLS=no, 39104 B
+  layout alloc.c: entry 0x10000400000, text 26966 B RX, data 2684 B RW, TLS=no, 39104 B
+  layout cxx.cpp: entry 0x10000400000, text 26784 B RX, data 2732 B RW, TLS=no, 40936 B
+  layout tls.c: entry 0x10000400000, text 24854 B RX, data 2832 B RW, TLS=yes, 42192 B
+  layout rust.rs: entry 0x10000400000, text 33215 B RX, data 2796 B RW, TLS=no, 53952 B
+  layout rust-tls.rs: entry 0x10000400000, text 22528 B RX, data 2744 B RW, TLS=yes, 40928 B
+  layout ../abitest.c: entry 0x10000400000, text 29638 B RX, data 2684 B RW, TLS=no, 43736 B
+  layout ../alloctest.c: entry 0x10000400000, text 25398 B RX, data 2684 B RW, TLS=no, 39104 B
+PASS GUARD NEGATIVE: PASS (7 rejected, 1 accepted)
+PASS ABI tables: 32 syscall numbers agree with kernel/src/syscall.rs
+PASS no Linux ABI surface in 46 SDK sources and 9 binaries
+PASS samples are freestanding / no_std
+SDK: PASS (9 programs: ../abitest.c, ../alloctest.c, alloc.c, cxx.cpp, fileio.c, hello.c, rust-tls.rs, rust.rs, tls.c)
+   Compiling ffs2-core v0.1.0 (/home/ubuntu/ferrum-worktrees/toolchain-full/ffs2/core)
+   Compiling ffs2-fsck v0.1.0 (/home/ubuntu/ferrum-worktrees/toolchain-full/ffs2/fsck)
+   Compiling ffs2-writer v0.1.0 (/home/ubuntu/ferrum-worktrees/toolchain-full/ffs2/writer)
+   Compiling hostfs v0.1.0 (/home/ubuntu/ferrum-worktrees/toolchain-full/hostfs)
+    Finished `release` profile [optimized] target(s) in 3m 55s
+== native SDK guest gate (BIOS + UEFI)
+PASS bios: PASS (9 programs + Linux-number negative control, native ABI)
+  log: /home/ubuntu/ferrum-worktrees/toolchain-full/build/sdk-guest-bios.log  (135.8s)
+PASS uefi: PASS (9 programs + Linux-number negative control, native ABI)
+  log: /home/ubuntu/ferrum-worktrees/toolchain-full/build/sdk-guest-uefi.log  (241.4s)
+SDK-GUEST: PASS (2 firmware target(s))
