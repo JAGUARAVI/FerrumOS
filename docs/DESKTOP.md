@@ -426,6 +426,17 @@ Clipboard gaps: no primary selection, images or rich MIME conversion, manager
 or history, DnD source/target UI, external-toolkit clipboards, input method or
 accessibility (AT-SPI).
 
+Broker gates and their evidence (all run on the merged tree, TCG, one QEMU
+at a time): `make test-dbus` (BIOS+UEFI, native protocol selftest, 144
+checks), `make test-dbus-full` (real libdbus-1 client, activation,
+Properties/ObjectManager, notifications), `make test-dbus-services`
+(system+session buses, `.busconfig` allow/deny, GDBus, fd-in-reply, argN
+match rules, monitor mode), `make test-dbus-glib` (host `gdbus`
+call/introspect/monitor driven through the Linux ABI plus an activated GLib
+service, PropertiesChanged and BecomeMonitor) and `make test-dbus-desktop`
+(NetworkManager/UPower/Accounts/PolicyKit/ColorManager/portal, BIOS; UEFI is
+the same test without `--no-uefi`).
+
 Evidence: `user/wayland/compositor.rs`, `user/desktop/toolkit.rs`,
 `user/desktop/shell.rs` (`notes_key`), `kernel/src/clipboard.rs`,
 `kernel/src/unix_socket.rs`, `kernel/src/memfd.rs`,
