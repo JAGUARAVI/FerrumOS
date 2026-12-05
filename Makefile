@@ -171,7 +171,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
                boot/uefi/uefi.ld tools/build_uefi.sh
 
 .PHONY: all image userland initrd kernel uefi bios esp run run-uefi hostfs \
-        test test-bios test-uefi test-selftest check-stack test-stack test-fs test-fs-ahci test-ext4 test-exfat test-ntfs test-4kn test-fat12-16 test-ffs2 test-ffs2-rw test-ffs2-snap test-ffs2-perf test-largefile test-vfs-dynamic ffs2-tools ffs2-image ffs2-inspect test-net test-net-e1000e test-net-msix test-net-rtl8139 test-net-link test-net-vlan test-ipv6 test-linux test-aslr test-settings test-vfs-tools \
+        test test-bios test-uefi test-selftest check-stack test-stack test-fs test-fs-ahci test-ext4 test-exfat test-ntfs test-4kn test-fat12-16 test-ffs2 test-ffs2-rw test-ffs2-snap test-ffs2-perf test-largefile test-vfs-dynamic ffs2-tools ffs2-image ffs2-inspect test-net test-net-e1000e test-net-msix test-net-maturity test-net-ab test-net-rtl8139 test-net-link test-net-vlan test-ipv6 test-linux test-aslr test-settings test-vfs-tools \
         test-evdev test-threads test-gui test-gui-uefi test-browser test-browser-tls test-browser-http2 test-browser-img test-browser-external test-usb \
         test-modules test-swap \
         test-usb-storage test-usb-hub test-usb3 test-wifi test-net-sockets test-tcp-server test-tcp-m4 test-irq test-smp test-shell test-shelljobs test-svcd test-shell-edit test-userland test-larp test-status test-tui test-flex-opentui test-cwd test-ls-bigdir test-name-max test-nativejs test-dom test-security test-auth test-pkg test-pkg-host test-pkg-repo test-pkg-large-read gui screenshot verify check-docs clean distclean help \ test-pam test-pam-session test-pam-maturity test-dm test-dm-hyprland test-dm-sddm test-dm-sway test-dm-gnome test-dm-x11 test-sddm-full test-gdm-full \
@@ -1736,6 +1736,22 @@ test-ipv4-frag: $(BIOS_IMG)
 	@echo "== IPv4 fragmentation/reassembly (BIOS, e1000, TCG)"
 	@set -eu; python3 tests/net/ipv4_frag_test.py --image $(BIOS_IMG) --mode bios
 
+# TCP/IP maturity: SACK/pacing/keepalive/cork/PMTU/UDP-ICMP/socket-option
+# kernel self-test, then the software loss/reorder injector must still deliver
+# a real 512 KiB upload and the option matrix must round-trip.  BIOS e1000.
+test-net-maturity: $(BIOS_IMG) hostfs
+	@echo "== TCP/IP maturity + loss/reorder injector (BIOS, e1000, TCG)"
+	@set -eu; python3 tests/net/tcp_loss_test.py --mode bios
+
+# Before/after throughput + request-latency table.  Pass BEFORE_IMG=... to
+# compare a pre-change artifact tree; without it only the 'after' row is
+# measured.
+test-net-ab: $(BIOS_IMG) hostfs
+	@echo "== network A/B throughput + latency (BIOS, e1000, TCG)"
+	@set -eu; python3 tests/net/net_ab_bench.py \
+	    $(if $(BEFORE_IMG),--before-img $(BEFORE_IMG)) \
+	    --after-img $(BIOS_IMG) --label after --tag $${NET_AB_TAG:-latest}
+
 test-net-e1000e: $(BIOS_IMG)
 	@echo "== network end-to-end test (BIOS, 82574L/e1000e, TCG)"
 	@set -eu; FERRUM_NIC_MODEL=e1000e python3 tests/net/net_test.py \
@@ -2324,6 +2340,8 @@ help:
 	@echo "  make test-uefi     UEFI suite only   (build/test-uefi.log)"
 	@echo "  make test-selftest harness selftest against a mock guest"
 	@echo "  make test-net      network end-to-end test (e1000, ping, HTTP, DNS)"
+	@echo "  make test-net-maturity  SACK/keepalive/cork/PMTU/options + loss injector"
+	@echo "  make test-net-ab    before/after throughput + latency table"
 	@echo "  make test-net-e1000e  network end-to-end test on QEMU 82574L/e1000e"
 	@echo "  make test-net-msix  e1000e MSI-X + checksum offload (BIOS+UEFI)"
 	@echo "  make test-net-rtl8139 network end-to-end test on QEMU RTL8139 (BIOS+UEFI)"

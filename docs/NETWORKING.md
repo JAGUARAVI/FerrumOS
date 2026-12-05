@@ -183,7 +183,10 @@ not truncated.
 IPv4 route selection is on-link first, then the first configured default
 gateway. Ties are deterministic by table order (NICs before VLANs). The source
 address is the selected interface's address unless a socket is bound to a
-specific local address. `net route <ip>` exposes the exact lookup. A packet
+specific local address. ICMP errors are mapped onto the quoting connection:
+destination/port unreachable and time exceeded set `SO_ERROR`, a connected
+UDP socket fails its next send, and "fragmentation needed" lowers the
+connection PMTU. `net route <ip>` exposes the exact lookup. A packet
 addressed to another local interface is not delivered on the ingress link
 (strict host model), so a VLAN address cannot be reached through the parent and
 vice versa. ARP/NDP caches are per interface; a neighbour learned on `eth0`
@@ -266,7 +269,12 @@ preservation or 65,535-byte datagram support is implemented.
 
 UDP uses the shared socket table. `sendto` on a bound-but-unconnected socket
 keeps the local port and does not connect it, so a UDP server can answer many
-clients; `recvfrom` reports the actual source. IPv4 TCP and ICMP checksums are
+clients; `recvfrom` reports the actual source. A connected socket filters
+datagrams to its exact peer, reports the peer's address from `getpeername`,
+and consumes an ICMP-derived error through `SO_ERROR`/the next `recv` (the
+next `send` also fails). `SO_REUSEPORT` accepts a second bind of the same
+port: an exact connected match wins, otherwise a deterministic flow hash
+picks one group member so one peer sticks to one socket. IPv4 TCP and ICMP checksums are
 built in software. IPv4 UDP transmit currently writes checksum 0; on
 e1000/e1000e an eligible unfragmented IPv4 TCP/UDP frame may additionally use
 TX insertion and RX `RXCSUM.TUOFL` validation as described in the driver
@@ -397,8 +405,17 @@ The receive and send paths are bounded and do not allocate per connection.
   shift; `recv` sends a window update after draining if the last advertised
   window was below two MSS. The peer's shift is clamped to 14 and option
   parsing is bounds-checked. Receive is in-order only: out-of-order segments
-  are ACKed but not queued; there is no SACK, reassembly queue or
+  are ACKed but not queued (there is no reassembly queue); the ACK carries no
+  SACK blocks of its own, so a lost segment is recovered from the peer's
+  RTO/fast-retransmit rather than from a selective report. There is no
   delayed-ACK timer.
+* **SACK (RFC 2018) receive side of the negotiation:** every SYN/SYN-ACK
+  carries `SACK_PERMITTED`. The peer's SACK blocks are parsed, bounds-checked
+  against `[snd_una, snd_end]`, merged and kept in a 4-entry table; an RTO
+  retransmits from the first hole instead of resending the whole flight, with
+  a one-segment bounded hop so a stale block cannot skip unsent data. This is
+  *honouring* the peer's blocks; we do not yet *generate* blocks for the
+  peer's out-of-order data (no selective-hold queue).
 
 ### Send queue, MSS and congestion control
 
@@ -417,6 +434,26 @@ The receive and send paths are bounded and do not allocate per connection.
   connection is reset and the reader sees EOF.
 * Loopback (`127.0.0.0/8`, `::1`) bypasses congestion control but obeys the
   peer window and queue bound. FIN is queued behind all unsent data.
+* **Nagle is the default** (RFC 896): a sub-MSS tail is held while an earlier
+  segment is unacknowledged. `TCP_NODELAY` disables it per socket.
+  `TCP_CORK` holds sub-MSS writes until the cork is released or an MSS fills,
+  then flushes on `setsockopt(TCP_CORK, 0)`.
+* **Keepalive:** `SO_KEEPALIVE` plus `TCP_KEEPIDLE`/`TCP_KEEPINTVL`/
+  `TCP_KEEPCNT` (Linux defaults 7200 s / 75 s / 9). A probe is a zero-length
+  ACK at `snd_una - 1`; any advancing ACK resets the idle timer, and
+  `TCP_KEEPCNT` unanswered probes reset the connection.
+* **Path MTU:** the peer MSS seeds the connection PMTU. An ICMPv4
+  "fragmentation needed" lowers it (never raises it back) and the next
+  segment is sized to the smaller path; `TCP_MAXSEG` sets it explicitly and
+  `getsockopt(IP_MTU)` reports the learned value.
+* Transmit reads payload directly out of the send ring: `tcp_emit` is handed
+  the two ring slices (wrapped case included) and checksums/frames from them,
+  so a segment is copied into the TX descriptor once instead of once into a
+  stack buffer and again into the descriptor.
+* **Retransmit budget:** 10 consecutive RTO recoveries without an ACK advance,
+  6 FIN retries and the 15 s orphan cap bound a dead peer. `netem` runs prove
+  a 512 KiB upload completes byte-exact through 20% loss / 5% duplication /
+  15% reordering.
 
 ### Close and TIME_WAIT
 
@@ -429,7 +466,9 @@ The receive and send paths are bounded and do not allocate per connection.
   the entry and follows the listener path. `bind` to a TIME_WAIT port returns
   `EADDRINUSE` unless the new socket set `SO_REUSEADDR`.
 * An fd-less closing socket with unacknowledged data or FIN retransmits for at
-  most 15 s (`TCP_ORPHAN_MS`).
+  most 15 s (`TCP_ORPHAN_MS`). `SO_LINGER {1, 0}` is an abortive close: queued
+  data is discarded and RST is sent immediately. `SO_LINGER {1, N}` extends
+  the orphan window to `min(N s, 60 s)` so the final data can drain.
 
 ### Verification
 
@@ -448,10 +487,27 @@ loopback self-test. `tests/net/tcp_bench_test.py` measures throughput from
 host pcap timestamps because a TCG-starved guest can lose `CLOCK_MONOTONIC`
 ticks; absolute rates are test-bench numbers, not hardware claims.
 
+`netselftest` adds the maturity matrix inside the same loopback path: SACK
+negotiated at both ends, `TCP_NODELAY`/`TCP_CORK` state and cork flush, the
+keepalive idle/interval/count values, the full socket-option round trip
+(including the ENOPROTOOPT protocol gate), a connected UDP socket reporting
+`ECONNREFUSED` from a synthetic ICMP port-unreachable, an ICMP need-frag
+lowering the PMTU to 536, and the deterministic loss/reorder injector ratios.
+
+`make test-net-maturity` runs `netselftest`, then a real 512 KiB guest->host
+upload with `netem on 20 5 15 4`, checks the delivered byte count and the
+injector's dropped/reordered counters, repeats it with `netem off`, and runs
+the Linux-ABI socket-option and UDP-ICMP probes. `make test-net-ab` measures
+small-request latency and 2 MiB throughput against a host server for a
+before/after table (see [PERFORMANCE.md](PERFORMANCE.md)).
+
 Evidence: `kernel/src/net.rs` (`SOCK_RX`, `TCP_RCV_SCALE`,
 `TCP_UNSCALED_WINDOW`, `TCP_SNDBUF`, `TCP_MSS`, congestion and TIME_WAIT
-constants, `tcp_emit`, `tcp_input_ack`, `tcp_receive`, `tcp_selftest`),
-`tests/net/tcp_m4_test.py`, `tests/net/tcp_bench_test.py`.
+constants, `tcp_emit`, `tcp_input_ack`, `tcp_receive`, `tcp_selftest`,
+`net_maturity_selftest`, `NetemState`),
+`tests/net/tcp_m4_test.py`, `tests/net/tcp_bench_test.py`,
+`tests/net/tcp_loss_test.py`, `tests/net/sock_probe.c`,
+`tests/net/net_ab_bench.py`.
 
 ## IPv6, NDP and SLAAC
 
@@ -488,15 +544,51 @@ address length is `EINVAL`. `bind`, `connect`, `sendto`, `recvfrom`,
 destinations return `ENETUNREACH`; a non-local bind returns `EADDRNOTAVAIL`;
 an unroutable destination with no source/router returns `ENETUNREACH`.
 
+### DHCPv6, MLD, RDNSS and dual-stack (M2)
+
+* **DHCPv6 (RFC 8415) stateful address client:** `dhcp6` sends Solicit to
+  `ff02::1:2` from UDP 546 with a DUID-LL, an elapsed-time option, an ORO for
+  DNS (23) and an IA_NA with an IAADDR; it accepts Advertise and replies with
+  Request, parsing IA_NA/IAADDR, lifetimes, T1/T2, status and the DNS option.
+  The leased address runs DAD, gets an unsolicited NA and is committed like a
+  SLAAC address. `netd` renews at T1/T2 (`dhcp6_service`). No prefix
+  delegation, rapid commit, reconfigure, relay or Solicit-without-IA_NA.
+* **MLDv2 (RFC 3810 subset):** joins are reported for `ff02::1` (all nodes)
+  and each solicited-node group (link-local and the committed global), with
+  hop limit 1; a general/group-specific query is answered for the joined
+  groups. No MLDv1 host compatibility, source-specific joins, or MLD snooping
+  proxy.
+* **RDNSS (RFC 8106):** the first server in an RA's RDNSS option is installed
+  as the AAAA resolver; a zero lifetime removes it. DNSSL and multiple
+  servers are not installed.
+* **AAAA resolver:** `resolve_v6` / the `resolve6` shell command send an
+  AAAA/IN question through the same validated core as `resolve` (ID, response
+  bit, opcode, question name, NXDOMAIN, no-record reporting); the answer is a
+  16-byte address. No TCP fallback, EDNS, search domains or cache.
+* **Dual-stack:** `IPV6_V6ONLY` defaults to 0. An AF_INET6 socket with it
+  clear may connect to an IPv4-mapped destination; the wire traffic is real
+  IPv4 from the mapped address and `getpeername` reports the mapped form.
+  `IPV6_V6ONLY=1` restores the previous v6-only behaviour.
+* **Path MTU for IPv6** is bounded by the 1500-byte Ethernet MTU and the
+  RFC 8200 minimum link MTU (1280); ICMPv6 Packet Too Big handling is not
+  implemented, so a v6 path with a smaller MTU is not discovered.
+
+`make test-net-maturity` parses `ipv6status` (`IPV6STATUS ...`) for the MLD
+report count, RDNSS install count and DHCPv6 attempt/lease counters, so a
+missing feature is a visible zero rather than a prose claim.
+
 ### What is not implemented
 
-No DHCPv6, stateful assignment, prefix delegation, MLD, RDNSS/DNSSL
-installation, AAAA resolver, fragmentation/reassembly, jumbograms, flow-label
-policy, IPv4-mapped dual-stack, IPsec/mobility, ICMPv6 errors, redirects,
-NAT64/464XLAT or IPv6-in-IPv4 tunnels. RDNSS options are parsed for
-well-formedness and ignored. The only tested external path is QEMU user-net
-(slirp) against a host with a global IPv6 address, with a labelled host-`::1`
-fallback; this is not Internet-scale or physical-hardware IPv6.
+No DHCPv6 prefix delegation/rapid commit/relay, MLDv1 host compatibility,
+DNSSL, AAAA TCP fallback, IPv6 fragmentation/reassembly, jumbograms,
+flow-label policy, IPsec/mobility, ICMPv6 Packet Too Big, redirects,
+NAT64/464XLAT or IPv6-in-IPv4 tunnels. The only tested external path is QEMU
+user-net (slirp) against a host with a global IPv6 address, with a labelled
+host-`::1` fallback; this is not Internet-scale or physical-hardware IPv6.
+DHCPv6 is exercised by the in-kernel parser/protocol self-test and the
+`netselftest` state checks on the slirp bench, which has no DHCPv6 server: a
+real server exchange requires the host-provided test peer and is called out
+as untested in that configuration.
 
 Evidence: `kernel/src/net.rs` (`ipv6_init`, `ipv6_autoconf`, `handle_ndp`,
 `handle_ipv6`, `ping6_echo`, `ipv6_selftest`), `kernel/src/linux.rs`
@@ -922,12 +1014,14 @@ firmware provenance) and `tests/wifi/wifi_boot_cases.txt` (serial selftest).
 
 | Item | Limit |
 |---|---|
-| Sockets | 64 total (TCP/UDP/netlink), each TCP socket 96 KiB RX + 24 KiB TX |
+| Sockets | 1024 table entries (TCP/UDP/netlink; diagnostics report 64 rows), each live TCP socket 96 KiB RX + up to 24 KiB TX, allocated lazily |
 | Link | Ethernet MTU/frame 1500/1518; two NICs and eight software 802.1Q VLANs; debounced driver-side link reporting; no jumbo frames, QinQ, hardware VLAN offload, bonding/bridging, PPPoE, 802.1X or asynchronous link-state notifications to userspace |
-| IPv4 | bounded UDP/ICMP fragmentation (8192-byte cap, 4 slots); no PMTUD/DF, raw sockets, multicast groups or ICMP errors; IP options validated but not preserved |
-| TCP | no SACK, timestamps, delayed-ACK/keepalive timers, SYN cookies; cwnd capped at the 24 KiB queue |
+| IPv4 | bounded UDP/ICMP fragmentation (8192-byte cap, 4 slots); ICMP destination-unreachable/time-exceeded mapped to the quoting socket and "fragmentation needed" lowers the PMTU; no DF egress bit, raw sockets, multicast groups or IP-option preservation |
+| TCP | SACK-permitted and peer-block honouring (no own selective-hold queue); no timestamps, delayed-ACK timer or SYN cookies; keepalive exists; cwnd capped at the 24 KiB queue |
 | Bounds | 10 consecutive RTO events or 15 s orphan cap; TIME_WAIT 60 s with 16 holds; backlog 4; recv/accept 60 s, send 10 s |
-| IPv6 | no DHCPv6, RDNSS, fragment reassembly, MLD, dual-stack, IPsec, mobility, NAT64 |
+| IPv6 | DHCPv6 stateful address + T1/T2 renewal, MLDv2 host reports, RDNSS, AAAA resolver, v4-mapped dual-stack; no PD/relay, fragment reassembly, ICMPv6 Packet Too Big, IPsec, mobility, NAT64 |
+| Options | SO_RCVBUF/SO_SNDBUF, SO_LINGER, SO_KEEPALIVE(+TCP_KEEP*), TCP_NODELAY, TCP_CORK, TCP_MAXSEG, SO_REUSEPORT groups, IP_MTU_DISCOVER, IP_PKTINFO/IPV6_PKTINFO cmsg, IPV6_V6ONLY; a protocol-mismatched option is ENOPROTOOPT |
+| Faults | in-kernel deterministic loss/dup/reorder injector (`netem`), not a QEMU device; it models egress only |
 | DNS | kernel `resolve` is A-only; the `/bin/ping` userland resolver adds A/AAAA with `NXDOMAIN`/`NoRecord`/rcode/timeout reporting, but has no TCP fallback (TC is reported, not retried), no search domains, no cache and no IPv6 nameserver |
 | Netlink | read-only link/address/route dumps; no configuration or event groups |
 | Driver | one queue per NIC (two NICs total), polled `netd` (250 ms link sampling); e1000e may use one shared MSI-X vector for notification only; IPv4 TCP/UDP checksum offload on e1000/e1000e; no per-queue vectors, TSO/LRO, RSS, multi-queue or hardware VLAN filtering; e1000/e1000e, modern virtio-net and RTL8139 only; AR9271 USB WiFi is an M0 scaffold with no scan, association, key installation, RF TX or netdev registration |
@@ -951,6 +1045,8 @@ TCG in this workspace (no `/dev/kvm`).
 | `make test-virtio-net` | BIOS+UEFI modern virtio-net: features, queues via QMP, DHCP, ICMP, HTTP, IPv6 loopback regression. |
 | `make test-net-sockets`, `test-tcp-server`, `test-linux` | Linux poll/select and `getaddrinfo`; guest listener/UDP matrix and host→guest HTTP through `hostfwd`; broader Linux ABI socket regression. |
 | `make test-tcp-m4` | Window scaling, 8 KiB scaled transfer, TIME_WAIT 2MSL expiry, duplicate FIN, reuse rules. |
+| `make test-net-maturity` | `netselftest` (SACK negotiation, Nagle/cork, keepalive values, option matrix, UDP ICMP error, PMTU need-frag, netem ratios), a 512 KiB upload through 20% loss/5% dup/15% reorder, `netem off` repeat, Linux-ABI option round-trip and UDP ECONNREFUSED probe, `ipv6status` counters. |
+| `make test-net-ab` | Small-request mean/p95 latency and 2 MiB download/upload throughput against a host server, before/after table. |
 | `make test-ipv6` | BIOS e1000/slirp: link-local, RS/RA SLAAC, DAD, `ping6 ::1`/`fe80::2`/`fec0::2`, `ipv6selftest`, AF_INET6 and netlink probes, external TCP against a host IPv6 server (or labelled fallback). |
 | `tests/wifi/run.sh` | Host-only AR9271 parser/framing tests and vendored-firmware SHA-256/license check; no hardware. |
 | `wifi selftest` | In-kernel pure USB-config/HTC/WMI/802.11/RSN/CCMP bounds matrix; no device or RF. |

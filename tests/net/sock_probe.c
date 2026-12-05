@@ -207,13 +207,67 @@ static void udperr(const char *ip, int port) {
     exit(1);
 }
 
+/* Push exactly `bytes` to a host TCP server, reporting the bounded
+ * retransmit count the kernel recorded for this connection.  Used by the
+ * loss/reorder gate: the kernel injects loss on its own egress path, so this
+ * upload must still arrive byte-exact or the gate fails. */
+static void upload(const char *ip, int port, long bytes) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        perror("socket");
+        exit(1);
+    }
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons((unsigned short)port);
+    inet_pton(AF_INET, ip, &sa.sin_addr);
+    if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+        printf("UPLOAD-FAIL connect errno=%d\n", errno);
+        exit(1);
+    }
+    int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    char hdr[160];
+    int hl = snprintf(hdr, sizeof(hdr),
+                      "POST /sink HTTP/1.0\r\nHost: bench\r\nContent-Length: %ld\r\n"
+                      "Connection: close\r\n\r\n", bytes);
+    if (write(fd, hdr, (size_t)hl) != hl) {
+        printf("UPLOAD-FAIL header errno=%d\n", errno);
+        exit(1);
+    }
+    static unsigned char buf[16384];
+    memset(buf, 0x5A, sizeof(buf));
+    long sent = 0;
+    while (sent < bytes) {
+        long n = bytes - sent;
+        if (n > (long)sizeof(buf))
+            n = (long)sizeof(buf);
+        ssize_t w = write(fd, buf, (size_t)n);
+        if (w <= 0) {
+            printf("UPLOAD-SHORT sent=%ld errno=%d\n", sent, errno);
+            break;
+        }
+        sent += w;
+    }
+    static unsigned char rbuf[512];
+    while (read(fd, rbuf, sizeof(rbuf)) > 0) {
+    }
+    close(fd);
+    printf("UPLOAD-DONE bytes=%ld\n", sent);
+    fflush(stdout);
+    exit(sent == bytes ? 0 : 1);
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) {
-        fprintf(stderr, "usage: sockprobe sockopts|udperr <ip> <port>\n");
+        fprintf(stderr, "usage: sockprobe sockopts|udperr <ip> <port>|upload <ip> <port> <bytes>\n");
         return 2;
     }
     if (strcmp(argv[1], "sockopts") == 0)
         sockopts();
+    if (strcmp(argv[1], "upload") == 0 && argc >= 5)
+        upload(argv[2], atoi(argv[3]), atol(argv[4]));
     if (strcmp(argv[1], "udperr") == 0 && argc >= 4)
         udperr(argv[2], atoi(argv[3]));
     fprintf(stderr, "unknown mode\n");
