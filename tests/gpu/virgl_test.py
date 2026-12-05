@@ -842,7 +842,9 @@ def run_egl_image_gate(args, caps: dict) -> None:
                                "EGLIMG-GLES3-ABSENT" in clean)),
             ("gles3-draw", ("EGLIMG-GLES3-DRAW OK" in clean or
                             "EGLIMG-GLES3-ABSENT" in clean)),
-            ("gles3-clear", ("EGLIMG-GLES3-CLEAR-PIXEL OK" in clean or
+            # The instanced draw must change the pixel away from the clear
+            # colour; this proves the draw ran, not just that the FBO cleared.
+            ("gles3-drawn", ("EGLIMG-GLES3-DRAWN-PIXEL OK" in clean or
                              "EGLIMG-GLES3-ABSENT" in clean)),
             ("gbm-egl", "EGLIMG-GBM-EGL version=" in clean),
             ("gbm-window", "EGLIMG-GBM-WINDOW-SURFACE OK" in clean),
