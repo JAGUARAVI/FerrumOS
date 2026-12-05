@@ -165,6 +165,8 @@ def run_boot(disk: str, transcript: list[bytes]) -> list[str]:
             b"ALSA-MMAP-FILL ok=",
             b"ALSA-MMAP-REWINDABLE frames=",
             b"ALSA-MMAP-REWIND-OK frames=2048",
+            b"ALSA-MMAP-AVAIL after-rewind",
+            b"ALSA-MMAP-STATE before-rewrite=3",
             b"ALSA-MMAP-REWRITE-OK frames=2048",
             b"ALSA-MMAP-FORWARDABLE frames=",
             b"ALSA-MMAP-FORWARD-OK frames=2048",

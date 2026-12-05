@@ -333,7 +333,9 @@ static int mode_rewind(int ms)
     if (snd_pcm_rewind(pcm, period) < 0)
         return fail("rewind", -5);
     printf("ALSA-MMAP-REWIND-OK frames=%lu\n", (unsigned long)period);
-
+    snd_pcm_sframes_t av2 = snd_pcm_avail_update(pcm);
+    printf("ALSA-MMAP-AVAIL after-rewind=%ld\n", (long)av2);
+    printf("ALSA-MMAP-STATE before-rewrite=%d\n", snd_pcm_state(pcm));
     /* Rewrite the rewound period at 700 Hz. */
     int16_t *b = tone(700.0, (int)period, 0, 0);
     w = write_chunk(pcm, b, period, 0, 1);

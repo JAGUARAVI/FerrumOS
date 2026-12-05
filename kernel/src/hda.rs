@@ -752,7 +752,10 @@ impl Hda {
     /// Fold the stream's LPIB into a monotonic consumed-byte counter.  LPIB
     /// wraps at CBL because the BDL repeats; the modulo delta is bounded by
     /// one poll interval and the ring is never completely full, so a single
-    /// wrap is unambiguous.
+    /// wrap is unambiguous.  `played_total` never runs ahead of `write_total`:
+    /// after a REWIND removes queued frames, the LPIB may still be at an older
+    /// absolute position, and letting the read pointer pass the producer would
+    /// read as an underrun that never happened.
     unsafe fn update_played(&mut self) {
         if !self.running {
             return;
@@ -766,6 +769,12 @@ impl Hda {
                 self.hw_underruns = self.hw_underruns.saturating_add(1);
             }
             self.played_total = self.played_total.saturating_add(delta);
+            if self.played_total > self.write_total {
+                // The DMA ran past a rewound producer.  The producer is the
+                // authority; hold the read pointer at it until more data is
+                // queued, and count the hardware underrun above.
+                self.played_total = self.write_total;
+            }
             self.last_lpib = lpib;
         }
     }
@@ -1236,14 +1245,12 @@ pub fn alsa_zero_span(start_frame: u64, frames: usize) {
 
 /// Pull the producer pointer back by up to `frames` queued-but-unplayed
 /// frames.  REWIND uses this to let the client overwrite samples the DMA
-/// engine has not reached.  The ring's valid span shrinks; the DMA LVI/CBL are
-/// untouched because `write_total` is the authoritative queue length.  Both
-/// `write_total` and `played_total` move back together so the ALSA invariant
-/// `hw_ptr <= appl_ptr` holds: the hardware position is derived from
-/// `write_total - queued`, and leaving it ahead would read as an underrun.
-/// The BDL itself keeps playing the ring modulo CBL, so the DMA read pointer in
-/// the ring is unaffected.  Returns the number of frames actually rewound (0
-/// when the queue is empty).
+/// engine has not played.  The DMA read pointer in the ring keeps advancing
+/// while the ring content repeats, so this only shrinks the *queue*; both
+/// `write_total` and `played_total` move back by the same span to keep the
+/// absolute producer/consumer distance correct, and `update_played` clamps the
+/// read pointer to the producer afterwards.  Returns the frames rewound (0 when
+/// the queue is empty).
 pub fn alsa_rewind_frames(frames: usize) -> usize {
     if !PRESENT.load(Ordering::Acquire) || frames == 0 {
         return 0;
@@ -1260,8 +1267,12 @@ pub fn alsa_rewind_frames(frames: usize) -> usize {
         if n == 0 {
             return 0;
         }
-        // Pull the producer back; the played counter follows in lockstep so the
-        // reported hw_ptr never sits ahead of the new appl_ptr.
+        // Only the DMA-unplayed tail is rewound.  Both counters move back by
+        // the same span: a client reads hw_ptr straight from the shared status
+        // page, so leaving it ahead of the new appl_ptr makes libasound compute
+        // a negative avail and fail the next write with EPIPE.  `update_played`
+        // clamps the LPIB-derived read pointer to the producer afterwards, so
+        // the hardware catching up to the rewound tail never reads as XRUN.
         let back = (n * 4) as u64;
         h.write_total = h.write_total.saturating_sub(back);
         h.played_total = h.played_total.saturating_sub(back);
