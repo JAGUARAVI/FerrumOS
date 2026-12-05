@@ -1,0 +1,72 @@
+Timerfd readiness probe - 2026-12-01
+====================================
+
+Status (2026-12-05, after rebasing onto integration2)
+----------------------------------------------------
+This log is the original diagnosis of a real kernel deviation and is kept as
+provenance.  The deviation it records is fixed on the current base: the
+kernel-side correction `dfaa7b70` ("linux: fix timerfd re-arm, nonblock and
+clock semantics") is merged into `origin/integration2`, so
+`sys_timerfd_settime()` now drops the expiration count on every settime like
+Linux.  The Clutter/Mutter one-site binary workaround described at the end of
+this file was therefore removed by `7d7a80b5` ("gnome: drop the Mutter
+timerfd workaround and assert the kernel ABI"), and `tests/desktop/
+timerfd_probe.c` now asserts the Linux ABI in the guest gate instead.  The
+FerrumOS column below is the pre-fix kernel; it is not current behaviour.
+
+Purpose
+-------
+Ubuntu 24.04 Mutter/Clutter 46.2's frame clock
+(libmutter-clutter-14.so.0, clutter-frame-clock.c) creates a timerfd,
+re-arms/disarms it with timerfd_settime(), and never read()s the descriptor.
+Linux discards the old expiration count on every timerfd_settime(), so a
+pending POLLIN from an earlier deadline does not survive the re-arm.  The
+probe checks that contract.
+
+Probe source: tests/desktop/timerfd_probe.c
+
+Host Linux reference (Linux 7.0.0-1018-aws, Ubuntu 24.04 userland)
+-----------------------------------------------------------------
+TFD-PROBE expired ready=1
+TFD-PROBE rearm-future ready=0 read=-1 count=0
+TFD-PROBE disarm ready-before=1 ready-after=0 read=-1 count=0
+TFD-PROBE read-drain ready-before=1 read=8 count=1 ready-after=0
+TFD-PROBE RESULT=PASS failures=0
+
+FerrumOS guest (kernel 10,450,056 bytes, SHA-256
+32daa7f627125b5d0f1745989bccc963b617e430811c307b72b4646b28eebf44)
+-------------------------------------------------------------------
+TFD-PROBE expired ready=1
+TFD-PROBE rearm-future ready=1 read=8 count=1
+TFD-PROBE disarm ready-before=1 ready-after=1 read=8 count=1
+TFD-PROBE read-drain ready-before=1 read=8 count=1 ready-after=0
+TFD-PROBE RESULT=FAIL failures=6
+
+FerrumOS kernel source (kernel/src/linux.rs at this branch)
+----------------------------------------------------------
+sys_timerfd_settime() writes TIMERFDS[id].interval and .next, but only clears
+TIMERFDS[id].expirations when `flags & 2` (TFD_TIMER_CANCEL_ON_SET) is set.
+Linux resets the expiration count on every settime, including a plain re-arm
+and a disarm.  timerfd_poll() returns the stale expirations while next == 0,
+so the descriptor stays readable until read(); Clutter never reads it.
+
+Consequence
+-----------
+The first expired frame-clock deadline leaves POLLIN permanently set.  The
+frame-clock GSource is then dispatched again while its Clutter state is IDLE
+or DISPATCHED_ONE, which is the observed warning:
+
+  (../clutter/clutter/clutter-frame-clock.c:1146):
+  clutter_frame_clock_dispatch: code should not be reached
+
+The warning loop was observed in the background `spawn ferrum-session` runs
+(155 warnings in the 2026-12-01 small-wallpaper run) and was absent in the
+one foreground `run` run that mapped.  The frame-clock timerfd call site is
+clutter_frame_clock_new() in libmutter-clutter-14.so.0 at file offset
+0x61020; it is not the 0x149056 timerfd call in libmutter-14.so.0.
+
+The current package workaround disables this one timerfd
+(call timerfd_create@plt -> mov $-1,%eax) so Clutter uses
+g_source_set_ready_time()'s GLib timeout path.  It is a workaround for the
+kernel ABI gap, not a Mutter/Clutter fix.  A separate `timerfd-fix` lane has
+the kernel-side correction (dfaa7b70), but it is not merged into this branch.
