@@ -103,6 +103,28 @@ That is honest but weak.  A machine with a real card, or a QEMU tree that
 accepts a custom vendor id, would exercise `drm_hw::init` against actual
 configuration space.
 
+## The card1 UAPI
+
+`/dev/dri/card1` exposes a KMS subset over the native driver's real
+resources.  Everything below reads or programs live state; nothing is stubbed.
+
+| ioctl | Behaviour |
+| --- | --- |
+| `VERSION` | driver name (`ferrum-amdgpu` / `ferrum-nouveau`) and date |
+| `GET_CAP` | dumb buffer, PRIME (import\|export), monotonic timestamps |
+| `GETRESOURCES` | one CRTC, one encoder, one connector, live framebuffers |
+| `GETCRTC` / `GETENCODER` / `GETCONNECTOR` | the programmed timing and the connector's EDID mode |
+| `CREATE/MAP/DESTROY_DUMB`, `ADDFB(2)`, `RMFB`, `GETFB` | buffers in the driver's VRAM arena |
+| `SETCRTC` / `PAGE_FLIP` / `DIRTYFB` | program the scanout register and wait for its fence |
+| `MODE_ATOMIC` | `kms::validate` over the property list; `TEST_ONLY` returns the same verdict without programming |
+| `FERRUM_GEM_CREATE/INFO/MAP/DESTROY` | native GEM in VRAM with a CPU map |
+| `PRIME_HANDLE_TO_FD` / `PRIME_FD_TO_HANDLE` | dma-buf export/import; the fd reads/writes/maps the real surface |
+| `FERRUM_HW_INFO` | vendor, PCI address, VRAM/GTT, EDID/mode count, PSP/SMU version, WPR2 and GSP state, MSI-X vector and interrupt count |
+
+The `FD_DMABUF` id carries a marker bit (`DMABUF_NATIVE`) so the shared
+read/write/mmap/sync/release paths dispatch to this card without colliding
+with the virtio driver's GEM slots.
+
 ## Physical bring-up checklist
 
 Smallest first step, then in order:

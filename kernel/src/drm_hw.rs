@@ -2152,6 +2152,495 @@ fn ioctl_hw_info(pml4: u64, arg: u64) -> i64 {
     }
 }
 
+// ---- Native GEM and dma-buf ----------------------------------------------
+//
+// The native card exposes the same Ferrum GEM private ioctls the virtio card
+// does, but its GEM lives in the driver's VRAM arena.  dma-buf export creates
+// an `FD_DMABUF` descriptor whose id carries the native marker bit, so the
+// shared read/write/mmap/sync paths can dispatch to this module without
+// colliding with virtio's GEM slots.
+
+/// Bit set in an `FD_DMABUF` id that selects the native card.
+pub const DMABUF_NATIVE: u16 = 0x8000;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GemCreate {
+    width: u32,
+    height: u32,
+    format: u32,
+    flags: u32,
+    modifier: u64,
+    handle: u32,
+    stride: u32,
+    size: u64,
+    usage: u32,
+    pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GemInfo {
+    handle: u32,
+    width: u32,
+    height: u32,
+    format: u32,
+    flags: u32,
+    pad0: u32,
+    size: u64,
+    modifier: u64,
+    stride: u32,
+    refs: u32,
+    pad1: u32,
+    pad2: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GemMap {
+    handle: u32,
+    pad: u32,
+    offset: u64,
+}
+
+const FERRUM_GEM_HANDLE_BASE: u32 = 0x6000_0000;
+const FERRUM_GEM_MAP_BASE: u64 = 0x0000_0a00_0000_0000;
+const DRM_IOCTL_FERRUM_GEM_CREATE: u8 = 0xe1;
+const DRM_IOCTL_FERRUM_GEM_INFO: u8 = 0xe2;
+const DRM_IOCTL_FERRUM_GEM_MAP: u8 = 0xe3;
+const DRM_IOCTL_FERRUM_GEM_DESTROY: u8 = 0xe4;
+const DRM_IOCTL_PRIME_HANDLE_TO_FD: u8 = 0x2d;
+const DRM_IOCTL_PRIME_FD_TO_HANDLE: u8 = 0x2e;
+
+#[derive(Clone, Copy)]
+struct GemObj {
+    used: bool,
+    handle: u32,
+    width: u32,
+    height: u32,
+    format: u32,
+    stride: u32,
+    bytes: u64,
+    /// GPU address (VRAM arena base is 0, so this is also the arena offset).
+    gpu_addr: u64,
+    vram_handle: u32,
+    refs: u32,
+}
+
+const GEM_EMPTY: GemObj = GemObj {
+    used: false,
+    handle: 0,
+    width: 0,
+    height: 0,
+    format: 0,
+    stride: 0,
+    bytes: 0,
+    gpu_addr: 0,
+    vram_handle: 0,
+    refs: 0,
+};
+
+const MAX_NATIVE_GEMS: usize = 32;
+static GEMS: crate::sync::IrqLock<[GemObj; MAX_NATIVE_GEMS]> =
+    crate::sync::IrqLock::new([GEM_EMPTY; MAX_NATIVE_GEMS]);
+
+fn gem_find(handle: u32) -> Option<usize> {
+    GEMS
+        .lock()
+        .iter()
+        .position(|g| g.used && g.handle == handle)
+}
+
+fn ioctl_gem_create(pml4: u64, arg: u64) -> i64 {
+    let mut c: GemCreate = match unsafe { read_user(pml4, arg) } {
+        Ok(v) => v,
+        Err(e) => return e as i64,
+    };
+    if c.width == 0
+        || c.height == 0
+        || c.width > 16384
+        || c.height > 16384
+        || c.flags != 0
+        || c.pad != 0
+    {
+        return -22;
+    }
+    if c.format != 0x3432_5258 && c.format != 0x3432_5241 {
+        return -22;
+    }
+    let stride = match (c.width.checked_mul(4), c.stride) {
+        (Some(native), 0) => (native + 255) & !255,
+        (Some(native), given) if given >= native => (given + 255) & !255,
+        _ => return -22,
+    };
+    let bytes = match (stride as u64).checked_mul(c.height as u64) {
+        Some(v) if v != 0 && v <= MAX_DUMB_BYTES => v,
+        _ => return -12,
+    };
+    let mut dev = unsafe { (*core::ptr::addr_of_mut!(LIVE)).take() };
+    let Some(mut live) = dev.take() else {
+        return -19;
+    };
+    let alloc = if let Some(a) = live.amd.as_mut() {
+        a.vram.alloc_vram(bytes, 256)
+    } else if let Some(nv) = live.nvidia.as_mut() {
+        nv.vram.alloc_vram(bytes, 256)
+    } else {
+        Err(gpu_core::GpuError::NotSupported)
+    };
+    unsafe {
+        *core::ptr::addr_of_mut!(LIVE) = Some(live);
+    }
+    let alloc = match alloc {
+        Ok(a) => a,
+        Err(e) => return errno(e) as i64,
+    };
+    let mut gems = GEMS.lock();
+    let Some(slot) = gems.iter().position(|g| !g.used) else {
+        return -28;
+    };
+    let handle = FERRUM_GEM_HANDLE_BASE + slot as u32;
+    gems[slot] = GemObj {
+        used: true,
+        handle,
+        width: c.width,
+        height: c.height,
+        format: c.format,
+        stride,
+        bytes,
+        gpu_addr: alloc.gpu_addr,
+        vram_handle: alloc.handle,
+        refs: 1,
+    };
+    drop(gems);
+    c.handle = handle;
+    c.stride = stride;
+    c.size = bytes;
+    c.modifier = 0;
+    match unsafe { write_user(pml4, arg, &c) } {
+        Ok(()) => 0,
+        Err(e) => e as i64,
+    }
+}
+
+fn ioctl_gem_info(pml4: u64, arg: u64) -> i64 {
+    let mut i: GemInfo = match unsafe { read_user(pml4, arg) } {
+        Ok(v) => v,
+        Err(e) => return e as i64,
+    };
+    let gems = GEMS.lock();
+    let Some(g) = gems.iter().find(|g| g.used && g.handle == i.handle).copied() else {
+        return -2;
+    };
+    drop(gems);
+    i.width = g.width;
+    i.height = g.height;
+    i.format = g.format;
+    i.stride = g.stride;
+    i.size = g.bytes;
+    i.refs = g.refs;
+    i.modifier = 0;
+    i.flags = 0;
+    i.pad0 = 0;
+    i.pad1 = 0;
+    i.pad2 = 0;
+    match unsafe { write_user(pml4, arg, &i) } {
+        Ok(()) => 0,
+        Err(e) => e as i64,
+    }
+}
+
+fn ioctl_gem_map(pml4: u64, arg: u64) -> i64 {
+    let mut m: GemMap = match unsafe { read_user(pml4, arg) } {
+        Ok(v) => v,
+        Err(e) => return e as i64,
+    };
+    if gem_find(m.handle).is_none() {
+        return -2;
+    }
+    m.offset = FERRUM_GEM_MAP_BASE + (m.handle as u64) * 0x1000_0000;
+    match unsafe { write_user(pml4, arg, &m) } {
+        Ok(()) => 0,
+        Err(e) => e as i64,
+    }
+}
+
+fn ioctl_gem_destroy(pml4: u64, arg: u64) -> i64 {
+    let d: GemCreate = match unsafe { read_user(pml4, arg) } {
+        Ok(v) => v,
+        Err(e) => return e as i64,
+    };
+    let mut gems = GEMS.lock();
+    let Some(slot) = gems.iter().position(|g| g.used && g.handle == d.handle) else {
+        return -2;
+    };
+    if gems[slot].refs > 1 {
+        return -16;
+    }
+    let g = gems[slot];
+    gems[slot].used = false;
+    drop(gems);
+    let mut dev = unsafe { (*core::ptr::addr_of_mut!(LIVE)).take() };
+    if let Some(mut live) = dev.take() {
+        let alloc = gpu_core::vram::Alloc {
+            offset: g.gpu_addr,
+            size: g.bytes,
+            handle: g.vram_handle,
+            gpu_addr: g.gpu_addr,
+            vram: true,
+        };
+        if let Some(a) = live.amd.as_mut() {
+            let _ = a.vram.free(&alloc);
+        } else if let Some(nv) = live.nvidia.as_mut() {
+            let _ = nv.vram.free(&alloc);
+        }
+        unsafe {
+            *core::ptr::addr_of_mut!(LIVE) = Some(live);
+        }
+    }
+    0
+}
+
+/// Export a native GEM as a dma-buf descriptor.  The fd's id carries
+/// [`DMABUF_NATIVE`], and `refs` is incremented so the object outlives the
+/// handle exactly as the shared release path expects.
+fn ioctl_prime_export(pml4: u64, arg: u64) -> i64 {
+    let mut p: PrimeHandle = match unsafe { read_user(pml4, arg) } {
+        Ok(v) => v,
+        Err(e) => return e as i64,
+    };
+    if p.flags & !0o2000000 != 0 {
+        return -22;
+    }
+    let mut gems = GEMS.lock();
+    let Some(slot) = gems.iter().position(|g| g.used && g.handle == p.handle) else {
+        return -2;
+    };
+    gems[slot].refs = gems[slot].refs.saturating_add(1);
+    drop(gems);
+    let fd = install_native_dmabuf(slot as u16, p.flags & 0o2000000 != 0);
+    if fd < 0 {
+        let mut gems = GEMS.lock();
+        gems[slot].refs = gems[slot].refs.saturating_sub(1);
+        return fd;
+    }
+    p.fd = fd as i32;
+    match unsafe { write_user(pml4, arg, &p) } {
+        Ok(()) => 0,
+        Err(e) => e as i64,
+    }
+}
+
+/// Import a native dma-buf fd back to a handle.
+///
+/// Importing returns the *same* underlying object under a new handle: the
+/// shared `FD_DMABUF` id already names one `GemObj`, so allocating a second
+/// slot would fork its lifetime.  The existing handle is returned, and a
+/// reference is taken for the importer.
+fn ioctl_prime_import(pml4: u64, arg: u64) -> i64 {
+    let mut p: PrimeHandle = match unsafe { read_user(pml4, arg) } {
+        Ok(v) => v,
+        Err(e) => return e as i64,
+    };
+    let Some(slot) = native_dmabuf_from_fd(p.fd) else {
+        return -2;
+    };
+    let (handle, exists) = {
+        let mut gems = GEMS.lock();
+        let src = match gems.get(slot).copied() {
+            Some(g) if g.used => g,
+            _ => return -2,
+        };
+        match gems.iter().position(|g| g.used && g.gpu_addr == src.gpu_addr) {
+            Some(i) => {
+                gems[i].refs = gems[i].refs.saturating_add(1);
+                (gems[i].handle, true)
+            }
+            None => {
+                let Some(free) = gems.iter().position(|g| !g.used) else {
+                    return -28;
+                };
+                let handle = FERRUM_GEM_HANDLE_BASE + free as u32;
+                gems[free] = GemObj {
+                    used: true,
+                    handle,
+                    refs: 1,
+                    ..src
+                };
+                (handle, true)
+            }
+        }
+    };
+    let _ = exists;
+    p.handle = handle;
+    match unsafe { write_user(pml4, arg, &p) } {
+        Ok(()) => 0,
+        Err(e) => e as i64,
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PrimeHandle {
+    handle: u32,
+    flags: u32,
+    fd: i32,
+}
+
+/// Allocate an `FD_DMABUF` descriptor for a native GEM slot.
+fn install_native_dmabuf(slot: u16, cloexec: bool) -> i64 {
+    let table = unsafe { crate::sched::task_fdtable(crate::sched::current()) };
+    if table.is_null() {
+        return -12;
+    }
+    let open = unsafe {
+        crate::sched::fdtable::open_new(crate::pipe::FD_DMABUF, DMABUF_NATIVE | slot, 0, 0)
+    };
+    if open.is_null() {
+        return -12;
+    }
+    let flags = if cloexec {
+        crate::sched::fdtable::FD_CLOEXEC
+    } else {
+        0
+    };
+    match unsafe {
+        crate::sched::fdtable::alloc(table, open, flags, crate::sched::fdtable::FD_MIN_ALLOC)
+    } {
+        Ok(fd) => fd as i64,
+        Err(_) => {
+            unsafe { crate::sched::fdtable::open_put(open) };
+            -12
+        }
+    }
+}
+
+fn dmabuf_slot(id: u16) -> Option<usize> {
+    if id & DMABUF_NATIVE == 0 {
+        return None;
+    }
+    Some((id & !DMABUF_NATIVE) as usize)
+}
+
+fn native_dmabuf_from_fd(fd: i32) -> Option<usize> {
+    let table = unsafe { crate::sched::task_fdtable(crate::sched::current()) };
+    if table.is_null() || fd < 0 {
+        return None;
+    }
+    let open = unsafe { crate::sched::fdtable::acquire(table, fd) };
+    if open.is_null() {
+        return None;
+    }
+    let out = unsafe {
+        if (*open).kind != crate::pipe::FD_DMABUF {
+            None
+        } else {
+            dmabuf_slot((*open).pipe)
+        }
+    };
+    unsafe { crate::sched::fdtable::open_put(open) };
+    out
+}
+
+/// Release the reference a closing native dma-buf descriptor owns.
+pub fn dmabuf_release(id: u16) -> bool {
+    let Some(slot) = dmabuf_slot(id) else {
+        return false;
+    };
+    let mut gems = GEMS.lock();
+    let Some(g) = gems.get_mut(slot) else {
+        return false;
+    };
+    g.refs = g.refs.saturating_sub(1);
+    // A handle-less object is collected when its last reference goes away.
+    if g.refs == 0 {
+        g.used = false;
+    }
+    true
+}
+
+pub fn dmabuf_size(id: u16) -> u64 {
+    let Some(slot) = dmabuf_slot(id) else {
+        return 0;
+    };
+    let gems = GEMS.lock();
+    gems.get(slot).map(|g| g.bytes).unwrap_or(0)
+}
+
+pub unsafe fn dmabuf_read(id: u16, off: u64, out: &mut [u8]) -> i64 {
+    let Some(slot) = dmabuf_slot(id) else {
+        return -2;
+    };
+    let g = { GEMS.lock().get(slot).copied().unwrap_or(GEM_EMPTY) };
+    if !g.used || off + out.len() as u64 > g.bytes {
+        return -22;
+    }
+    let mut dev = (*core::ptr::addr_of_mut!(LIVE)).take();
+    let Some(live) = dev.take() else {
+        return -19;
+    };
+    let pa = live.arena_base + g.gpu_addr + off;
+    core::ptr::copy_nonoverlapping(pa as *const u8, out.as_mut_ptr(), out.len());
+    *core::ptr::addr_of_mut!(LIVE) = Some(live);
+    out.len() as i64
+}
+
+pub unsafe fn dmabuf_write(id: u16, off: u64, src: &[u8]) -> i64 {
+    let Some(slot) = dmabuf_slot(id) else {
+        return -2;
+    };
+    let g = { GEMS.lock().get(slot).copied().unwrap_or(GEM_EMPTY) };
+    if !g.used || off + src.len() as u64 > g.bytes {
+        return -22;
+    }
+    let mut dev = (*core::ptr::addr_of_mut!(LIVE)).take();
+    let Some(live) = dev.take() else {
+        return -19;
+    };
+    let pa = live.arena_base + g.gpu_addr + off;
+    core::ptr::copy_nonoverlapping(src.as_ptr(), pa as *mut u8, src.len());
+    *core::ptr::addr_of_mut!(LIVE) = Some(live);
+    src.len() as i64
+}
+
+/// Map a native dma-buf descriptor's object into `pml4`.
+pub unsafe fn mmap_dmabuf(pml4: u64, id: u16, va: u64, len: u64, off: u64, _writable: bool) -> i64 {
+    let Some(slot) = dmabuf_slot(id) else {
+        return -22;
+    };
+    let g = { GEMS.lock().get(slot).copied().unwrap_or(GEM_EMPTY) };
+    if !g.used || off + len > g.bytes || va & 0xfff != 0 || off & 0xfff != 0 {
+        return -22;
+    }
+    let mut dev = (*core::ptr::addr_of_mut!(LIVE)).take();
+    let Some(live) = dev.take() else {
+        return -19;
+    };
+    let base = live.arena_base + g.gpu_addr + off;
+    let pages = ((len + 0xfff) / 0x1000) as usize;
+    let mut n = 0;
+    while n < pages {
+        if !crate::vmm::map_page(
+            pml4,
+            va + n as u64 * 0x1000,
+            base + n as u64 * 0x1000,
+            crate::vmm::PRESENT | crate::vmm::USER | crate::vmm::WRITE | crate::vmm::PCD | crate::vmm::NX,
+            || crate::pmm::alloc_zeroed_page(),
+        ) {
+            let mut undo = 0;
+            while undo < n {
+                crate::vmm::unmap_page(pml4, va + undo as u64 * 0x1000);
+                undo += 1;
+            }
+            *core::ptr::addr_of_mut!(LIVE) = Some(live);
+            return -12;
+        }
+        n += 1;
+    }
+    *core::ptr::addr_of_mut!(LIVE) = Some(live);
+    va as i64
+}
+
 /// Entry point for the native card's ioctls.  `token` is the DRM client
 /// token; the native adapter has one master at a time, mirroring Linux.
 pub fn ioctl_dev(token: u64, cmd: u32, arg: u64, pml4: u64) -> i64 {
@@ -2247,6 +2736,12 @@ pub fn ioctl_dev(token: u64, cmd: u32, arg: u64, pml4: u64) -> i64 {
                         ioctl_atomic(pml4, arg)
                     }
                 }
+                DRM_IOCTL_FERRUM_GEM_CREATE => ioctl_gem_create(pml4, arg),
+                DRM_IOCTL_FERRUM_GEM_INFO => ioctl_gem_info(pml4, arg),
+                DRM_IOCTL_FERRUM_GEM_MAP => ioctl_gem_map(pml4, arg),
+                DRM_IOCTL_FERRUM_GEM_DESTROY => ioctl_gem_destroy(pml4, arg),
+                DRM_IOCTL_PRIME_HANDLE_TO_FD => ioctl_prime_export(pml4, arg),
+                DRM_IOCTL_PRIME_FD_TO_HANDLE => ioctl_prime_import(pml4, arg),
                 DRM_IOCTL_FERRUM_HW_INFO => ioctl_hw_info(pml4, arg),
                 DRM_IOCTL_FERRUM_HW_SUBMIT => match submit_selftest() {
                     Ok(seq) => {
@@ -2313,6 +2808,46 @@ pub unsafe fn mmap(pml4: u64, va: u64, len: u64, off: u64, _writable: bool) -> i
     }
     if len == 0 || off < DUMB_OFFSET_BASE || va & 0xfff != 0 {
         return -22;
+    }
+    if off >= FERRUM_GEM_MAP_BASE {
+        let handle = ((off - FERRUM_GEM_MAP_BASE) / 0x1000_0000) as u32;
+        let g = {
+            let gems = GEMS.lock();
+            gems.iter().find(|g| g.used && g.handle == handle).copied()
+        };
+        let Some(g) = g else {
+            return -22;
+        };
+        if len > g.bytes {
+            return -22;
+        }
+        let mut dev = unsafe { (*core::ptr::addr_of_mut!(LIVE)).take() };
+        let Some(live) = dev.take() else {
+            return -19;
+        };
+        let base = live.arena_base + g.gpu_addr;
+        let pages = ((len + 4095) / 4096) as usize;
+        for n in 0..pages {
+            if !crate::vmm::map_page(
+                pml4,
+                va + n as u64 * 4096,
+                base + n as u64 * 4096,
+                crate::vmm::PRESENT | crate::vmm::USER | crate::vmm::WRITE | crate::vmm::PCD | crate::vmm::NX,
+                || crate::pmm::alloc_zeroed_page(),
+            ) {
+                for undo in 0..n {
+                    crate::vmm::unmap_page(pml4, va + undo as u64 * 4096);
+                }
+                unsafe {
+                    *core::ptr::addr_of_mut!(LIVE) = Some(live);
+                }
+                return -12;
+            }
+        }
+        unsafe {
+            *core::ptr::addr_of_mut!(LIVE) = Some(live);
+        }
+        return va as i64;
     }
     let handle = ((off - DUMB_OFFSET_BASE) / 0x1000_0000) as u32;
     let dumbs = DUMBS.lock();

@@ -36,6 +36,40 @@
 #define DRM_IOCTL_MODE_GETCONNECTOR 0xa7
 
 #define FERRUM_IOCTL_HW_INFO DRM_IOWR(0xf0, struct ferrum_hw_info)
+#define DRM_IOCTL_FERRUM_GEM_CREATE DRM_IOWR(0xe1, struct ferrum_gem_create)
+#define DRM_IOCTL_FERRUM_GEM_INFO DRM_IOWR(0xe2, struct ferrum_gem_info)
+#define DRM_IOCTL_FERRUM_GEM_MAP DRM_IOWR(0xe3, struct ferrum_gem_map)
+#define DRM_IOCTL_FERRUM_GEM_DESTROY DRM_IOWR(0xe4, struct ferrum_gem_destroy)
+#define DRM_IOCTL_PRIME_HANDLE_TO_FD DRM_IOWR(0x2d, struct drm_prime_handle)
+#define DRM_IOCTL_PRIME_FD_TO_HANDLE DRM_IOWR(0x2e, struct drm_prime_handle)
+
+struct ferrum_gem_create {
+    uint32_t width, height, format, flags;
+    uint64_t modifier;
+    uint32_t handle, stride;
+    uint64_t size;
+    uint32_t usage, pad;
+};
+
+struct ferrum_gem_info {
+    uint32_t handle, width, height, format, flags, pad0;
+    uint64_t size, modifier;
+    uint32_t stride, refs, pad1, pad2;
+};
+
+struct ferrum_gem_map {
+    uint32_t handle, pad;
+    uint64_t offset;
+};
+
+struct ferrum_gem_destroy {
+    uint32_t handle, pad;
+};
+
+struct drm_prime_handle {
+    uint32_t handle, flags;
+    int fd;
+};
 
 struct drm_version {
     int version_major, version_minor, version_patchlevel;
@@ -296,6 +330,69 @@ int main(void)
     printf("HW-ATOMIC-OK test=%d commit=%d reject=ok\n", 0, 1);
 
     munmap(pix, dumb.size);
+
+    /* Native GEM: create in VRAM, map, prime-export to a dma-buf, read the
+     * bytes back through the exported descriptor, and import the fd. */
+    struct ferrum_gem_create gem;
+    memset(&gem, 0, sizeof(gem));
+    gem.width = 64;
+    gem.height = 32;
+    gem.format = 0x34325258;
+    if (ioctl(fd, DRM_IOCTL_FERRUM_GEM_CREATE, &gem) != 0) {
+        return fail("GEM_CREATE", errno);
+    }
+    printf("HW-GEM-CREATE-OK handle=%u stride=%u size=%llu\n", gem.handle,
+           gem.stride, (unsigned long long)gem.size);
+
+    struct ferrum_gem_info gi;
+    memset(&gi, 0, sizeof(gi));
+    gi.handle = gem.handle;
+    if (ioctl(fd, DRM_IOCTL_FERRUM_GEM_INFO, &gi) != 0 || gi.size != gem.size ||
+        gi.refs == 0) {
+        return fail("GEM_INFO", errno ? errno : EINVAL);
+    }
+
+    struct ferrum_gem_map gm;
+    memset(&gm, 0, sizeof(gm));
+    gm.handle = gem.handle;
+    if (ioctl(fd, DRM_IOCTL_FERRUM_GEM_MAP, &gm) != 0) {
+        return fail("GEM_MAP", errno);
+    }
+    void *gpix = mmap(NULL, gem.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd,
+                      gm.offset);
+    if (gpix == MAP_FAILED) {
+        return fail("mmap gem", errno);
+    }
+    memset(gpix, 0x5a, gem.size);
+
+    struct drm_prime_handle ph;
+    memset(&ph, 0, sizeof(ph));
+    ph.handle = gem.handle;
+    ph.fd = -1;
+    if (ioctl(fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &ph) != 0 || ph.fd < 0) {
+        return fail("PRIME export", errno);
+    }
+    unsigned char probe = 0;
+    if (pread(ph.fd, &probe, 1, 0) != 1 || probe != 0x5a) {
+        return fail("dma-buf readback", errno ? errno : EIO);
+    }
+    struct drm_prime_handle imp;
+    memset(&imp, 0, sizeof(imp));
+    imp.fd = ph.fd;
+    if (ioctl(fd, DRM_IOCTL_PRIME_FD_TO_HANDLE, &imp) != 0 || imp.handle == 0) {
+        return fail("PRIME import", errno);
+    }
+    printf("HW-PRIME-OK export_fd=%d import_handle=%u byte=0x%02x\n", ph.fd,
+           imp.handle, probe);
+
+    struct ferrum_gem_destroy gd;
+    memset(&gd, 0, sizeof(gd));
+    gd.handle = gem.handle;
+    if (ioctl(fd, DRM_IOCTL_FERRUM_GEM_DESTROY, &gd) != 0) {
+        return fail("GEM_DESTROY", errno);
+    }
+    munmap(gpix, gem.size);
+    close(ph.fd);
     close(fd);
     printf("HW-RESULT-OK\n");
     return 0;

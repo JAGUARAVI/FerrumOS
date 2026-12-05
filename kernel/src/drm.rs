@@ -3381,6 +3381,10 @@ unsafe fn install_dmabuf_fd(slot: usize, cloexec: bool) -> i64 {
 
 /// Drop the GEM reference owned by a closing dma-buf descriptor.
 pub unsafe fn dmabuf_release(id: u16) -> bool {
+    if id & crate::drm_hw::DMABUF_NATIVE != 0 {
+        return crate::drm_hw::dmabuf_release(id);
+    }
+
     if !present() {
         return false;
     }
@@ -3397,6 +3401,10 @@ unsafe fn dmabuf_object(id: u16) -> Option<Gem> {
 }
 
 pub unsafe fn dmabuf_size(id: u16) -> u64 {
+    if id & crate::drm_hw::DMABUF_NATIVE != 0 {
+        return crate::drm_hw::dmabuf_size(id);
+    }
+
     let _g = DRM_LOCK.lock();
     dmabuf_object(id).map(|g| g.size).unwrap_or(0)
 }
@@ -3431,6 +3439,11 @@ unsafe fn dmabuf_sync_obj(gem: &Gem) -> i64 {
 }
 
 pub unsafe fn dmabuf_sync(id: u16) -> i64 {
+    if id & crate::drm_hw::DMABUF_NATIVE != 0 {
+        // Native surfaces are coherent system memory; a sync is a no-op that
+        // reports success only for a live object.
+        return if crate::drm_hw::dmabuf_size(id) != 0 { 0 } else { -2 };
+    }
     if !present() {
         return ENODEV as i64;
     }
@@ -3452,6 +3465,20 @@ pub unsafe fn dmabuf_read(
 ) -> i64 {
     if len == 0 {
         return 0;
+    }
+    if id & crate::drm_hw::DMABUF_NATIVE != 0 {
+        let mut buf = [0u8; MAX_DMABUF_IO_BYTES];
+        let want = len.min(buf.len());
+        let n = crate::drm_hw::dmabuf_read(id, *offset, &mut buf[..want]);
+        if n < 0 {
+            return n;
+        }
+        let n = n as usize;
+        if crate::linux::write_user(pml4, ptr, &buf[..n]).is_err() {
+            return EFAULT as i64;
+        }
+        *offset = offset.saturating_add(n as u64);
+        return n as i64;
     }
     let _g = DRM_LOCK.lock();
     let Some(gem) = dmabuf_object(id) else {
@@ -3488,6 +3515,19 @@ pub unsafe fn dmabuf_write(
     if len == 0 {
         return 0;
     }
+    if id & crate::drm_hw::DMABUF_NATIVE != 0 {
+        let mut buf = [0u8; MAX_DMABUF_IO_BYTES];
+        let want = len.min(buf.len());
+        if crate::linux::copy_from_user(pml4, ptr, &mut buf[..want]).is_err() {
+            return EFAULT as i64;
+        }
+        let n = crate::drm_hw::dmabuf_write(id, *offset, &buf[..want]);
+        if n < 0 {
+            return n;
+        }
+        *offset = offset.saturating_add(n as u64);
+        return n;
+    }
     let _g = DRM_LOCK.lock();
     let Some(gem) = dmabuf_object(id) else {
         return EBADF as i64;
@@ -3520,6 +3560,9 @@ pub unsafe fn mmap_dmabuf(
     off: u64,
     writable: bool,
 ) -> i64 {
+    if id & crate::drm_hw::DMABUF_NATIVE != 0 {
+        return crate::drm_hw::mmap_dmabuf(pml4, id, va, len, off, writable);
+    }
     if !present() {
         return ENODEV as i64;
     }
