@@ -87,11 +87,8 @@ def modules_main():
         server.server_close()
 
     # ---- raw socket connect through the same loopback -------------------
-    with socket.create_connection(("127.0.0.1", port), timeout=5):
-        pass
-    print("PYMOD-OK true")
-
-    # Re-create a short-lived server for the socket test so connect works.
+    # A fresh server: the one above was shut down, and a connect to a closed
+    # listener is (correctly) refused.
     server2 = http.server.HTTPServer(("127.0.0.1", 0), Handler)
     port2 = server2.server_address[1]
     th2 = threading.Thread(target=server2.serve_forever, daemon=True)
@@ -106,6 +103,7 @@ def modules_main():
         server2.shutdown()
         server2.server_close()
     print("PYMOD-SOCKET-OK loopback=1")
+    print("PYMOD-OK true")
     return 0
 
 
