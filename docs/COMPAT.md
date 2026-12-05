@@ -263,6 +263,19 @@ start and stay sandboxed (`Seccomp: 2`, `NoNewPrivs: 1` are proved on every
 run), but the local document is not painted through e10s yet, so the gate
 itself is red.  The only green page render is the explicit
 `moz-launch --ferrum-singleprocess` diagnostic path, which is not a gate pass.
+
+A third page-independent confirmation was added 2026-12-05: the
+`window-input` stage (`make test-firefox-window-input`) loads
+`file:///disk/window-input.html`, a fixture whose own script reports each
+control's CSS rect through `dump()` and whose listeners change the scanout and
+the toplevel title.  It reproduces the same shape on a clean BIOS TCG run: the
+`file:// Content` process is live and sandboxed (`Seccomp: 2`,
+`NoNewPrivs: 1`), the toplevel maps at 1128x861, the shell returns, the
+broker logs no denial — and **zero** fixture pixels are painted, so no
+`INPUT-GEOM` line and no pointer/key proof runs.  Input delivery itself is
+implemented and proven against the shipped compositor (`make test-wayland`
+drives evdev pointer/KEY_A through QMP into a `wl_seat` client); what is
+untested for Firefox is only the step that needs a painted content frame.
 Linux level 1 was removed upstream (it is clamped to 2), and level 4 needs
 user namespaces, id maps and the chroot helper, which this kernel does not
 implement; level 3 is the highest real level demonstrated.
