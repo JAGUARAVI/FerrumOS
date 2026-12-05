@@ -93,6 +93,12 @@ if os.environ.get("FERRUM_FIREFOX_PAGE_MINIMAL") == "1":
 # gate pass.
 if os.environ.get("FERRUM_FIREFOX_PAGE_DIMS") == "1":
     WINDOW_PAGE_URL = "file:///disk/window-page-dims.html"
+# Pointer/keyboard gate fixture: a large toggle button and a text field.  It
+# is a local file:// page, so the first paint proof is the same content-path
+# proof as window-page; the input stage additionally drives QMP pointer and
+# key events and requires the page's own listeners to change the pixels and
+# the toplevel title.
+WINDOW_INPUT_URL = "file:///disk/window-input.html"
 SHELL_PROMPT = rb"(?m)^ferrum:.*[#$>] ?$"
 NET_SERVER = os.path.join(ROOT, "tests", "firefox", "window_net_server.py")
 NET_CERT_DIR = os.path.join(BUILD, "firefox-net-certs")
@@ -2268,18 +2274,231 @@ def window_title_seen(blob: bytes, top: dict) -> str | None:
     return seen
 
 
+# ---------------------------------------------------------------------------
+# QMP pointer/keyboard input into the real Firefox toplevel
+# ---------------------------------------------------------------------------
+
+WINDOW_INPUT_FIELD = "FERRUM-IN"
+WINDOW_INPUT_RED = (0xC0, 0x00, 0x00)
+WINDOW_INPUT_GREEN = (0x00, 0x60, 0x00)
+WINDOW_INPUT_TOL = 40
+
+
+def window_input_count(ppm: str, rect: tuple[int, int, int, int],
+                       rgb: tuple[int, int, int]) -> int:
+    """Count pixels within `WINDOW_INPUT_TOL` of `rgb` inside the toplevel."""
+    sw, sh, px = w.read_ppm(ppm)
+    x, y, ww, hh = rect
+    x0, y0 = max(0, x), max(0, y)
+    x1, y1 = min(sw, x + ww), min(sh, y + hh)
+    n = 0
+    for yy in range(y0, y1, 2):
+        base = yy * sw * 3
+        for xx in range(x0, x1, 2):
+            o = base + xx * 3
+            if (abs(px[o] - rgb[0]) <= WINDOW_INPUT_TOL
+                    and abs(px[o + 1] - rgb[1]) <= WINDOW_INPUT_TOL
+                    and abs(px[o + 2] - rgb[2]) <= WINDOW_INPUT_TOL):
+                n += 1
+    return n
+
+
+def window_input_paint_proof(ppm: str, rect: tuple[int, int, int, int]) -> dict:
+    """Require the input fixture's pre-input paint inside the toplevel.
+
+    A dark bar (the fixture's 30vh header), a light panel and the large red
+    toggle button must all be visible.  The exact colours are the fixture's
+    own; the tolerance is the same as the page gate's.  This proves the
+    content frame reached the compositor before any input is delivered, so a
+    later "the click changed nothing" result is a real input failure rather
+    than "the page never painted".
+    """
+    sw, sh, px = w.read_ppm(ppm)
+    x, y, ww, hh = rect
+    x0, y0 = max(0, x), max(0, y)
+    x1, y1 = min(sw, x + ww), min(sh, y + hh)
+    if x1 - x0 < WINDOW_MIN_W or y1 - y0 < WINDOW_MIN_H:
+        raise Fail(f"input: mapped toplevel too small: {rect}")
+    dark = light = red = 0
+    for yy in range(y0, y1, 2):
+        base = yy * sw * 3
+        for xx in range(x0, x1, 2):
+            o = base + xx * 3
+            r, g, b = px[o], px[o + 1], px[o + 2]
+            if r <= 64 and g <= 64 and b <= 64:
+                dark += 1
+            elif r >= 216 and g >= 224 and b >= 232:
+                light += 1
+            if (abs(r - WINDOW_INPUT_RED[0]) <= WINDOW_INPUT_TOL
+                    and abs(g - WINDOW_INPUT_RED[1]) <= WINDOW_INPUT_TOL
+                    and abs(b - WINDOW_INPUT_RED[2]) <= WINDOW_INPUT_TOL):
+                red += 1
+    if dark < 2000:
+        raise Fail(f"input: fixture header bar not painted ({dark} dark px)")
+    if light < 2000:
+        raise Fail(f"input: fixture panel not painted ({light} light px)")
+    if red < 500:
+        raise Fail(f"input: fixture toggle button not painted ({red} red px)")
+    return {"scanout": [sw, sh], "rect": list(rect),
+            "dark_px": dark, "light_px": light, "red_px": red,
+            "ppm": ppm}
+
+
+def window_input_qcode(ch: str) -> str | None:
+    """Map one printable ASCII character to a QEMU QKeyCode name.
+
+    Only the characters the gate types are mapped; an unmapped character is
+    a hard failure in the caller, never a silently skipped key.
+    """
+    if "a" <= ch <= "z":
+        return ch
+    if "0" <= ch <= "9":
+        return ch
+    return {"-": "minus", ".": "dot", " ": "spc"}.get(ch)
+
+
+def window_input_focus_field(q, top: dict, shot_dir: str,
+                             serial: bytearray) -> tuple[int, int]:
+    """Click the fixture's text field and return the clicked output pixel.
+
+    The exact field position is fixed by the fixture (60% width, centred in
+    the lower panel); the click lands in its middle.  A pointer click is
+    required before keys: the compositor gives keyboard focus to the surface
+    under the pointer, so typing without clicking would test nothing.
+    """
+    x, y, ww, hh = top["rect"]
+    top_y = max(0, y)
+    vis_h = min(800, y + hh) - top_y
+    if vis_h < 200 or ww < 300:
+        raise Fail(f"input: mapped toplevel too small for the fixture: "
+                   f"rect={top['rect']}")
+    # Fixture geometry inside the content area: the chrome occupies the top
+    # of the toplevel; the field sits at ~72% of the visible height, centred.
+    fx = x + ww // 2
+    fy = top_y + int(vis_h * 0.78)
+    # QMP absolute coordinates are in output pixels (0..1279, 0..799).
+    q.qmp.abs(int(fx * 32767 / 1279), int(fy * 32767 / 799))
+    time.sleep(0.4)
+    q.qmp.button(True)
+    q.qmp.button(False)
+    time.sleep(0.6)
+    shot = os.path.join(shot_dir, "input-focus.ppm")
+    q.qmp.screendump(shot)
+    return fx, fy
+
+
+def window_input_type(q, text: str, serial: bytearray) -> list[str]:
+    """Type `text` with QMP key events and return the qcodes used."""
+    codes: list[str] = []
+    for ch in text:
+        code = window_input_qcode(ch)
+        if code is None:
+            raise Fail(f"input: no QMP qcode for character {ch!r}")
+        codes.append(code)
+        q.qmp.key(code)
+        time.sleep(0.12)
+    return codes
+
+
+def run_window_input_proof(q, top: dict, blob: bytearray,
+                           serial: bytearray, shot_dir: str,
+                           timeout: float) -> dict:
+    """Drive a real pointer click and real key events; require page effects.
+
+    Two independent proofs, both from outside the page:
+
+      * pointer: clicking the fixture button flips a lage red area to green in
+        the QMP scanout (the page's own click listener does it);
+      * keyboard: typing into the focused field makes the page mirror the
+        value into document.title, which the parent forwards as the
+        xdg_toplevel title.
+
+    A page that never received the event leaves both unchanged, so a PASS
+    cannot come from the harness scripting the values itself.
+    """
+    x, y, ww, hh = top["rect"]
+    field_px = os.path.join(shot_dir, "input-before.ppm")
+    q.qmp.screendump(field_px)
+    red_before = window_input_count(field_px, top["rect"], WINDOW_INPUT_RED)
+    green_before = window_input_count(field_px, top["rect"], WINDOW_INPUT_GREEN)
+    report: dict = {
+        "rect": list(top["rect"]),
+        "before": {"red_px": red_before, "green_px": green_before},
+        "field_dialed": WINDOW_INPUT_FIELD,
+    }
+    if red_before < 500:
+        raise Fail(
+            "input: the fixture's red toggle button is not visible before "
+            f"input ({red_before} red px sampled); the page did not paint")
+
+    # --- pointer: click the toggle button -------------------------------
+    # The button is 18vh tall, centred in the panel below the 30vh bar.
+    vis_h = min(800, y + hh) - max(0, y)
+    bx = x + ww // 2
+    by = max(0, y) + int(vis_h * 0.52)
+    q.qmp.abs(int(bx * 32767 / 1279), int(by * 32767 / 799))
+    time.sleep(0.4)
+    q.qmp.button(True)
+    q.qmp.button(False)
+    time.sleep(1.0)
+    clicked = os.path.join(shot_dir, "input-after-click.ppm")
+    q.qmp.screendump(clicked)
+    red_after = window_input_count(clicked, top["rect"], WINDOW_INPUT_RED)
+    green_after = window_input_count(clicked, top["rect"], WINDOW_INPUT_GREEN)
+    report["after_click"] = {
+        "red_px": red_after, "green_px": green_after,
+        "click": [bx, by], "ppm": clicked,
+    }
+    if green_after <= green_before + 500:
+        raise Fail(
+            "input: the pointer click did not reach the page's click "
+            f"listener (green {green_before} -> {green_after} px)")
+    if red_after >= red_before - 500:
+        raise Fail(
+            "input: the toggle button did not leave its red state "
+            f"(red {red_before} -> {red_after} px)")
+
+    # --- keyboard: click the field, type, and read the title back --------
+    fx, fy = window_input_focus_field(q, top, shot_dir, serial)
+    report["focus"] = [fx, fy]
+    report["qcodes"] = window_input_type(q, WINDOW_INPUT_FIELD, serial)
+    expected = "INPUT " + WINDOW_INPUT_FIELD
+    end = time.time() + max(30.0, min(120.0, timeout / 8))
+    seen = window_title_seen(bytes(blob), top)
+    typed = os.path.join(shot_dir, "input-after-type.ppm")
+    while time.time() < end:
+        chunk = q.read_until(rb"(?!)", 1.0)
+        blob += chunk
+        serial += chunk
+        seen = window_title_seen(bytes(blob), top)
+        if seen == expected:
+            break
+    q.qmp.screendump(typed)
+    report["after_type"] = {"title": seen, "expected": expected, "ppm": typed}
+    if seen != expected:
+        raise Fail(
+            "input: typing into the focused field did not reach the page; "
+            f"toplevel title is {seen!r}, expected {expected!r}")
+    report["ppm"] = typed
+    return report
+
+
 def run_window_stage(image: str, timeout: float,
                      evidence_dir: str | None = None,
                      page: bool = False,
                      url: str | None = None,
                      expected_title: str | None = None,
                      net_mode: str | None = None,
-                     tag: str | None = None) -> tuple[bool, dict]:
+                     tag: str | None = None,
+                     input_mode: bool = False) -> tuple[bool, dict]:
     os.makedirs(BUILD, exist_ok=True)
     page_url = url or WINDOW_PAGE_URL
     if net_mode:
         stage = f"window-net-{net_mode}"
         tag = tag or f"firefox-window-net-{net_mode}-bios"
+    elif input_mode:
+        stage = "window-input"
+        tag = tag or "firefox-window-input-bios"
     else:
         stage = "window-page" if page else "window"
         tag = tag or ("firefox-window-page-bios" if page
@@ -2288,7 +2507,10 @@ def run_window_stage(image: str, timeout: float,
     json_path = os.path.join(BUILD, tag + ".json")
     ppm_path = os.path.join(BUILD, tag + ".ppm")
     png_path = os.path.join(BUILD, tag + ".png")
-    if net_mode:
+    if net_mode or input_mode:
+        # The input fixture is a local file:// page, but its launch command
+        # goes through the same multi-process sandboxed launcher as the page
+        # gate; no single-process fallback is reachable here.
         launch_cmd = window_launch_cmd(page_url)
     else:
         launch_cmd = WINDOW_PAGE_LAUNCH_CMD if page else WINDOW_LAUNCH_CMD
@@ -2306,10 +2528,11 @@ def run_window_stage(image: str, timeout: float,
         },
         "result": "FAIL",
     }
-    tag_note = os.environ.get("FERRUM_FIREFOX_PAGE_TAG", "") if page else ""
+    tag_note = os.environ.get("FERRUM_FIREFOX_PAGE_TAG", "") if (
+        page or input_mode) else ""
     if tag_note:
         report["tag"] = tag_note
-    if page:
+    if page or input_mode:
         report["expected"].update({
             "url": page_url,
             "nic": (os.environ.get("FERRUM_FIREFOX_NET_NIC",
@@ -2576,7 +2799,7 @@ def run_window_stage(image: str, timeout: float,
         report["lifecycle"] = lifecycle
         report["lifecycle_summary"] = lifecycle_summary(lifecycle)
         report["content_pids_seen"] = lifecycle_content_pids(bytes(blob))
-        if page:
+        if page or input_mode:
             denied = [ln for ln in sandbox.get("broker_denials", [])
                       if WINDOW_PAGE_DENIAL.decode() in ln]
             if denied:
@@ -2671,18 +2894,19 @@ def run_window_stage(image: str, timeout: float,
             report["result"] = "PASS"
             return True, report
 
-        settle_deadline = time.time() + (WINDOW_PAGE_SETTLE if page else 0.0)
+        settle_deadline = time.time() + (
+            WINDOW_PAGE_SETTLE if (page or input_mode) else 0.0)
         proof = None
         last_error = None
         while True:
-            time.sleep(2.0 if page else 1.0)
+            time.sleep(2.0 if (page or input_mode) else 1.0)
             q.qmp.screendump(ppm_path)
             report["screendump"] = ppm_path
             sw, sh, px = w.read_ppm(ppm_path)
             # Keep the latest QMP frame for evidence even when the checker
             # rejects it (the exception is raised after the PNG is written).
             write_rgb_png(png_path, sw, sh, px)
-            if page:
+            if page or input_mode:
                 chunk = q.read_until(rb"(?!)", 0.2)
                 blob += chunk
                 serial += chunk
@@ -2693,7 +2917,13 @@ def run_window_stage(image: str, timeout: float,
                     raise Fail(f"window-page: Firefox (pid {pid}) exited "
                                "before the page pixels appeared")
             try:
-                if page:
+                if input_mode:
+                    # The input fixture paints a dark bar, a light panel and
+                    # a large red button.  Require that paint before the
+                    # pointer/keyboard phase, then let that phase assert the
+                    # page's own reaction.
+                    proof = window_input_paint_proof(ppm_path, top["rect"])
+                elif page:
                     if (os.environ.get("FERRUM_FIREFOX_PAGE_NOTEXT") == "1"
                             or os.environ.get("FERRUM_FIREFOX_PAGE_MINIMAL") == "1"):
                         # Diagnostic-only fixture: colour blocks, no text.
@@ -2703,7 +2933,7 @@ def run_window_stage(image: str, timeout: float,
                 else:
                     proof = window_pixel_proof(ppm_path, top["rect"])
             except Fail as e:
-                if not page:
+                if not page and not input_mode:
                     raise
                 last_error = str(e)
                 report["page_last_error"] = last_error
@@ -2722,8 +2952,20 @@ def run_window_stage(image: str, timeout: float,
         report["png"] = png_path
         report["png_sha256"] = file_sha256(png_path)
         report["png_bytes"] = os.path.getsize(png_path)
-        if page:
+        if page or input_mode:
             report["page_url"] = page_url
+        if input_mode:
+            # Pointer and keyboard gates: both effects are produced by the
+            # page's own listeners after a QMP event, never by the harness.
+            # The final PNG is the post-input frame so the committed evidence
+            # shows the green toggle state and the typed field.
+            report["input"] = run_window_input_proof(
+                q, top, blob, serial, os.path.dirname(png_path), timeout)
+            q.qmp.screendump(ppm_path)
+            sw2, sh2, px2 = w.read_ppm(ppm_path)
+            write_rgb_png(png_path, sw2, sh2, px2)
+            report["png_sha256"] = file_sha256(png_path)
+            report["png_bytes"] = os.path.getsize(png_path)
         report["result"] = "PASS"
         return True, report
     except Exception as e:  # noqa: BLE001 - the transcript is the evidence
@@ -2833,7 +3075,8 @@ def run_window_stage(image: str, timeout: float,
         if evidence_dir:
             os.makedirs(evidence_dir, exist_ok=True)
             evidence_tag = (tag if net_mode else
-                            ("window-page" if page else "window-map"))
+                            ("window-input" if input_mode else
+                             "window-page" if page else "window-map"))
             for src, ext in ((log_path, "log"), (json_path, "json"),
                              (png_path, "png")):
                 if os.path.exists(src):
@@ -3195,8 +3438,10 @@ def window_repeat_main(a) -> int:
 
 def window_main(a) -> int:
     page = a.stage == "window-page"
+    input_mode = a.stage == "window-input"
     print("Firefox on FerrumOS: non-headless Wayland window "
-          + ("(local page)" if page else "(about:blank)"))
+          + ("(pointer/keyboard input)" if input_mode else
+             "(local page)" if page else "(about:blank)"))
     if a.mode == "uefi":
         print("firefox_test: the window M1 stage is BIOS-only; UEFI is not "
               "attempted", file=sys.stderr)
@@ -3231,10 +3476,13 @@ def window_main(a) -> int:
     print(f"kernel header: {'OK' if header_ok else 'BAD'}: {header_note}")
     if not header_ok:
         return 2
-    ok, report = run_window_stage(image, a.timeout, a.evidence_dir, page=page)
+    ok, report = run_window_stage(image, a.timeout, a.evidence_dir, page=page,
+                                  input_mode=input_mode,
+                                  url=(WINDOW_INPUT_URL if input_mode else None))
     print()
     print("Firefox Wayland window (M1: "
-          + ("local page content)" if page else "blank xdg_toplevel)"))
+          + ("pointer/keyboard input)" if input_mode else
+             "local page content)" if page else "blank xdg_toplevel)"))
     # Process-lifecycle evidence, printed in both outcomes: a content process
     # that exited or was killed and replaced is invisible to a "some content
     # process is alive" check, but it is exactly what the per-pid census and
@@ -3286,7 +3534,7 @@ def window_main(a) -> int:
                   f"NSpid={p['nspid']}")
         print("  PASS sandbox env: MOZ_DISABLE_CONTENT_SANDBOX is unset; "
               "MOZ_FORCE_DISABLE_E10S is unset; MOZ_SANDBOX_LOGGING=1")
-        if page:
+        if page and not input_mode:
             blocks = px["blocks"]
             print(f"  PASS page: {WINDOW_PAGE_URL} inside the mapped toplevel")
             print(f"  PASS pixels: QMP {px['scanout'][0]}x{px['scanout'][1]}, "
@@ -3303,6 +3551,22 @@ def window_main(a) -> int:
                   f"{px['band_text_pixels']} px "
                   f"(>={WINDOW_PAGE_TEXT_MIN}); blocks start y="
                   f"{px['block_top']}")
+        elif input_mode:
+            print(f"  PASS page: {report.get('page_url')} inside the mapped "
+                  "toplevel")
+            print(f"  PASS paint: QMP {px['scanout'][0]}x{px['scanout'][1]}, "
+                  f"dark bar {px['dark_px']} px, light panel "
+                  f"{px['light_px']} px, red button {px['red_px']} px")
+            inp = report.get("input", {})
+            b = inp.get("before", {})
+            a2 = inp.get("after_click", {})
+            print(f"  PASS pointer: QMP click at {a2.get('click')} -> page "
+                  f"listener toggled the button (red {b.get('red_px')} -> "
+                  f"{a2.get('red_px')} px, green {b.get('green_px')} -> "
+                  f"{a2.get('green_px')} px)")
+            t = inp.get("after_type", {})
+            print(f"  PASS keyboard: QMP keys {inp.get('qcodes')} typed into "
+                  f"the focused field -> toplevel title {t.get('title')!r}")
         else:
             print(f"  PASS pixels: QMP {px['scanout'][0]}x{px['scanout'][1]}, "
                   f"lower {int(WINDOW_CONTENT_BAND * 100)}% near-white "
@@ -3331,7 +3595,7 @@ def main() -> int:
     ap.add_argument("--timeout", type=float, default=900.0)
     ap.add_argument("--stage", choices=("version", "wrapper", "headless", "page", "nss",
                                         "window", "window-page", "window-net",
-                                        "window-repeat", "all"),
+                                        "window-input", "window-repeat", "all"),
                     default="all")
     ap.add_argument("--log", default=os.path.join(BUILD, "firefox-test.log"))
     ap.add_argument("--json", default=os.path.join(BUILD, "firefox-report.json"))
@@ -3345,7 +3609,7 @@ def main() -> int:
                     help="copy the window serial/JSON/PNG evidence here")
     a = ap.parse_args()
 
-    if a.stage in ("window", "window-page"):
+    if a.stage in ("window", "window-page", "window-input"):
         return window_main(a)
     if a.stage == "window-net":
         return window_net_main(a)

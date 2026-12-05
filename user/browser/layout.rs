@@ -21,6 +21,9 @@ pub const C_IMG: u8 = 5;
 pub const F_BOLD: u8 = 1;
 pub const F_ITALIC: u8 = 2;
 pub const F_UNDERLINE: u8 = 4;
+pub const F_UPPER: u8 = 8;
+pub const F_LOWER: u8 = 16;
+pub const F_STRIKE: u8 = 32;
 
 #[derive(Clone, Copy)]
 pub struct Cmd {
@@ -208,6 +211,16 @@ impl<'a> B<'a> {
         if !st.bg_set && (st.is_underline() || link != 0) {
             flags |= F_UNDERLINE;
         }
+        if st.is_strike() {
+            flags |= F_STRIKE;
+        }
+        // `text-transform` is applied to the painted glyphs, so the stored
+        // DOM text (and every string API a page sees) stays unchanged.
+        if st.text_case == 1 {
+            flags |= F_UPPER;
+        } else if st.text_case == 2 {
+            flags |= F_LOWER;
+        }
         self.push(Cmd {
             kind: C_TEXT,
             flags,
@@ -217,7 +230,7 @@ impl<'a> B<'a> {
             y,
             w,
             h: 16 * st.scale.max(1) as i32,
-            color: st.color,
+            color: with_alpha(st.color, st.alpha),
             off,
             len,
             link,
@@ -229,12 +242,23 @@ impl<'a> B<'a> {
 
 #[inline]
 fn adv(st: &Style) -> i32 {
-    8 * st.scale.max(1) as i32
+    8 * st.scale.max(1) as i32 + st.spacing_px()
 }
 
 #[inline]
 fn text_w(st: &Style, len: usize) -> i32 {
     len as i32 * adv(st) + if st.is_bold() { 1 } else { 0 }
+}
+
+/// Carry a style's CSS opacity in the top byte of the 0xRRGGBB colour that
+/// `gfx::pack` blends at paint time.  An opaque style keeps the plain colour.
+#[inline]
+fn with_alpha(color: u32, alpha: u8) -> u32 {
+    if alpha >= 255 {
+        color & 0x00ff_ffff
+    } else {
+        (color & 0x00ff_ffff) | ((alpha as u32) << 24)
+    }
 }
 
 #[inline]
@@ -330,7 +354,7 @@ impl<'a, 'b> InlineCtx<'a, 'b> {
         let box_w = word_w + if chip { pad_l + pad_r } else { 0 };
         let space = a;
 
-        if self.line_started && self.cur_x + space + box_w > self.max_x {
+        if !st.is_nowrap() && self.line_started && self.cur_x + space + box_w > self.max_x {
             self.finish_line();
         }
         self.ensure_line();
@@ -344,7 +368,7 @@ impl<'a, 'b> InlineCtx<'a, 'b> {
             let bx = self.cur_x - pad_l;
             let by = self.y;
             if st.bg_set {
-                self.b.fill(bx, by, box_w, h, st.bg, st.radius, link, dom);
+                self.b.fill(bx, by, box_w, h, with_alpha(st.bg, st.alpha), st.radius, link, dom);
                 self.note_height(h + 2);
             }
             if st.border > 0 {
@@ -362,12 +386,16 @@ impl<'a, 'b> InlineCtx<'a, 'b> {
         let mut consumed = 0usize;
         while consumed < word.len() {
             let room = self.max_x - self.cur_x;
-            if room < a {
+            if !st.is_nowrap() && room < a {
                 self.finish_line();
                 self.ensure_line();
             }
             let avail = self.max_x - self.cur_x;
-            let maxc = (avail / a).max(1) as usize;
+            let maxc = if st.is_nowrap() {
+                word.len() - consumed
+            } else {
+                (avail / a.max(1)).max(1) as usize
+            };
             let take = (word.len() - consumed).min(maxc);
             let w = text_w(st, take);
             let ty = self.y + if chip { 3 } else { 0 };
@@ -398,6 +426,33 @@ impl<'a, 'b> InlineCtx<'a, 'b> {
         let mut i = 0usize;
         while i < text.len() {
             let b = text[i];
+            if st.is_pre() {
+                // `white-space: pre`: spaces advance the line, newlines break
+                // it, and nothing is collapsed or dropped at line start.
+                if b == b'\n' {
+                    self.finish_line();
+                    self.pending_space = false;
+                    i += 1;
+                    continue;
+                }
+                if matches!(b, b' ' | b'\t' | b'\r' | 0x0c) {
+                    let n = if b == b'\t' { 4 } else { 1 };
+                    self.ensure_line();
+                    for _ in 0..n {
+                        self.cur_x += adv(st);
+                    }
+                    i += 1;
+                    continue;
+                }
+                let start = i;
+                while i < text.len()
+                    && !matches!(text[i], b' ' | b'\t' | b'\r' | b'\n' | 0x0c)
+                {
+                    i += 1;
+                }
+                self.add_word(&text[start..i], st, link, dom);
+                continue;
+            }
             if matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0x0c) {
                 self.pending_space = true;
                 i += 1;
@@ -569,7 +624,7 @@ fn inline_image(ctx: &mut InlineCtx<'_, '_>, idx: u16, node: &Node) {
         y: ctx.y,
         w,
         h,
-        color: st.bg,
+        color: with_alpha(st.bg, st.alpha),
         off: node.alt_off,
         len: node.alt_len as u32,
         link: idx,
@@ -605,7 +660,7 @@ fn inline_control(ctx: &mut InlineCtx<'_, '_>, _idx: u16, node: &Node) {
     let x = ctx.cur_x;
     let y = ctx.y;
     if st.bg_set {
-        ctx.b.fill(x, y, w, h, st.bg, st.radius, 0, node.dom_id);
+        ctx.b.fill(x, y, w, h, with_alpha(st.bg, st.alpha), st.radius, 0, node.dom_id);
     }
     if st.border > 0 {
         let bc = if st.border_color_set {
@@ -710,10 +765,17 @@ fn border_left(st: &Style) -> i32 {
 
 fn content_width(st: &Style, parent_w: i32) -> i32 {
     let avail = (parent_w - st.ml as i32 - st.mr as i32).max(1);
+    // A border-box width includes the padding and border; the content box is
+    // what remains.  content-box (the default) is the width itself.
+    let box_extra = if st.border_box == 1 {
+        border_left(st) + st.border as i32 + st.pl as i32 + st.pr as i32
+    } else {
+        0
+    };
     let mut cw = if st.w_px >= 0 {
-        st.w_px as i32
+        (st.w_px as i32 - box_extra).max(1)
     } else if st.w_pct > 0 {
-        (avail * st.w_pct as i32 / 100).max(1)
+        ((avail * st.w_pct as i32 / 100).max(1) - box_extra).max(1)
     } else {
         (avail - border_left(st) - st.border as i32 - st.pl as i32 - st.pr as i32).max(1)
     };
@@ -833,7 +895,7 @@ fn block(b: &mut B<'_>, idx: u16, x: i32, y: i32, parent_w: i32, marker: i32) ->
             y: by,
             w: ow,
             h: 1,
-            color: st.bg,
+            color: with_alpha(st.bg, st.alpha),
             off: 0,
             len: 0,
             link: 0,
@@ -856,12 +918,19 @@ fn block(b: &mut B<'_>, idx: u16, x: i32, y: i32, parent_w: i32, marker: i32) ->
     cy = content_children(b, idx, inner_x, cy, cw);
     let content_h = (cy - content_y).max(0);
     let mut total_h = bt + pt + content_h + pb + bb;
+    // `box-sizing: border-box` makes the specified height include the
+    // padding and border; with content-box (the default) they are added.
+    let box_extra_h = if st.border_box == 1 {
+        0
+    } else {
+        bt + pt + pb + bb
+    };
     if st.h_px >= 0 {
-        total_h = total_h.max(st.h_px as i32 + bt + pt + pb + bb);
+        total_h = total_h.max(st.h_px as i32 + box_extra_h);
     }
     if st.h_pct > 0 {
         let target = (parent_w * st.h_pct as i32 / 100).max(0);
-        total_h = total_h.max(target);
+        total_h = total_h.max(target + box_extra_h);
     }
     if st.min_h > 0 {
         total_h = total_h.max(st.min_h as i32 + bt + pt + pb + bb);
@@ -931,7 +1000,7 @@ fn flex_block(
             y: by,
             w: ow,
             h: 1,
-            color: st.bg,
+            color: with_alpha(st.bg, st.alpha),
             off: 0,
             len: 0,
             link: 0,
@@ -1085,7 +1154,7 @@ fn block_hr(b: &mut B<'_>, node: &Node, st: &Style, x: i32, y: i32, parent_w: i3
     let h = if st.h_px >= 0 { st.h_px as i32 } else { 1 };
     let w = (parent_w - st.ml as i32 - st.mr as i32).max(1);
     let color = if st.bg_set {
-        st.bg
+        with_alpha(st.bg, st.alpha)
     } else if st.border_color_set {
         st.border_color
     } else {
@@ -1122,7 +1191,7 @@ fn block_image(
         y: by,
         w,
         h,
-        color: st.bg,
+        color: with_alpha(st.bg, st.alpha),
         off: node.alt_off,
         len: node.alt_len as u32,
         link: idx,
@@ -1182,7 +1251,7 @@ fn table_block(b: &mut B<'_>, idx: u16, x: i32, y: i32, parent_w: i32) -> i32 {
             y: by,
             w: ow,
             h: 1,
-            color: st.bg,
+            color: with_alpha(st.bg, st.alpha),
             off: 0,
             len: 0,
             link: 0,
@@ -1368,7 +1437,7 @@ fn pre_block(b: &mut B<'_>, idx: u16, st: &Style, x: i32, y: i32, parent_w: i32)
             y: by,
             w: ow,
             h: 1,
-            color: st.bg,
+            color: with_alpha(st.bg, st.alpha),
             off: 0,
             len: 0,
             link: 0,

@@ -53,6 +53,7 @@ SANDBOX_STATUS = os.path.join(BUILD, "diskbin", "sandbox-status")
 PREFS = os.path.join(ROOT, "tests", "firefox", "window-prefs.js")
 PAGE = os.path.join(ROOT, "tests", "firefox", "window-page.html")
 NET_PAGE = os.path.join(ROOT, "tests", "firefox", "window-net.html")
+INPUT_PAGE = os.path.join(ROOT, "tests", "firefox", "window-input.html")
 PROFILE_SRC = os.path.join(STAGE, "profile")
 PROFILE_COPY = os.path.join(BUILD, "firefox-window-profile")
 XKB_KEYMAP = os.path.join(ROOT, "tests", "gtk", "fixtures", "us.xkb")
@@ -161,6 +162,7 @@ def extra_files(with_desktop: bool = False,
         (WAYLAND, "run make (builds build/diskbin/wayland)"),
         (PAGE, "tests/firefox/window-page.html"),
         (NET_PAGE, "tests/firefox/window-net.html"),
+        (INPUT_PAGE, "tests/firefox/window-input.html"),
         (XKB_KEYMAP, "tests/gtk/fixtures/us.xkb"),
         (SCHEMAS, "install libglib2.0-0 / glib2.0-dev"),
         (XKB_TREE, "install xkb-data"),
@@ -180,6 +182,9 @@ def extra_files(with_desktop: bool = False,
         (PAGE, "/window-page.html"),
         # Network-gate fixture (served over HTTP/HTTPS; never a local file).
         (NET_PAGE, "/window-net.html"),
+        # Pointer/keyboard gate fixture: a toggle button and a text field
+        # whose value is mirrored into the toplevel title by a real key event.
+        (INPUT_PAGE, "/window-input.html"),
         # Diagnostic-only no-text variant; harmless when unused.
         (os.path.join(ROOT, "tests", "firefox", "window-page-notext.html"),
          "/window-page-notext.html"),
@@ -242,6 +247,7 @@ def signature(test_ca: str | None = None) -> dict:
             if os.environ.get("FERRUM_FIREFOX_WINDOW_EXTRA_PREFS") else ""),
         "window_page_sha256": sha256_file(PAGE),
         "window_net_page_sha256": sha256_file(NET_PAGE),
+        "window_input_page_sha256": sha256_file(INPUT_PAGE),
         "window_page_dims_sha256": sha256_file(
             os.path.join(ROOT, "tests", "firefox", "window-page-dims.html")),
         "profile_user_js_sha256": sha256_file(
