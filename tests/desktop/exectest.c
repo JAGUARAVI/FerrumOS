@@ -20,7 +20,7 @@ int main(int argc, char **argv)
 {
     (void)argc;
     static char *const target_argv[] = {
-        (char *)"/disk/bin/quickshell", (char *)"version", NULL,
+        (char *)"/disk/bin/quickshell", (char *)"--version", NULL,
     };
     static char *const env[] = {
         "PATH=/bin:/disk/bin",

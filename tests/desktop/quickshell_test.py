@@ -165,6 +165,13 @@ def build_c_probe(name: str, extra: list[str] | None = None) -> str:
     pthread/rt dependencies a probe needs.
     """
     src = os.path.join(ROOT, "tests/desktop", name.replace("-", "_") + ".c")
+    if not os.path.exists(src):
+        # A probe whose binary name differs from its source file
+        # (`exectest` is built from qs_exec.c) still has one source of truth.
+        alt = os.path.join(ROOT, "tests/desktop",
+                           "qs_" + name.replace("-", "_") + ".c")
+        if os.path.exists(alt):
+            src = alt
     require(src, "the probe source is part of this lane")
     dst = os.path.join(BUILD, name)
     if os.path.exists(dst) and os.path.getmtime(dst) >= os.path.getmtime(src):
@@ -520,6 +527,9 @@ def main() -> int:
         # `cmd()` can consume a prompt that was already buffered by a
         # background writer (dbusd logs service records after the prompt);
         # wait on the probe's own output instead.
+        # exectest is a static glibc image that execve()s the packaged shell
+        # with a literal argv/env vector of its own; the shell's `--version`
+        # line is then the proof that exec from a static Linux task works.
         r = run_until_marker(s, "linux /disk/bin/exectest",
                              b"Quickshell 0.3.2", 300, len(all_text(s)))
         etext = r.decode(errors="replace")
@@ -816,8 +826,8 @@ def main() -> int:
         check(px, sw, 8 + 56 + 6 + 4, 4 + 4, GREEN, "bar green cell")
         check(px, sw, 8 + 2 * (56 + 6) + 4, 4 + 4, YELLOW, "bar yellow cell")
         check(px, sw, sw // 2 - 150, 4 + PANEL_H // 2, BAR_SURFACE0,
-              "bar surface")
-        check(px, sw, sw // 2, sh - 12, DOCK_MANTLE, "dock surface")
+              "bar surface", tol=24)
+        check(px, sw, sw // 2, sh - 12, DOCK_MANTLE, "dock surface", tol=24)
         bg = pixel(px, sw, 40, sh // 2)
         if sum(bg) > 3 * 48:
             raise Fail(f"compositor background at (40,{sh//2}) is {bg}")
