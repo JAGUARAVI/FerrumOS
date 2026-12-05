@@ -1,0 +1,16 @@
+[Desktop Entry]
+Name=Plasma
+Comment=KDE Plasma 5.27 (KWin nested on the native wl_shm compositor, QPainter)
+Exec=/disk/bin/plasma-launch --session
+TryExec=/disk/bin/plasma-launch
+Type=Application
+DesktopNames=KDE
+X-Ferrum-Abi=linux
+X-Ferrum-Parent-Compositor=/disk/bin/wayland-native --socket /run/wayland-0
+X-Ferrum-Parent-Compositor-Abi=native
+X-Ferrum-Parent-Socket=/run/wayland-0
+X-Ferrum-Wayland-Display=/run/wayland-0
+X-Ferrum-Runtime-Dir=/run/plasma
+X-Ferrum-Session-Bus=/disk/bin/dbusd --session --address /run/dbus/session_bus_socket --max-clients 64
+X-Ferrum-Session-Bus-Socket=/run/dbus/session_bus_socket
+X-Ferrum-Usr-Links=/usr/lib:/disk/usr/lib;/usr/libexec:/disk/usr/libexec;/usr/share/plasma:/disk/usr/share/plasma;/usr/share/kf5:/disk/usr/share/kf5;/usr/share/kservices5:/disk/usr/share/kservices5;/usr/share/ksplash:/disk/usr/share/ksplash;/usr/share/kxmlgui5:/disk/usr/share/kxmlgui5;/usr/share/solid:/disk/usr/share/solid;/usr/share/color-schemes:/disk/usr/share/color-schemes;/usr/share/desktop-directories:/disk/usr/share/desktop-directories;/usr/share/wallpapers:/disk/usr/share/wallpapers;/usr/share/icons:/disk/usr/share/icons;/usr/share/fonts:/disk/usr/share/fonts;/usr/share/fontconfig:/disk/usr/share/fontconfig;/usr/share/mime:/disk/usr/share/mime;/usr/share/locale:/disk/usr/share/locale;/usr/share/applications:/disk/usr/share/applications;/usr/share/dbus-1/services:/disk/usr/share/dbus-1/services;/usr/share/dbus-1/interfaces:/disk/usr/share/dbus-1/interfaces;/usr/share/X11:/disk/usr/share/X11;/usr/share/wayland-sessions:/disk/usr/share/wayland-sessions

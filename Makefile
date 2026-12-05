@@ -184,7 +184,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         test test-bios test-uefi test-selftest check-stack test-stack test-fs test-fs-ahci test-ext4 test-exfat test-ntfs test-4kn test-fat12-16 test-ffs2 test-ffs2-rw test-ffs2-snap test-ffs2-perf test-largefile test-vfs-dynamic ffs2-tools ffs2-image ffs2-inspect test-net test-net-e1000e test-net-msix test-net-maturity test-net-ab test-dhcp6 test-net-rtl8139 test-net-link test-net-vlan test-ipv6 test-linux test-aslr test-settings test-vfs-tools \
         test-evdev test-threads test-gui test-gui-uefi test-browser test-browser-tls test-browser-http2 test-browser-img test-browser-external test-usb \
         test-modules test-swap \
-        test-usb-storage test-usb-hub test-usb3 test-wifi test-net-sockets test-tcp-server test-tcp-m4 test-irq test-smp test-shell test-shelljobs test-svcd test-shell-edit test-userland test-larp test-status test-tui test-flex-opentui test-cwd test-ls-bigdir test-name-max test-nativejs test-dom test-security test-auth test-pkg test-pkg-host test-pkg-repo test-pkg-large-read gui screenshot verify check-docs clean distclean help \ test-pam test-pam-session test-pam-maturity test-dm test-dm-hyprland test-dm-sddm test-dm-sway test-dm-gnome test-dm-x11 test-sddm-full test-gdm-full \
+        test-usb-storage test-usb-hub test-usb3 test-wifi test-net-sockets test-tcp-server test-tcp-m4 test-irq test-smp test-shell test-shelljobs test-svcd test-shell-edit test-userland test-larp test-status test-tui test-flex-opentui test-cwd test-ls-bigdir test-name-max test-nativejs test-dom test-security test-auth test-pkg test-pkg-host test-pkg-repo test-pkg-large-read gui screenshot verify check-docs clean distclean help \ test-pam test-pam-session test-pam-maturity test-dm test-dm-hyprland test-dm-sddm test-dm-sway test-dm-gnome test-dm-plasma test-dm-x11 test-sddm-full test-gdm-full \
         test-ipv4-frag \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
         sdk sdk-musl sdk-tcc sdk-rust test-sdk test-sdk-guest test-sdk-shipped test-sdk-cc test-sdk-rust-std test-sdk-full-runtime test-sdk-full test-farm kernel-remote \
@@ -1569,6 +1569,24 @@ test-dm-gnome: $(BIOS_IMG) $(KERNEL_BIN) $(HOSTFS_BIN) ffs2-tools \
 	@echo "== DM -> installed ferrum-gnome .fpkg -> PAM/logind -> GNOME 46 virgl -> desktop use -> logout -> poweroff (BIOS, QMP)"
 	@set -eu; QEMU_SLOTS=1 python3 tests/desktop/dm_gnome_test.py --gpu require --evidence build/dm-gnome-evidence
 
+# Installable Plasma session gate: build the real `ferrum-plasma*` v2 .fpkg
+# closure (Plasma 5.27.12 / KWin 5.27.11 / KF5 5.115 / Qt 5.15.13), install
+# it with the guest pkg manager into a fresh 1280 MiB FFS2 image, reboot, and
+# drive the DM (PAM -> logind -> installed plasma.desktop -> KWin Wayland
+# nested on the native wl_shm parent with QPainter compositing -> plasmashell
+# -> a real konsole window -> logout -> painted greeter -> logind poweroff).
+# This is not Plasma 6/Qt6/KF6, not a DRM/GBM/EGL KWin backend, not libinput
+# seat integration, not plasma_session/ksmserver and not GDM/SDDM parity.
+# See docs/DESKTOP.md.
+test-dm-plasma: $(BIOS_IMG) $(KERNEL_BIN) $(HOSTFS_BIN) ffs2-tools \
+                $(AUTH_ETC_STAMP) $(PAM_STAMP) $(DM_STAMP) $(USER_STAMP) \
+                $(WAYLAND_NATIVE_ELF) $(BUILD)/de-launch
+	@echo "== DM -> installed ferrum-plasma .fpkg -> PAM/logind -> Plasma 5.27 (KWin nested) -> logout -> poweroff (BIOS, QMP)"
+	@set -eu; QEMU_SLOTS=1 python3 tests/desktop/dm_plasma_test.py --evidence build/dm-plasma-evidence
+
+$(BUILD)/de-launch: tests/desktop/de_launch.c
+	@set -eu; gcc -O2 -Wall -Wextra -static -no-pie $< -o $@
+
 # Real Ubuntu GNOME Shell 46 / Mutter 46.2 / GJS through the FerrumOS Linux
 # ABI, nested on the native wl_shm compositor with Xwayland and an X11 WM.
 # The stager copies the host GNOME/Mesa closure into a 1 GiB FFS2 image; the
@@ -2666,6 +2684,7 @@ help:
 	@echo "  make test-quickshell   QuickShell + end-4 layer-shell panels on the native compositor"
 	@echo "  make test-dm-sway  DM -> installed Sway/GTK .fpkg -> logout -> poweroff (BIOS, QMP)"
 	@echo "  make test-dm-gnome DM -> installed GNOME 46 .fpkg -> virgl login -> desktop use -> poweroff (BIOS, QMP)"
+	@echo "  make test-dm-plasma DM -> installed Plasma 5.27 .fpkg -> KWin nested -> poweroff (BIOS, QMP)"
 	@echo "  make test-dm-sddm  SDDM-class typed login -> Sway/GTK session -> logout (BIOS, QMP)"
 	@echo "  make test-sddm-full packaged SDDM + Breeze theme, two accounts, remembered session (BIOS, QMP)"
 	@echo "  make test-gdm-full  packaged GDM-shaped greeter (separate package) (BIOS, QMP)"

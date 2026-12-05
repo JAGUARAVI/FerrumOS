@@ -287,7 +287,8 @@ def version_cmp(a: str, b: str) -> int:
     return 0
 
 
-def scan(directory: str, strict: bool, require_canonical: bool) -> tuple[list[dict], list[str]]:
+def scan(directory: str, strict: bool, require_canonical: bool,
+         compact: bool = False) -> tuple[list[dict], list[str]]:
     if not os.path.isdir(directory):
         raise IndexError_(f"package directory not found: {directory}")
     warnings: list[str] = []
@@ -364,6 +365,16 @@ def scan(directory: str, strict: bool, require_canonical: bool) -> tuple[list[di
                 if strict:
                     raise IndexError_(msg)
                 warnings.append(msg)
+    if compact:
+        # A compact index omits the per-file arrays.  The guest resolver only
+        # reads name/version/description/size/installed_size/depends (the
+        # per-file arrays are skipped), and the per-package `.meta.json`
+        # sidecars remain the authoritative integrity manifest.  The full
+        # index is 2.5 MiB for the Plasma closure while the guest parser
+        # bounds index.json at 1 MiB; metadata-only is ~47 KiB.
+        for p in packages:
+            p.pop("files", None)
+            p.pop("directories", None)
     return packages, warnings
 
 
@@ -387,7 +398,8 @@ def build(args) -> int:
             "The index will carry signature: null and signed: false"
         )
     generated = args.generated or default_generated()
-    packages, warnings = scan(args.dir, args.strict, args.require_canonical)
+    packages, warnings = scan(args.dir, args.strict, args.require_canonical,
+                              compact=args.compact)
     if args.arch:
         bad = [p["filename"] for p in packages if p["arch"] != args.arch]
         if bad:
@@ -441,6 +453,9 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--strict", action="store_true", help="fail on missing deps/cross-package conflicts")
     ap.add_argument("--require-canonical", action="store_true")
     ap.add_argument("--sign-key", help="not implemented; always rejected")
+    ap.add_argument("--compact", action="store_true",
+                    help="omit per-file arrays from index.json (the package "
+                         "sidecars remain the integrity manifest)")
     ap.add_argument("--self-check", action="store_true")
     args = ap.parse_args(argv)
     try:

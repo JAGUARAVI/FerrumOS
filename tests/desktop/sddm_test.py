@@ -106,13 +106,12 @@ def extract_fpkg(path: str, root: str) -> list[tuple[str, str]]:
         return take(u32()).decode("ascii")
 
     magic = take(8)
-    if magic == b"FERRPKG1":
-        fmt = 1
-    elif magic == b"FERRPKG2":
-        fmt = 2
-    else:
+    # v2 uses a different magic and raised counts/size bounds only; the entry
+    # encoding is identical, so one decoder handles both.
+    if magic not in (b"FERRPKG1", b"FERRPKG2"):
         raise SystemExit(f"{path}: bad magic")
-    if u32() != fmt or u32() != 0:
+    want = 1 if magic == b"FERRPKG1" else 2
+    if u32() != want or u32() != 0:
         raise SystemExit(f"{path}: unsupported version/flags")
     name, version, _desc = string(), string(), string()
     for _ in range(u32()):
