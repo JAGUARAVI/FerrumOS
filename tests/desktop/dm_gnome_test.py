@@ -565,6 +565,14 @@ def pkg_command(s, line: str, timeout: float,
     reports installed/already installed)."""
     last = b""
     for attempt in range(2):
+        # A retry must not interrupt the guest while it is still echoing the
+        # previous command (that produced `unknown command: rrun`).  Wait for
+        # the kernel prompt first; a command that finishes leaves it behind.
+        end = time.time() + 120
+        while time.time() < end:
+            if b"ferrum:/#" in all_text(s)[-4096:]:
+                break
+            time.sleep(0.5)
         start = len(all_text(s))
         s.serial.send(line)
         end = time.time() + timeout
@@ -718,7 +726,7 @@ def parse_int(text: bytes, pattern: bytes) -> int | None:
 
 
 def gdbus(_s, dest: str, path: str, method: str, args: list[str],
-          timeout: float = 180) -> bytes:
+          timeout: float = 180, system: bool = False) -> bytes:
     """Call a method on the live session bus through the packaged gdbus.
 
     The command runs through `gnome-launch` so it inherits the session's
@@ -727,8 +735,9 @@ def gdbus(_s, dest: str, path: str, method: str, args: list[str],
     through the reply (or an Error line)."""
     start = len(bytes(_s.serial.all))
     argv = " ".join("'" + a.replace("'", "'\\''") + "'" for a in args)
+    bus = "--system" if system else "--session"
     line = ("linux /disk/bin/gnome-launch --display :9 /disk/bin/gdbus call "
-            f"--session --dest {dest} --object-path {path} "
+            f"{bus} --dest {dest} --object-path {path} "
             f"--method {method}" + (" " + argv if argv else ""))
     _s.serial.send(line)
     end = time.time() + timeout
@@ -1094,6 +1103,8 @@ def main() -> int:
             capture=lambda _s: capture(s),
             build=BUILD, report=report,
             gdbus=gdbus,
+            gdbus_system=lambda _s, dest, path, method, args, timeout=180: gdbus(
+                _s, dest, path, method, args, timeout=timeout, system=True),
             fail_cls=w.Fail,
         )
 

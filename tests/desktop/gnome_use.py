@@ -35,7 +35,8 @@ class Ctx:
     """Adapter the phases use to talk to the live guest session."""
 
     def __init__(self, s, out, fail, cmd, expect, all_text, click, key,
-                 type_text, shot, capture, build, report, gdbus, fail_cls):
+                 type_text, shot, capture, build, report, gdbus, fail_cls,
+                 gdbus_system=None):
         self.s = s
         self.out = out
         self.fail = fail
@@ -50,6 +51,7 @@ class Ctx:
         self.build = build
         self.report = report
         self.gdbus = gdbus
+        self.gdbus_system = gdbus_system or gdbus
         self.Fail = fail_cls
 
 
@@ -910,35 +912,52 @@ def phase_lock(ctx: Ctx, wx: int, wy: int, ww: int, wh: int) -> dict:
 
 
 def phase_inhibit(ctx: Ctx, wx: int, wy: int, ww: int, wh: int) -> dict:
-    """A real logind suspend inhibitor prevents the idle/suspend path."""
+    """A real logind suspend inhibitor is held for the session's lifetime.
+
+    The D-Bus method returns a UNIX_FD, which gdbus cannot request (it does
+    not negotiate FD passing), so the gate uses the native `loginctl inhibit`
+    client, which asks for the fd and keeps the inhibitor open for a bounded
+    hold.  Then it verifies the inhibitor is visible through ListInhibitors
+    and that CanSuspend honestly reports sleep as unavailable."""
     report: dict = {"stage": "inhibit"}
-    text = ctx.gdbus(ctx, "org.freedesktop.login1", "/org/freedesktop/login1",
-                     "org.freedesktop.login1.Manager.Inhibit",
-                     ["sleep", "ferrum-gnome-gate", "desktop-use gate",
-                      "block"], 180)
-    report["inhibit_reply"] = text.decode("utf-8", "replace")[-200:].strip()
-    if b"Error:" in text:
-        ctx.fail("logind Inhibit(sleep) failed: " + report["inhibit_reply"])
-    if b"h" not in text and b"unix" not in text.lower():
-        # The reply is a UNIX_FD handle ('h'); the serial line shows it as a
-        # number.  Any non-error reply means the inhibitor is held.
-        pass
-    listing = ctx.gdbus(ctx, "org.freedesktop.login1",
-                       "/org/freedesktop/login1",
-                       "org.freedesktop.login1.Manager.ListInhibitors", [], 180)
+    start = len(ctx.all_text(ctx.s))
+    # 120 s of hold is longer than any single later phase and short enough
+    # that the gate cannot hang on it; the pid is recorded and released by
+    # the phase's own hold window.
+    ctx.s.serial.send(
+        "spawn /bin/loginctl inhibit --what sleep --who ferrum-gnome-gate "
+        "--why 'desktop-use gate' --mode block --hold-ms 120000")
+    end = time.time() + 180
+    ready = b""
+    while time.time() < end:
+        text = ctx.all_text(ctx.s)[start:]
+        if b"LOGINCTL-INHIBIT-READY" in text or b"LOGINCTL-ERROR" in text:
+            ready = text
+            break
+        time.sleep(1)
+    report["ready"] = ready[-400:].decode("utf-8", "replace").strip()
+    if b"LOGINCTL-INHIBIT-READY" not in ready:
+        ctx.fail("loginctl inhibit did not hold a suspend inhibitor: "
+                 + report["ready"])
+    listing = ctx.gdbus_system(
+        ctx, "org.freedesktop.login1", "/org/freedesktop/login1",
+        "org.freedesktop.login1.Manager.ListInhibitors", [], 180)
     listing_text = listing.decode("utf-8", "replace")
     report["listed"] = "ferrum-gnome-gate" in listing_text
     if not report["listed"]:
         ctx.fail("logind does not list the inhibitor: "
                  + listing_text[-1500:])
     # CanSuspend must honestly report that sleep is blocked, not pretend it
-    # succeeded.
-    can = ctx.gdbus(ctx, "org.freedesktop.login1", "/org/freedesktop/login1",
-                    "org.freedesktop.login1.Manager.CanSuspend", [], 120)
+    # succeeded.  This logind answers "na" (no suspend support), which is also
+    # a truthful refusal but a different one; record the exact value.
+    can = ctx.gdbus_system(
+        ctx, "org.freedesktop.login1", "/org/freedesktop/login1",
+        "org.freedesktop.login1.Manager.CanSuspend", [], 120)
     report["can_suspend"] = can.decode("utf-8", "replace")[-100:].strip()
     if b"(true" in can or b"yes" in can:
         ctx.fail("logind CanSuspend reported yes while a block inhibitor is "
                  "held: " + report["can_suspend"])
-    ctx.out(f"  PASS logind suspend inhibitor held; CanSuspend={report['can_suspend']}")
+    ctx.out("  PASS logind suspend inhibitor held; CanSuspend="
+            + report["can_suspend"])
     ctx.report.setdefault("gnome_use", {})["inhibit"] = report
     return report
