@@ -7238,8 +7238,10 @@ fn sys_mremap(r: &LinuxRegs) -> i64 {
         }
         // A plain shrink/stay-in-place request keeps the address.  With
         // MREMAP_FIXED the caller explicitly asked for a move, so fall through
-        // even when the size is unchanged or smaller.
-        if !fixed && new_len <= old_len {
+        // even when the size is unchanged or smaller.  MREMAP_DONTUNMAP also
+        // always moves: the source must stay mapped with fresh pages, which is
+        // the opposite of the in-place path.
+        if !fixed && !dontunmap && new_len <= old_len {
             let keep_end = src_start + new_len;
             crate::userfaultfd::unmap_range(pml4, keep_end, src_end);
             mm_unmap_pages(pml4, keep_end, src_end);
@@ -7266,7 +7268,7 @@ fn sys_mremap(r: &LinuxRegs) -> i64 {
                 return EINVAL as i64;
             }
         }
-        if !fixed && mm_user_window(src_start, grow_end)
+        if !fixed && !dontunmap && mm_user_window(src_start, grow_end)
             && mm_range_free(pml4, src_end, grow_end)
         {
             if let Some(v) = vma_src {
@@ -7535,16 +7537,23 @@ unsafe fn madvise_populate(start: u64, end: u64, write: bool) -> i64 {
         } else if !v.readable && !v.writable && !v.exec {
             return EINVAL as i64;
         }
-        // Already present: the hw access was proven by the VMA check above.
-        if vmm::walk(pml4, va).is_none() || write {
-            if !fault_in_page(pml4, va, write) {
-                // A private read-only COW page can be read but not written;
-                // a genuine allocation failure is ENOMEM.
-                let pte = vmm::walk(pml4, va);
-                if write && pte.map(|p| p & vmm::WRITE == 0).unwrap_or(false) {
-                    return EINVAL as i64;
+        match vmm::walk(pml4, va) {
+            // Already resident.  A private COW page counts as readable; a
+            // POPULATE_WRITE still needs it writable ("fully populated for
+            // writing"), so break COW now.
+            Some(pte) => {
+                if write && pte & vmm::WRITE == 0 && pte & vmm::SHARED == 0 {
+                    if !break_cow_page(pml4, va) {
+                        return ENOMEM as i64;
+                    }
                 }
-                return ENOMEM as i64;
+            }
+            None => {
+                if !fault_in_page(pml4, va, write) {
+                    // The VMA check above already filtered a protection
+                    // refusal; a remaining failure is an allocation failure.
+                    return ENOMEM as i64;
+                }
             }
         }
         va += 4096;
@@ -19736,25 +19745,56 @@ fn sys_link(r: &LinuxRegs) -> i64 {
 }
 
 fn sys_linkat(r: &LinuxRegs) -> i64 {
-    if r.r8 & !AT_SYMLINK_FOLLOW != 0 {
+    // AT_EMPTY_PATH (Linux 2.6.39) links the object behind `olddirfd` with no
+    // name; glibc uses it for `linkat(fd, "", ...)` and `ln /proc/self/fd/N`.
+    if r.r8 & !(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH) != 0 {
         return EINVAL as i64;
     }
     let pml4 = unsafe { (*sched::current()).pml4 };
     let mut old_raw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
     let mut new_raw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
-    let on = match unsafe { read_at_path(pml4, r.rdi as i32, r.rsi, &mut old_raw) } {
-        Ok(n) => n,
-        Err(e) => return e,
-    };
     let nn = match unsafe { read_at_path(pml4, r.rdx as i32, r.r10, &mut new_raw) } {
         Ok(n) => n,
         Err(e) => return e,
     };
-    let old = match str_of(&old_raw, on) {
+    let new = match str_of(&new_raw, nn) {
         Ok(p) => p,
         Err(e) => return e,
     };
-    let new = match str_of(&new_raw, nn) {
+    let empty = match unsafe { path_is_empty(pml4, r.rsi) } {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    if empty {
+        if r.r8 & AT_EMPTY_PATH == 0 {
+            return ENOENT as i64;
+        }
+        let open = unsafe { fd_open(r.rdi as i32) };
+        if open.is_null() {
+            return EBADF as i64;
+        }
+        let ret = unsafe {
+            let (kind, node) = ((*open).kind, (*open).node);
+            let ret = if kind != crate::pipe::FD_FILE {
+                EBADF as i64
+            } else if !fdtable::file_node_valid(open) {
+                ESTALE as i64
+            } else {
+                match crate::vfs::hard_link_node(node, new) {
+                    Ok(()) => 0,
+                    Err(e) => crate::mount::errno(e),
+                }
+            };
+            ret
+        };
+        unsafe { fdtable::open_put(open) };
+        return ret;
+    }
+    let on = match unsafe { read_at_path(pml4, r.rdi as i32, r.rsi, &mut old_raw) } {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let old = match str_of(&old_raw, on) {
         Ok(p) => p,
         Err(e) => return e,
     };
@@ -28408,14 +28448,6 @@ unsafe fn clone_address_space(src: u64) -> Option<u64> {
         destroy_low_address_space(dst);
         return None;
     }
-    // `MADV_DONTFORK`/`MADV_WIPEONFORK`: the leaf copy above is
-    // address-space-wide, so the two VMA flags are applied here, while the
-    // child table exists but before it is published.  Dropping the leaves
-    // after sharing also undoes exactly the references the share path added.
-    if !clone_fork_flags(src, dst) {
-        destroy_low_address_space(dst);
-        return None;
-    }
     // Shared memfd mappings also carry an object-level mapping reference.
     if !crate::memfd::clone_space_refs(src, dst) {
         destroy_low_address_space(dst);
@@ -28430,7 +28462,9 @@ unsafe fn clone_address_space(src: u64) -> Option<u64> {
 }
 
 /// Apply `MADV_DONTFORK` (`VM_DONTCOPY`) and `MADV_WIPEONFORK`
-/// (`VM_WIPEONFORK`) to a freshly cloned child address space.
+/// (`VM_WIPEONFORK`) to a freshly cloned child VMA table.  Must run *after*
+/// `vma_clone` has published the child's table, because it removes entries
+/// from that table.
 ///
 /// `clone_user_pages` shares every private leaf COW.  Walking the parent's
 /// `DONTFORK` ranges and dropping the corresponding child leaves and VMA
@@ -28566,6 +28600,12 @@ unsafe fn do_fork(
         return ENOMEM as i64;
     };
     if !vma_clone(src, dst) {
+        destroy_low_address_space(dst);
+        return ENOMEM as i64;
+    }
+    // `MADV_DONTFORK`/`MADV_WIPEONFORK` are applied after the child VMA table
+    // is published; clone_fork_flags removes entries from that table.
+    if !unsafe { clone_fork_flags(src, dst) } {
         destroy_low_address_space(dst);
         return ENOMEM as i64;
     }
@@ -35847,10 +35887,21 @@ fn sys_process_madvise(r: &LinuxRegs) -> i64 {
                 continue;
             }
             let Some((start, end)) = mm_page_range(base, len) else {
-                return if total > 0 { total } else { EFAULT as i64 };
+                return if total > 0 { total } else { EINVAL as i64 };
             };
             if !mm_user_window(start, end) {
                 return if total > 0 { total } else { EFAULT as i64 };
+            }
+            // process_madvise(2) walks the target's VMAs.  A range that is
+            // not mapped in the target is ENOMEM (the Linux answer for a hole;
+            // verified against a 7.0 host).  Returning success for an unmapped
+            // range made a caller believe the advice was applied.
+            let mut va = start;
+            while va < end {
+                if unsafe { vma_find(pml4, va) }.is_none() {
+                    return if total > 0 { total } else { ENOMEM as i64 };
+                }
+                va += 4096;
             }
             if matches!(advice, MADV_DONTNEED | MADV_FREE) {
                 madvise_drop_range(pml4, start, end);

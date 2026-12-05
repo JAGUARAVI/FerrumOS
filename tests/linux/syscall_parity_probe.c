@@ -105,8 +105,9 @@ static void fail(const char *what, long got, long want, int err) {
     } while (0)
 
 /* A fork helper that returns 1 when the child can still read `addr`, 0 when
- * the access faults, and -1 on an internal error.  The value is read in the
- * child so the parent's mapping is never touched. */
+ * the access faults (the child is killed by SIGSEGV), and -1 on an internal
+ * error.  The value is read in the child so the parent's mapping is never
+ * touched. */
 static int child_can_read(const volatile unsigned char *addr) {
     pid_t p = fork();
     if (p < 0) return -1;
@@ -115,12 +116,18 @@ static int child_can_read(const volatile unsigned char *addr) {
         _exit(v == 0xa5 ? 1 : (v == 0 ? 2 : 3));
     }
     int st = 0;
-    if (waitpid(p, &st, 0) != p || !WIFEXITED(st)) return -1;
+    if (waitpid(p, &st, 0) != p) return -1;
+    /* A DONTFORK range is unmapped in the child, so the read takes SIGSEGV. */
+    if (WIFSIGNALED(st)) return 0;
+    if (!WIFEXITED(st)) return -1;
     return WEXITSTATUS(st);
 }
 
 /* Child reports the first byte of the range: 0xa5 when it sees the parent's
- * value, 0 when it sees a fresh zero page, 0xff when the access faults. */
+ * value, 0 when it sees a fresh zero page.  A fault kills the child with
+ * SIGSEGV, which is the correct DONTFORK answer, so return the sentinel 0xff
+ * when the child was signalled rather than treating it as an internal
+ * error. */
 static int child_peek(volatile unsigned char *addr) {
     pid_t p = fork();
     if (p < 0) return -1;
@@ -129,7 +136,9 @@ static int child_peek(volatile unsigned char *addr) {
         _exit((int)v);
     }
     int st = 0;
-    if (waitpid(p, &st, 0) != p || !WIFEXITED(st)) return -1;
+    if (waitpid(p, &st, 0) != p) return -1;
+    if (WIFSIGNALED(st)) return 0xff;
+    if (!WIFEXITED(st)) return -1;
     return WEXITSTATUS(st);
 }
 
@@ -176,7 +185,8 @@ static void test_wipeonfork(void) {
               "madvise WIPEONFORK");
     int got = child_peek(p);
     /* 0 means the child faulted a fresh zero page; anything else means it
-     * inherited or failed. */
+     * inherited or failed.  A fault kills the child with SIGSEGV, which the
+     * helper reports as 0xff, so accept neither case silently. */
     if (got != 0) {
         printf("PARITY-FAIL WIPEONFORK child_byte=%d want=0\n", got);
         failures++;
@@ -347,15 +357,51 @@ static void test_madvise_populate(void) {
         }
         munmap(prot, len);
     }
-    /* A hole must be ENOMEM, not EFAULT/EINVAL. */
+    /* A hole inside the high mmap arena must be ENOMEM, not EFAULT/EINVAL.
+     * The arena is 0x4000_0000_0000..0x7f00_0000_0000; pick an address just
+     * below HIGH_END that the probe never mapped. */
     errno = 0;
-    long r = madvise((char *)0x40000000000ULL, 4096, MADV_POPULATE_READ);
+    long r = madvise((char *)0x7efff0000000ULL, 4096, MADV_POPULATE_READ);
     if (r != -1 || errno != ENOMEM) {
         fail("MADV_POPULATE_READ hole", r == -1 ? errno : r, ENOMEM, errno);
     } else {
         printf("PARITY-POPULATE-HOLE-OK\n");
     }
     munmap((void *)p, len);
+}
+
+static void test_linkat_empty_path(void) {
+    /* linkat(fd, "", ..., AT_EMPTY_PATH) hard-links the descriptor's object
+     * with no pathname.  glibc's `ln`/`linkat` wrappers and O_PATH-based
+     * tooling use it; a kernel that ignores AT_EMPTY_PATH resolves "" and
+     * returns ENOENT. */
+    const char *src = "/tmp/parity-link-src";
+    const char *dst = "/tmp/parity-link-dst";
+    unlink(dst);
+    int fd = open(src, O_CREAT | O_TRUNC | O_RDWR, 0644);
+    if (fd < 0) {
+        printf("PARITY-SKIP linkat-empty (open errno=%d)\n", errno);
+        return;
+    }
+    CHECK_RET(write(fd, "L", 1), 1, "linkat-empty write");
+    errno = 0;
+    long r = syscall(SYS_linkat, fd, "", AT_FDCWD, dst, AT_EMPTY_PATH);
+    if (r != 0) {
+        printf("PARITY-FAIL linkat AT_EMPTY_PATH errno=%d\n", errno);
+        failures++;
+    } else {
+        struct stat a, b;
+        if (stat(src, &a) != 0 || stat(dst, &b) != 0 || a.st_ino != b.st_ino) {
+            printf("PARITY-FAIL linkat AT_EMPTY_PATH inode mismatch\n");
+            failures++;
+        } else {
+            printf("PARITY-LINKAT-EMPTY-OK ino=%llu\n",
+                   (unsigned long long)a.st_ino);
+        }
+    }
+    unlink(dst);
+    close(fd);
+    unlink(src);
 }
 
 static void test_sched_util_clamp(void) {
@@ -415,6 +461,7 @@ int main(void) {
     test_statx_btime();
     test_statx_mnt_id();
     test_madvise_populate();
+    test_linkat_empty_path();
     test_sched_util_clamp();
 
     printf("PARITY-VMA-OK\n");

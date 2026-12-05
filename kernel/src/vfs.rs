@@ -2638,6 +2638,15 @@ pub unsafe fn hard_link_result(
     } else {
         lookup_nofollow_result(oldpath)?
     };
+    hard_link_node(src, newpath)
+}
+
+/// Hard-link an already-resolved source node to `newpath`.
+///
+/// This is the `linkat(2)` `AT_EMPTY_PATH` path: the source is the object
+/// behind an open descriptor, so there is no pathname to resolve.  The
+/// directory/`nlink`/error rules are identical to `hard_link_result`.
+pub unsafe fn hard_link_node(src: u32, newpath: &str) -> Result<(), Error> {
     if src == 0 {
         return Err(Error::Busy);
     }
