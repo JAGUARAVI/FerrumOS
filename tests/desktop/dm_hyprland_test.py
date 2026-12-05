@@ -315,6 +315,45 @@ def cmd(s, line: str, timeout: float = 300) -> bytes:
     return wait_prompt(s, timeout)
 
 
+def boot_to_prompt(s, label: str, timeout: float = 1500,
+                   stall_after: float = 150.0) -> bytes:
+    """Wait for a responsive shell prompt, or declare the guest wedged.
+
+    On a heavily loaded shared host a TCG guest occasionally stops making
+    progress in early boot: the serial ends after the banner and QEMU
+    accumulates no CPU time.  That is an infrastructure stall, not a session
+    defect.  Detect it from QEMU's own CPU accounting and return early so the
+    caller can restart; a guest that is merely slow keeps accruing CPU time
+    and is still given the full timeout.
+    """
+    boot = b""
+    end = time.time() + timeout
+    last_cpu = None
+    last_cpu_at = time.time()
+    while time.time() < end:
+        boot += s.serial.read_until(b"ferrum:/#", 60)
+        if boot.rstrip().endswith(b"ferrum:/#"):
+            return boot
+        if b"FerrumOS" not in boot:
+            return boot
+        try:
+            with open(f"/proc/{s.proc.pid}/stat", "rb") as f:
+                fields = f.read().split()
+            cpu = int(fields[13]) + int(fields[14])
+        except (OSError, IndexError, ValueError, AttributeError):
+            cpu = None
+        now = time.time()
+        if cpu is not None:
+            if last_cpu is None or cpu != last_cpu:
+                last_cpu = cpu
+                last_cpu_at = now
+            elif now - last_cpu_at > stall_after:
+                out(f"  {label}: QEMU made no CPU progress for "
+                    f"{int(stall_after)} s; treating the boot as wedged")
+                return boot
+    return boot
+
+
 def shell_ready(s, label: str, timeout: float = 900) -> None:
     """Block until the fresh boot's shell actually runs a command.
 
@@ -620,14 +659,7 @@ def main() -> int:
             for attempt in range(3):
                 s = hypr.new_session(disk, args.keep, gpu)
                 s.start()
-                boot = b""
-                endb = time.time() + 900
-                while time.time() < endb:
-                    boot += s.serial.read_until(b"ferrum:/#", 120)
-                    if boot.rstrip().endswith(b"ferrum:/#"):
-                        break
-                    if b"FerrumOS" not in boot:
-                        break
+                boot = boot_to_prompt(s, "installer")
                 if b"FerrumOS" in boot and boot.rstrip().endswith(b"ferrum:/#"):
                     break
                 out(f"  installer boot attempt {attempt + 1} did not reach a "
@@ -654,14 +686,7 @@ def main() -> int:
             for attempt in range(3):
                 s = hypr.new_session(disk, args.keep, gpu)
                 s.start()
-                boot = b""
-                endb = time.time() + 900
-                while time.time() < endb:
-                    boot += s.serial.read_until(b"ferrum:/#", 120)
-                    if boot.rstrip().endswith(b"ferrum:/#"):
-                        break
-                    if b"FerrumOS" not in boot:
-                        break
+                boot = boot_to_prompt(s, "display manager")
                 if b"FerrumOS" in boot and boot.rstrip().endswith(b"ferrum:/#"):
                     break
                 last = boot.decode(errors="replace")[-2000:]
