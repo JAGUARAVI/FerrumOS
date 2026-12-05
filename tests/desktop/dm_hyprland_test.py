@@ -326,6 +326,9 @@ def probe(s, command: str, timeout: float = 180) -> bytes:
     strip-tolerant: non-probe fragments are dropped.
     """
     cmd(s, f"run /disk/bin/hyprprobe {command}", timeout)
+    # The probe's own stdout can land after the shell prompt; give the console
+    # a bounded moment so the next command's output is not spliced into it.
+    time.sleep(0.6)
     raw = cmd(s, "run /bin/cat /tmp/hyprprobe.report", timeout)
     text = raw.decode("utf-8", "replace").replace("\r", "")
     records = []
@@ -881,6 +884,7 @@ def main() -> int:
                  + r.decode(errors="replace")[-4000:])
         out("  PASS Hyprland lists both terminals and the GTK shell as clients")
         layers = probe(s, "layers")
+        out("  layer report: " + layers.decode(errors="replace").replace("\n", " | ")[:800])
         # The report is mirrored to a file and then `cat`'d; even that output
         # can be interleaved by the nested frame loop.  Match the field, not a
         # whole console line.
