@@ -1,7 +1,7 @@
 // FerrumOS QuickShell endpoint panel.
 //
 // This is a real zwlr_layer_shell_v1 panel, not a screenshot fixture: it is
-// what `make test-dm-quickshell` starts on the standalone native compositor
+// what `make test-quickshell` starts on the standalone native compositor
 // before the end-4 tree (which needs Hyprland IPC) is entered.  It draws a
 // solid bar, a workspace-independent clock and a set of coloured cells that
 // the gate identifies from QMP pixels, so a blank surface cannot pass.

@@ -7,3 +7,20 @@ Type=Application
 DesktopNames=Hyprland
 X-Ferrum-Abi=linux
 X-Ferrum-Shell-Config=/disk/share/quickshell/ii
+# QuickShell is a *client* of Hyprland, not a compositor: end-4's widgets
+# speak Hyprland's IPC for workspaces and the active window.  The session
+# therefore starts the same nested Hyprland pair the hyprland.desktop lane
+# uses and runs end4-session as its first client.
+X-Ferrum-Parent-Compositor=/disk/bin/wayland-native --socket /run/wayland-0 --width 1280 --height 800
+X-Ferrum-Parent-Compositor-Abi=native
+X-Ferrum-Parent-Socket=/run/wayland-0
+X-Ferrum-Runtime-Dir=/run/hypr
+X-Ferrum-Per-User-Runtime=true
+X-Ferrum-Compositor=/disk/bin/Hyprland --i-am-really-stupid -c /disk/etc/hypr/hyprland.conf
+X-Ferrum-Compositor-Abi=linux
+X-Ferrum-Session-Bus=/disk/bin/dbusd --session --address /run/dbus/session_bus_socket --max-clients 64
+X-Ferrum-Session-Bus-Socket=/run/dbus/session_bus_socket
+X-Ferrum-Compositor-Socket=/run/hypr/wayland-1
+X-Ferrum-Wayland-Display=/run/hypr/wayland-1
+X-Ferrum-Graphics=Mesa-virgl-or-softpipe-EGL-GLES2
+X-Ferrum-Wl-Shm-Output=1
