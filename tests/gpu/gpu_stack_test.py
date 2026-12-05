@@ -149,9 +149,11 @@ def build_clients() -> None:
     libs = run(["pkg-config", "--libs", "gtk+-3.0"])
     if cfg.returncode != 0:
         skip("GTK3 development files are not installed (pkg-config gtk+-3.0)")
+    # -lGL: gtk3_gl_probe.c calls the GL entry points directly (the existing
+    # desktop gate links it the same way).
     r = run(["gcc", "-O2", "-Wall", "-Wextra",
              os.path.join(ROOT, "tests/desktop/gtk3_gl_probe.c"),
-             "-o", GTK3_GL] + cfg.stdout.split() + libs.stdout.split())
+             "-o", GTK3_GL] + cfg.stdout.split() + libs.stdout.split() + ["-lGL"])
     if r.returncode != 0:
         fail("gtk3_gl_probe build failed:\n" + r.stderr[-3000:])
 
@@ -175,18 +177,23 @@ def build_clients() -> None:
 
 def mesa_utils() -> dict[str, str]:
     """Stage eglinfo/es2_info/glxinfo/glxgears (pinned mesa-utils-bin)."""
+    # stage_mesa_utils.py writes build/mesa-utils/bin/<name> (older gates
+    # read build/mesa-utils/<name>); accept either so this gate does not
+    # depend on a staging layout detail.
     outdir = os.path.join(BUILD, "mesa-utils")
     stage = os.path.join(ROOT, "tests", "gpu", "stage_mesa_utils.py")
-    if not os.path.exists(os.path.join(outdir, "eglinfo")):
+    if not os.path.exists(os.path.join(outdir, "eglinfo")) and \
+            not os.path.exists(os.path.join(outdir, "bin", "eglinfo")):
         r = run([sys.executable, stage])
         if r.returncode != 0:
             fail("mesa-utils staging failed:\n" + r.stdout + r.stderr)
         out(r.stdout.strip())
     bins = {}
     for name in ("eglinfo", "es2_info", "glxinfo", "glxgears", "es2gears_x11"):
-        p = os.path.join(outdir, name)
-        if os.path.exists(p):
-            bins[name] = p
+        for cand in (os.path.join(outdir, name), os.path.join(outdir, "bin", name)):
+            if os.path.exists(cand):
+                bins[name] = cand
+                break
     if "eglinfo" not in bins or "es2_info" not in bins:
         skip("mesa-utils-bin is not available on this host")
     return bins
@@ -250,27 +257,39 @@ def build_image() -> None:
     r = run(cmd)
     if r.returncode != 0:
         fail("ffs2-mkfs failed:\n" + r.stdout + r.stderr)
-    # Two-pass injection: the tree (Mesa + firmware) is thousands of files, so
-    # use hostfs --put-list rather than one ffs2-write line per file.
+    # The critical part of this gate is that the **guest `pkg` manager**
+    # installs the GPU userspace, not that the test copies a prebuilt tree.
+    # /disk therefore starts with only:
+    #   * the repository (packages + index),
+    #   * the test clients and the shell-visible helpers,
+    #   * the Vulkan loader + lavapipe closure the Vulkan gate already proved
+    #     (they live under /disk/usr today; the .fpkg owns /disk/lib).
+    # Mesa, the DRI drivers, the Vulkan ICDs and the firmware arrive through
+    # `pkg install`, and `pkg verify` then re-reads every installed byte.
+    # The FFS2 partition root *is* the guest's /disk mount root: a file the
+    # host writes at image path /bin/gpu appears in the guest at /disk/bin/gpu
+    # (the shipped build/ffs2.img has /bin, /lib at its root for the same
+    # reason).  `puts` therefore carries guest paths and `to_image()` strips
+    # the mount point before the host-side write.
     puts: list[tuple[str, str, int]] = []
-    for dirpath, _dirs, names in os.walk(GPU_ROOT):
-        for name in names:
-            src = os.path.join(dirpath, name)
-            rel = os.path.relpath(src, GPU_ROOT)
-            if rel.startswith("share/ferrum/") or rel == "stamp":
-                continue
-            mode = 0o755 if (name.endswith(".so") or ".so." in name or
-                             os.access(src, os.X_OK)) else 0o644
-            puts.append((src, "/disk/" + rel, mode))
-    for name, src in mesa_utils_cache.items():
-        puts.append((src, f"/disk/bin/{name}", 0o755))
+
+    def to_image(guest: str) -> str:
+        if guest == "/disk":
+            return "/"
+        if guest.startswith("/disk/"):
+            return guest[len("/disk"):]
+        return guest
+    # Test clients live on /disk/bin.  glxinfo/glxgears/eglinfo/es2_info are
+    # owned by ferrum-gpu-tools; vkcompute/vkprobe exercise the Vulkan ICD
+    # the package installs.  `gpu` itself is owned by ferrum-gpu-tools too,
+    # so it is not injected here: a pre-existing untracked copy would make
+    # `pkg install` refuse the package that owns it.
     for name, src in vulkan_clients_cache.items():
         puts.append((src, f"/disk/bin/{name}", 0o755))
     puts.append((GPU_EXEC, "/disk/bin/gpu-exec", 0o755))
     puts.append((EGL_GBM, "/disk/bin/egl_gbm", 0o755))
     puts.append((GTK3_GL, "/disk/bin/gtk3_gl_probe", 0o755))
     puts.append((TOP0, "/disk/bin/drm_topo", 0o755))
-    puts.append((PKG_ELF, "/disk/bin/pkg", 0o755))
     # Xwayland + its pinned closure (compat/x11/stage.py).  The GtkGLArea
     # step needs a real X server; the native compositor is the Wayland server
     # and Xwayland is a separate process.
@@ -279,8 +298,25 @@ def build_image() -> None:
             for name in names:
                 src = os.path.join(dirpath, name)
                 rel = os.path.relpath(src, X11_STAGE)
-                mode = 0o755 if (name == "Xwayland" or "/bin/" in "/" + rel
-                                 or rel.startswith("lib/")) else 0o644
+                # The pinned X11 stage carries its own libGL/libEGL/X11
+                # closure.  The files the GPU .fpkg also owns must come from
+                # the package (otherwise `pkg install` refuses an untracked
+                # target: "refusing to overwrite untracked file
+                # lib/libGL.so.1"), but Xwayland genuinely needs the X
+                # libraries the GPU package does not ship.
+                if rel.startswith("lib/"):
+                    soname = name
+                    if soname in gpu_owned_lib_names():
+                        continue
+                    if soname == "ld-linux-x86-64.so.2":
+                        # The dynamic loader must be executable: the kernel's
+                        # linux exec path runs check_exec() on the interpreter
+                        # and rejects a 0644 file with EACCES.
+                        puts.append((src, "/disk/lib64/" + soname, 0o755))
+                    else:
+                        puts.append((src, "/disk/lib/" + soname, 0o755))
+                    continue
+                mode = 0o755 if (name == "Xwayland" or rel.startswith("bin/")) else 0o644
                 puts.append((src, "/disk/" + rel, mode))
 
     # The repository and the trust-free local metadata.
@@ -289,37 +325,44 @@ def build_image() -> None:
         if not os.path.isfile(src):
             continue
         puts.append((src, f"/disk/var/lib/pkg/repo/{name}", 0o644))
-    # Vulkan closure under /disk (loader + lavapipe + ICD JSON).
-    vkroot = os.path.join(BUILD, "vulkan-root")
-    for dirpath, _dirs, names in os.walk(os.path.join(vkroot, "usr/lib/x86_64-linux-gnu")):
-        for name in names:
-            src = os.path.join(dirpath, name)
-            rel = os.path.relpath(src, vkroot)
-            puts.append((src, "/disk/" + rel, 0o644))
-    icd_dir = os.path.join(vkroot, "usr/share/vulkan/icd.d")
-    if os.path.isdir(icd_dir):
-        for name in sorted(os.listdir(icd_dir)):
-            puts.append((os.path.join(icd_dir, name),
-                         f"/disk/usr/share/vulkan/icd.d/{name}", 0o644))
-    for hostpath, guest in (
-        (os.path.join(vkroot, "lib64/ld-linux-x86-64.so.2"), "/disk/lib64/ld-linux-x86-64.so.2"),
-        (os.path.join(vkroot, "lib/libc.so.6"), "/disk/lib/libc.so.6"),
-    ):
-        if os.path.exists(hostpath):
-            puts.append((hostpath, guest, 0o755))
+    # Vulkan: the loader, lavapipe and every ICD JSON are installed by
+    # ferrum-gpu-vulkan from this same staged tree, so nothing is injected
+    # here.  The gate runs vkcompute against /disk/lib.
+
+    # Deduplicate: the Mesa tree and the pinned X11 stage both provide some
+    # libraries (libX11, libxcb...).  The later entry wins, matching the
+    # real system layout where /disk is one namespace.
+    seen: dict[str, tuple[str, int]] = {}
+    for src, guest, mode in puts:
+        # Unequal sources for one guest path: keep the executable mode, so a
+        # 0644 duplicate can never shadow a 0755 loader/binary.
+        if guest in seen:
+            prev_src, prev_mode = seen[guest]
+            mode = mode | prev_mode
+        seen[guest] = (src, mode)
+    puts = [(src, guest, mode) for guest, (src, mode) in sorted(seen.items())]
 
     script = os.path.join(BUILD, "gpu-stack-inject.script")
-    dirs = set()
+    # Explicit empty directories: the repository root contains only files, so
+    # the "parents of files" walk never creates it.  Sort by depth then
+    # lexicographically so a parent always precedes its children ("/a/pkg"
+    # before "/a/pkg/repo").
+    dirs: set[str] = set()
     for _src, guest, _mode in puts:
-        parts = guest.strip("/").split("/")[:-1]
+        img = to_image(guest)
+        parts = img.strip("/").split("/")[:-1]
         for i in range(1, len(parts) + 1):
-            dirs.add("/".join(parts[:i]))
+            dirs.add("/" + "/".join(parts[:i]))
+    dirs |= {"/run", "/var/lib/pkg", "/var/lib/pkg/repo"}
     with open(script, "w", encoding="utf-8") as f:
         for d in sorted(dirs, key=lambda x: (x.count("/"), x)):
-            f.write(f"mkdir /{d}\n")
+            if d == "/":
+                continue
+            f.write(f"mkdir {d}\n")
         for src, guest, mode in puts:
-            f.write(f"create {guest} {mode:o}\n")
-            f.write(f"writefile {guest} 0 {src}\n")
+            img = to_image(guest)
+            f.write(f"create {img} {mode:o}\n")
+            f.write(f"writefile {img} 0 {src}\n")
         f.write("statfs\nverify\n")
     out(f"  injecting {len(puts)} files into {FFS2_IMG} "
         f"({sum(os.path.getsize(s) for s, _g, _m in puts) / (1 << 20):.0f} MiB)")
@@ -327,22 +370,6 @@ def build_image() -> None:
              "--batch", "32", "--quiet"], timeout=3600)
     if r.returncode != 0:
         fail("ffs2-write injection failed:\n" + r.stdout[-4000:] + r.stderr[-4000:])
-
-    # And finally the firmware closure through `hostfs` (much faster for
-    # 700 directory-heavy files than the script path above).
-    fw = os.path.join(BUILD, "gpu-firmware")
-    if os.path.isdir(fw):
-        lst = os.path.join(BUILD, "gpu-stack-fw.putlist")
-        with open(lst, "w", encoding="utf-8") as f:
-            for dirpath, _dirs, names in os.walk(fw):
-                for name in names:
-                    src = os.path.join(dirpath, name)
-                    rel = os.path.relpath(src, fw)
-                    f.write(f"{src}\t/disk/{rel}\n")
-        r = run([os.path.join(ROOT, "hostfs", "target", "release", "hostfs"),
-                 "--image", FFS2_IMG, "--put-list", lst], timeout=3600)
-        if r.returncode != 0:
-            fail("hostfs firmware injection failed:\n" + r.stdout[-3000:] + r.stderr[-3000:])
 
     # Boot + data disks over virtio-blk (DMA; IDE PIO is far too slow in TCG
     # for a 1.8 GiB tree).
@@ -524,15 +551,33 @@ class Session:
             qemu, "-M", "q35", "-cpu", "Haswell", "-m", "3072", "-smp", "2",
             "-display", disp, "-no-reboot", "-nic", "none", "-vga", "none",
             "-device", gpu, "-device", "virtio-tablet-pci",
+            # `-snapshot` keeps the host image untouched and, unlike a plain
+            # writable drive, does not leave a QEMU image lock a stale guest
+            # could hold; the guest writes go to a temporary overlay.
             "-drive", f"file={BOOT_DISK},format=raw,if=ide",
             "-drive", f"file={DATA_DISK},format=raw,if=virtio",
+            "-snapshot",
             "-serial", f"unix:{self.serial_path},server=on,wait=on",
             "-qmp", f"unix:{self.qmp_path},server=on,wait=off",
         ]
         self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
                                      stderr=subprocess.PIPE)
-        self.serial = Serial(connect_unix(self.serial_path, 600))
-        self.qmp = QMP(connect_unix(self.qmp_path, 300))
+        try:
+            self.serial = Serial(connect_unix(self.serial_path, 600))
+            self.qmp = QMP(connect_unix(self.qmp_path, 300))
+        except BaseException:
+            # A failure before `finally: s.stop()` (e.g. QMP refuses to talk)
+            # must not leave the guest holding the image write lock.
+            self._kill_proc()
+            raise
+
+    def _kill_proc(self):
+        if self.proc and self.proc.poll() is None:
+            self.proc.kill()
+            try:
+                self.proc.wait(10)
+            except subprocess.TimeoutExpired:
+                pass
 
     def stop(self):
         try:
@@ -546,6 +591,7 @@ class Session:
                 self.proc.wait(10)
             except subprocess.TimeoutExpired:
                 self.proc.kill()
+        self._kill_proc()
         if self.serial:
             self.serial.close()
         if self.keep:
@@ -630,6 +676,24 @@ def non_background(pix: bytes, bg=(0, 0, 0), tol: int = 12) -> int:
 mesa_utils_cache: dict[str, str] = {}
 vulkan_clients_cache: dict[str, str] = {}
 
+_gpu_owned_libs: set[str] | None = None
+
+
+def gpu_owned_lib_names() -> set[str]:
+    """Sonames the GPU .fpkg packages install under /disk/lib.
+
+    Read from the staged Mesa tree, which is the authoritative list the
+    runtime/DRI/Vulkan packages are built from.
+    """
+    global _gpu_owned_libs
+    if _gpu_owned_libs is not None:
+        return _gpu_owned_libs
+    owned: set[str] = set()
+    libdir = os.path.join(GPU_ROOT, "lib")
+    if os.path.isdir(libdir):
+        owned |= set(os.listdir(libdir))
+    return owned
+
 
 def main() -> int:
     global mesa_utils_cache, vulkan_clients_cache
@@ -693,22 +757,36 @@ def main() -> int:
 
         # 1. package install through the real guest manager -----------------
         out("  [1/7] pkg closure + verify")
-        r = cmd("pkg repo add /disk/var/lib/pkg/repo")
+        # `pkg` is a userland binary at /bin/pkg; the kernel shell runs it
+        # with `run`.  `--repo` names the local directory explicitly, so the
+        # install does not depend on repo-registration state, and the file
+        # listing first proves a native program can see the injected tree.
+        repo_dir = "/disk/var/lib/pkg/repo"
+        r = cmd(f"ls {repo_dir}", 300)
         logs.append(r)
-        r = cmd("pkg repo list")
+        if "index.json" not in r:
+            failures.append("the repository directory is not visible to a "
+                            "native program at " + repo_dir)
+        r = cmd(f"run /bin/pkg repo add ferrum-gpu {repo_dir}", 300)
         logs.append(r)
+        if "repo added" not in r:
+            failures.append("pkg repo add did not register the repository: "
+                            + r.strip().splitlines()[-1][:200])
         for pkg in ("ferrum-gpu-runtime", "ferrum-gpu-llvm",
-                    "ferrum-gpu-dri", "ferrum-gpu-vulkan"):
-            r = cmd(f"pkg install {pkg}", 1800)
+                    "ferrum-gpu-dri", "ferrum-gpu-vulkan",
+                    "ferrum-gpu-tools"):
+            r = cmd(f"run /bin/pkg install {pkg} --repo {repo_dir}", 2400)
             logs.append(r)
             if "installed" not in r.lower() and "already installed" not in r.lower():
-                failures.append(f"pkg install {pkg} did not report success")
+                failures.append(f"pkg install {pkg} did not report success: "
+                                + r.strip().splitlines()[-1][:160])
         for pkg in ("ferrum-gpu-firmware-amd", "ferrum-gpu-firmware-nv"):
-            r = cmd(f"pkg install {pkg}", 1800)
+            r = cmd(f"run /bin/pkg install {pkg} --repo {repo_dir}", 2400)
             logs.append(r)
             if "installed" not in r.lower() and "already installed" not in r.lower():
-                failures.append(f"pkg install {pkg} did not report success")
-        r = cmd("pkg list", 300)
+                failures.append(f"pkg install {pkg} did not report success: "
+                                + r.strip().splitlines()[-1][:160])
+        r = cmd(f"run /bin/pkg list --repo {repo_dir}", 300)
         logs.append(r)
         for pkg in ("ferrum-gpu-runtime", "ferrum-gpu-dri",
                     "ferrum-gpu-vulkan", "ferrum-gpu-llvm",
@@ -716,28 +794,37 @@ def main() -> int:
             if pkg not in r:
                 failures.append(f"pkg list is missing {pkg}")
         for pkg in ("ferrum-gpu-runtime", "ferrum-gpu-dri",
-                    "ferrum-gpu-vulkan", "ferrum-gpu-llvm"):
-            r = cmd(f"pkg verify {pkg}", 1800)
+                    "ferrum-gpu-vulkan", "ferrum-gpu-llvm",
+                    "ferrum-gpu-tools"):
+            r = cmd(f"run /bin/pkg verify {pkg} --root /disk", 2400)
             logs.append(r)
             if "verify OK" not in r:
                 failures.append(f"pkg verify {pkg} failed")
-        r = cmd("pkg check", 600)
+        r = cmd("run /bin/pkg check", 900)
         logs.append(r)
 
         # 2. firmware inventory --------------------------------------------
         out("  [2/7] firmware inventory")
-        r = cmd("gpu firmware", 300)
+        r = cmd("run /disk/bin/gpu firmware", 600)
         logs.append(r)
         if "amdgpu:" not in r or "None" in r:
             failures.append("gpu firmware did not report an amdgpu inventory")
         if "nvidia:" not in r:
             failures.append("gpu firmware did not report an nvidia inventory")
-        r = cmd("gpu clients", 300)
+        # The manifest is installed by ferrum-gpu-firmware-*; prove the guest
+        # can read the record the host stage wrote.
+        r = cmd("ls /disk/share/licenses/ferrum /disk/share/ferrum", 600)
+        logs.append(r)
+        if "Redistributable-amdgpu" not in r:
+            failures.append("installed AMD firmware licence is missing")
+        if "Redistributable-nvidia" not in r:
+            failures.append("installed NVIDIA firmware licence is missing")
+        r = cmd("run /disk/bin/gpu clients", 600)
         logs.append(r)
 
         # 3. DRM topology ---------------------------------------------------
         out("  [3/7] DRM topology")
-        r = cmd("cd /bin; drm_topo /dev/dri/card0", 300)
+        r = cmd("run /disk/bin/drm_topo /dev/dri/card0", 900)
         logs.append(r)
         if "DRMTOPO-NODE" not in r:
             failures.append("drm_topo did not report a DRM node")
@@ -745,15 +832,16 @@ def main() -> int:
 
         # 4. EGL/GLES clients ----------------------------------------------
         out("  [4/7] eglinfo / es2_info / gpu")
-        r = cmd("gpu", 300)
+        # /disk/bin is not on the kernel shell's PATH.
+        r = cmd("run /disk/bin/gpu", 900)
         logs.append(r)
         if "virtio_gpu" not in r:
             failures.append("gpu did not report the virtio_gpu driver")
-        r = cmd("gpu renderer", 300)
+        r = cmd("run /disk/bin/gpu renderer", 600)
         logs.append(r)
-        r = cmd("gpu-exec EGL_PLATFORM=surfaceless -- /disk/bin/eglinfo -B", 1800)
+        r = cmd("linux-dyn /disk/bin/gpu-exec EGL_PLATFORM=surfaceless -- /disk/bin/eglinfo -B", 2400)
         logs.append(r)
-        r2 = cmd("gpu-exec EGL_PLATFORM=surfaceless -- /disk/bin/es2_info", 1800)
+        r2 = cmd("linux-dyn /disk/bin/gpu-exec EGL_PLATFORM=surfaceless -- /disk/bin/es2_info", 2400)
         logs.append(r2)
         if gl:
             if "virgl" not in r + r2:
@@ -768,16 +856,20 @@ def main() -> int:
 
         # 5. Vulkan compute ---------------------------------------------------
         out("  [5/7] Vulkan compute")
-        r = cmd("cd /disk; /disk/lib64/ld-linux-x86-64.so.2 "
-                "--library-path /disk/usr/lib/x86_64-linux-gnu:/disk/lib "
-                "/disk/bin/vkcompute", 1800)
+        # vkcompute is a dynamic Linux-ABI client; `linux-dyn` runs it
+        # through the guest loader, and the package-installed libvulkan.so.1
+        # is on /disk/lib.
+        r = cmd("linux-dyn /disk/bin/vkcompute", 2400)
         logs.append(r)
         if "VK-COMPUTE-PASS" not in r:
             failures.append("Vulkan compute did not pass")
 
         # 6. GBM + KMS page flip ---------------------------------------------
         out("  [6/7] GBM + KMS ADDFB2/page flip")
-        s.serial.send("gpu-exec -- /disk/bin/egl_gbm")
+        # `run` waits for the process; the client holds the scanout for 15 s
+        # so QMP can capture during that window, so drive it through gpu-exec
+        # and poll for the marker instead of the shell prompt.
+        s.serial.send("linux-dyn /disk/bin/gpu-exec -- /disk/bin/egl_gbm")
         gbm = s.serial.read_until(b"EGL-GBM-PRESENT-HOLD", 2400)
         gbm_text = gbm.decode("utf-8", "replace")
         logs.append(gbm_text)
@@ -812,7 +904,7 @@ def main() -> int:
                 "-nolisten tcp", 600)
         logs.append(r)
         time.sleep(25)
-        r = cmd("cd /disk; DISPLAY=:9 gpu-exec -- /disk/bin/gtk3_gl_probe 12", 1800)
+        r = cmd("linux-dyn /disk/bin/gpu-exec DISPLAY=:9 -- /disk/bin/gtk3_gl_probe 12", 2400)
         logs.append(r)
         try:
             ppm = os.path.join(BUILD, "gpu-stack-gtk3.ppm")

@@ -65,33 +65,42 @@ def sha256(path: str) -> str:
     return h.hexdigest()
 
 
-def copy_tree(src_root: str, dst_root: str, prefixes=None, files=None) -> dict[str, str]:
-    """Copy selected guest-relative paths from `src_root` into `dst_root`."""
+def select_tree(src_root: str, prefixes=None, files=None,
+                exclude_prefixes=None) -> dict[str, str]:
+    """{guest-relative path: host source} for the selected files.
+
+    Selection only; no copy.  `stage_package` copies straight from the staged
+    host tree into the package root, so a 308 MiB tree is not duplicated
+    twice on a disk that also holds the firmware and the image.
+    """
     out: dict[str, str] = {}
     for dirpath, _dirs, names in os.walk(src_root):
         for name in names:
             src = os.path.join(dirpath, name)
             rel = os.path.relpath(src, src_root)
-            if prefixes is not None and not any(rel == p or rel.startswith(p + "/")
-                                                for p in prefixes):
+            if os.path.islink(src):
+                continue
+            if prefixes is not None and not any(
+                    rel == p or rel.startswith(p + "/") for p in prefixes):
+                continue
+            if exclude_prefixes is not None and any(
+                    rel == p or rel.startswith(p + "/") for p in exclude_prefixes):
                 continue
             if files is not None and rel not in files:
                 continue
-            if os.path.islink(src):
-                continue
-            dst = os.path.join(dst_root, rel)
-            os.makedirs(os.path.dirname(dst), exist_ok=True)
-            shutil.copyfile(src, dst)
-            mode = 0o755 if (name.endswith(".so") or ".so." in name
-                             or os.access(src, os.X_OK) and not name.endswith(".json")) else 0o644
-            os.chmod(dst, mode)
-            out[rel] = dst
+            out[rel] = src
     return out
+
+
+_only: set[str] | None = None
 
 
 def stage_package(name: str, description: str, files: dict[str, str],
                   depends: list[str], root: str, license_expr: str,
-                  provides: list[str] | None = None) -> str:
+                  provides: list[str] | None = None) -> str | None:
+    if _only is not None and name not in _only:
+        print(f"gpu-packages: {name} unchanged (--only)")
+        return None
     stage = os.path.join(root, "stage", name)
     shutil.rmtree(stage, ignore_errors=True)
     manifest_files = {}
@@ -135,10 +144,18 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default=os.path.join(BUILD, "gpu-packages"))
     ap.add_argument("--skip-firmware", action="store_true")
+    ap.add_argument("--only", default=None,
+                    help="rebuild only these package names (comma separated); "
+                         "the index still covers every package in the repo")
     a = ap.parse_args()
+    global _only
+    _only = set(x.strip() for x in a.only.split(",") if x.strip()) if a.only else None
     root = a.out
-    shutil.rmtree(root, ignore_errors=True)
+    only = set(x.strip() for x in a.only.split(",") if x.strip()) if a.only else None
+    if only is None:
+        shutil.rmtree(root, ignore_errors=True)
     os.makedirs(root, exist_ok=True)
+    os.makedirs(os.path.join(root, "repo"), exist_ok=True)
 
     if not os.path.isdir(GPU_ROOT):
         raise SystemExit("gpu-packages: build/gpu-root missing; run "
@@ -149,15 +166,20 @@ def main() -> int:
     # is its own package.  That is also honest: a radeonsi/nouveau/llvmpipe
     # user needs LLVM, while a virgl or zink user does not.
     runtime_prefixes = ["lib"]
-    runtime = copy_tree(GPU_ROOT, os.path.join(root, "files-runtime"),
-                        prefixes=runtime_prefixes)
-    # Keep DRI/gbm/vulkan/LLVM out of the base runtime package.
-    runtime_llvm = {k: v for k, v in runtime.items() if "/libLLVM.so." in k or k.startswith("lib/libLLVM.so.")}
-    runtime = {k: v for k, v in runtime.items()
-               if not k.startswith("lib/dri/")
-               and not k.startswith("lib/gbm/")
-               and not k.startswith("lib/libvulkan")
-               and k not in runtime_llvm}
+    runtime = select_tree(GPU_ROOT, prefixes=runtime_prefixes,
+                          exclude_prefixes=["lib/dri", "lib/gbm",
+                                            "lib/libvulkan"])
+    # Keep LLVM out of the base runtime package.
+    runtime_llvm = {k: v for k, v in runtime.items()
+                    if k.startswith("lib/libLLVM.so.")}
+    runtime = {k: v for k, v in runtime.items() if k not in runtime_llvm}
+    # The guest's dynamic loader for /disk Linux binaries.  Without it a
+    # package-installed dynamic client cannot start at all (the kernel exec
+    # path opens /disk/lib64/ld-linux-x86-64.so.2 and refuses a missing or
+    # non-executable interpreter).
+    guest_ld = os.path.join(GPU_ROOT, "lib64/ld-linux-x86-64.so.2")
+    if os.path.exists(guest_ld):
+        runtime["lib64/ld-linux-x86-64.so.2"] = guest_ld
     stage_package(
         "ferrum-gpu-runtime",
         "Mesa/libdrm/libgbm EGL, GLES, GL and GLX runtime for FerrumOS",
@@ -177,8 +199,7 @@ def main() -> int:
         )
 
     # --- DRI drivers -------------------------------------------------------
-    dri = copy_tree(GPU_ROOT, os.path.join(root, "files-dri"),
-                    prefixes=["lib/dri", "lib/gbm", "share/glvnd"])
+    dri = select_tree(GPU_ROOT, prefixes=["lib/dri", "lib/gbm", "share/glvnd"])
     dri_deps = ["ferrum-gpu-runtime"]
     if runtime_llvm:
         dri_deps.append("ferrum-gpu-llvm")
@@ -189,13 +210,18 @@ def main() -> int:
     )
 
     # --- Vulkan ------------------------------------------------------------
-    vulkan = copy_tree(GPU_ROOT, os.path.join(root, "files-vulkan"),
-                       prefixes=["lib/libvulkan", "share/vulkan"])
+    vulkan = select_tree(GPU_ROOT, prefixes=["lib/libvulkan", "share/vulkan"])
     # The Vulkan ICDs name /disk/lib/<lib>, so the loader DSO lives here.
     for extra in ("lib/libvulkan.so.1",):
         src = os.path.join(GPU_ROOT, extra)
         if os.path.exists(src):
             vulkan[extra] = src
+    # tests/vulkan/vkcompute.c names /disk/vulkan/lvp_icd.json (the path the
+    # existing Vulkan gate stages).  Ship the same manifest there so the
+    # client works without a wrapper.
+    lvp = os.path.join(GPU_ROOT, "share/vulkan/icd.d/lvp_icd.x86_64.json")
+    if os.path.exists(lvp):
+        vulkan["vulkan/lvp_icd.json"] = lvp
     vulkan_deps = ["ferrum-gpu-runtime"]
     if runtime_llvm:
         vulkan_deps.append("ferrum-gpu-llvm")
@@ -210,13 +236,20 @@ def main() -> int:
     tools: dict[str, str] = {}
     for name in ("gpu",):
         src = os.path.join(BUILD, "user", f"{name}.elf")
-        if os.path.exists(src):
-            tools[f"bin/{name}"] = src
+        if not os.path.exists(src):
+            raise SystemExit(
+                f"gpu-packages: {src} is missing; build userland first "
+                f"(make userland) so the shipped `gpu` CLI is in the package")
+        tools[f"bin/{name}"] = src
+    # stage_mesa_utils.py writes build/mesa-utils/bin/<name>; accept the flat
+    # layout too so this does not depend on a staging detail.
     mesa_utils = os.path.join(BUILD, "mesa-utils")
     for name in ("eglinfo", "es2_info", "glxinfo", "glxgears"):
-        src = os.path.join(mesa_utils, name)
-        if os.path.exists(src):
-            tools[f"bin/{name}"] = src
+        for cand in (os.path.join(mesa_utils, name),
+                     os.path.join(mesa_utils, "bin", name)):
+            if os.path.exists(cand):
+                tools[f"bin/{name}"] = cand
+                break
     if tools:
         stage_package(
             "ferrum-gpu-tools",
@@ -226,26 +259,34 @@ def main() -> int:
 
     # --- firmware ----------------------------------------------------------
     if not a.skip_firmware and os.path.isdir(FW_ROOT):
-        amd = copy_tree(FW_ROOT, os.path.join(root, "files-fw-amd"),
-                        prefixes=["lib/firmware/amdgpu",
-                                  "share/licenses/ferrum",
-                                  "share/ferrum"])
+        amd = select_tree(FW_ROOT, prefixes=["lib/firmware/amdgpu",
+                                             "share/licenses/ferrum",
+                                             "share/ferrum"])
         for extra in ("share/licenses/ferrum/Redistributable-amdgpu.txt",):
             src = os.path.join(FW_ROOT, extra)
             if os.path.exists(src):
                 amd[extra] = src
+        # Own only this vendor's blobs and licence; the *_nv inventory and
+        # NVIDIA blobs belong to ferrum-gpu-firmware-nv.  Two packages owning
+        # one path makes the guest installer reject the second.
         amd = {k: v for k, v in amd.items()
-               if "nvidia" not in k and not k.endswith("gpu-firmware.json")}
+               if "nvidia" not in k and "gpu-firmware-nv" not in k
+               and "Redistributable-nvidia" not in k}
+        # Both firmware packages carry the same inventory document (it lists
+        # every blob); it is the guest-readable provenance record.
+        amd["share/ferrum/gpu-firmware-amd.json"] = os.path.join(
+            FW_ROOT, "share/ferrum/gpu-firmware-amd.json")
         if amd:
             stage_package(
                 "ferrum-gpu-firmware-amd",
                 "AMD amdgpu/radeonsi firmware (linux-firmware, redistributable)",
                 amd, [], root, "Redistributable-amdgpu",
             )
-        nv = copy_tree(FW_ROOT, os.path.join(root, "files-fw-nv"),
-                       prefixes=["lib/firmware/nvidia"])
+        nv = select_tree(FW_ROOT, prefixes=["lib/firmware/nvidia"])
         nv["share/licenses/ferrum/Redistributable-nvidia.txt"] = os.path.join(
             FW_ROOT, "share/licenses/ferrum/Redistributable-nvidia.txt")
+        nv["share/ferrum/gpu-firmware-nv.json"] = os.path.join(
+            FW_ROOT, "share/ferrum/gpu-firmware-nv.json")
         if nv:
             stage_package(
                 "ferrum-gpu-firmware-nv",
