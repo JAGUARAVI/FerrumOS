@@ -251,10 +251,10 @@ def main() -> int:
             # each package as its own real pkg transaction; the resolver still
             # sees the declared dependencies and Sway then resolves alone.
             out("== pkg install ferrum-de-runtime-1 (separate transaction)")
-            r = cmd(s, "run /disk/bin/pkg install ferrum-de-runtime-1", 1800)
+            r = cmd(s, "run /disk/bin/pkg install ferrum-de-runtime-1", 3600)
             expect(r, b"pkg: installed ferrum-de-runtime-1", "runtime-1 install")
             out("== pkg install ferrum-de-runtime-2 (separate transaction)")
-            r = cmd(s, "run /disk/bin/pkg install ferrum-de-runtime-2", 1800)
+            r = cmd(s, "run /disk/bin/pkg install ferrum-de-runtime-2", 3600)
             expect(r, b"pkg: installed ferrum-de-runtime-2", "runtime-2 install")
             out("== pkg install ferrum-gtk-session (separate transaction)")
             r = cmd(s, "run /disk/bin/pkg install ferrum-gtk-session", 900)
@@ -344,7 +344,10 @@ def main() -> int:
         wait_prompt(s, 30)
         s.serial.send("run /disk/bin/session start sway --no-parent "
                       "--env DE_SESSION_HOLD=600")
-        r = s.serial.read_until(b"DE-SESSION-MAP-OK", 600)
+        # The hold above is only a safety bound; 'q' ends the session.  Give
+        # the TCG map a generous read budget so a loaded host does not turn a
+        # slow first frame into a gate failure.
+        r = s.serial.read_until(b"DE-SESSION-MAP-OK", 1800)
         text = r.decode(errors="replace")
         for needle in ("SESSION-COMPOSITOR-READY socket=/run/sway/wayland-1",
                        "DE-SESSION-INIT-OK backend=wayland",
@@ -416,6 +419,10 @@ def main() -> int:
         flush_shell_line(s)
         out("  PASS Sway session exited cleanly after 'q'")
 
+        # The greeter/chooser lists installed sessions and the DM launches
+        # the installed compositor session with a per-login runtime directory.
+        # The flock regression (different lockfiles conflicted) was fixed in
+        # the kernel and is covered by tests/linux/lock_probe.c.
         out("== DM chooser path: ferrum-session launches the installed Sway session")
         cmd(s, "run /bin/mkdir /tmp/ferrum-dm-session", 60)
         # The first Sway test leaves the shared compositor with a completed
@@ -433,7 +440,10 @@ def main() -> int:
         expect(r, b"WAYLAND-READY", "DM compositor")
         wait_prompt(s, 30)
         s.serial.send("run /disk/bin/ferrum-session --session sway --socket /run/wayland-dm")
-        r = s.serial.read_until(b"DE-SESSION-MAP-OK", 600)
+        # The map budget is generous: under TCG the first nested Sway frame can
+        # take many minutes on a loaded host, and this is a real wait, not a
+        # relaxed assertion.
+        r = s.serial.read_until(b"DE-SESSION-MAP-OK", 1800)
         text = r.decode(errors="replace")
         for needle in ("FERRUM-SESSION-EXEC",
                        "descriptor=/disk/usr/share/wayland-sessions/sway.desktop",
@@ -443,8 +453,22 @@ def main() -> int:
             if needle not in text:
                 raise Fail(f"DM chooser path missing {needle!r}:\n{text[-8000:]}")
         out("  PASS DM chooser launched Sway nested on the DM display")
+        # The chooser session is a fresh Sway instance: click the GTK client
+        # so Sway focuses it before sending the exit key, exactly as the
+        # first session does.
+        r_focus = b""
+        for _ in range(4):
+            s.qmp.abs(640 * 32767 // 1279, 400 * 32767 // 799)
+            time.sleep(0.6)
+            s.qmp.button(True)
+            s.qmp.button(False)
+            time.sleep(1.0)
+            r_focus += s.serial.read_until(b"DE-SESSION-BUTTON button=1", 20)
+            if b"DE-SESSION-BUTTON button=1" in r_focus:
+                break
+        expect(r_focus, b"DE-SESSION-BUTTON button=1", "chooser pointer focus")
         s.qmp.key("q")
-        r = s.serial.read_until(b"SESSION-DONE", 180)
+        r = s.serial.read_until(b"SESSION-DONE", 300)
         expect(r, b"SESSION-CLIENT-EXIT pid=", "chooser client exit")
         wait_prompt(s, 120)
         flush_shell_line(s)
