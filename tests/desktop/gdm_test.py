@@ -252,6 +252,14 @@ def run(image: str, keep: bool) -> tuple[bool, str, bytes]:
         if w.save_png(ppm, os.path.join(BUILD, "gdm-return.png")):
             out("  wrote build/gdm-return.png")
 
+        # The returned greeter repaints after the restart; re-read its
+        # geometry instead of reusing the first login's rectangles.
+        geom = {}
+        for name, pat in (
+            ("power", rb"GDM-GREETER-POWER-BUTTON x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)"),
+            ("reboot", rb"GDM-GREETER-REBOOT-BUTTON x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)"),
+        ):
+            geom[name] = full.rect(s, pat, name)
         power = geom["power"]
         pstart = len(s.serial.all)
         full.click(s, power[0] + power[2] // 2, power[1] + power[3] // 2, sw, sh)
@@ -303,6 +311,8 @@ def main() -> int:
     try:
         image = args.image or make_image(work)
         ok, why, transcript = run(image, args.keep)
+        if ok and not args.image:
+            full.check_ffs2(image, work)
         if not ok:
             out(f"GDM: FAIL {why}")
             out(transcript[-12000:].decode("utf-8", "replace"))
