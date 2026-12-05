@@ -1618,10 +1618,10 @@ pub fn remove(mount: u8) -> Result<(), Error> {
 ///
 /// The package manager brackets its install transaction with this call so
 /// hundreds of file/directory mutations produce one durable superblock
-/// publication instead of one per operation.  Only one native task may own a
-/// batch, and only one writable FerrumFS2 volume is selected (the data
-/// partition on this system).  Non-FFS2 roots simply report that no batch is
-/// available; callers must keep working unbatched.
+/// publication instead of one per operation.  Only one process leader may own
+/// a batch (native or Linux ABI), and only one writable FerrumFS2 volume is
+/// selected (the data partition on this system).  Non-FFS2 roots simply report
+/// that no batch is available; callers must keep working unbatched.
 pub fn ffs2_batch_begin(pid: u32) -> Result<(), Error> {
     let _g = MOUNT_LOCK.lock();
     if BATCH_OWNER.load(Ordering::Acquire) != 0 {
