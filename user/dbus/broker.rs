@@ -3172,6 +3172,14 @@ impl Server {
             let mut status: u32 = 0;
             let r = crate::wait_status(pid as usize, crate::WNOHANG, &mut status);
             let owned = self.lookup(&name).is_some();
+            // Once the service owns its name, the activation has completed:
+            // stop tracking the pid.  Otherwise the timeout path would kill a
+            // healthy service much later (after it released the name), which
+            // is exactly what a clean Quit does.
+            if owned && r != pid as isize {
+                self.activating.remove(i);
+                continue;
+            }
             if r == pid as isize {
                 self.activating.remove(i);
                 if !owned {

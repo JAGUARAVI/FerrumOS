@@ -60,6 +60,24 @@ SERVICE_NAME = "org.ferrum.GlibService"
 SERVICE_PATH = "/org/ferrum/GlibService"
 SERVICE_IFACE = "org.ferrum.GlibService"
 
+# The gate uses the system bus (real desktop services live there).  Give root
+# the explicit eavesdrop permission real session.conf grants so the
+# BecomeMonitor check exercises policy, not the built-in deny.
+SYSTEM_CONF = """<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <policy context=\"default\">
+    <allow/>
+  </policy>
+  <policy user=\"root\">
+    <allow eavesdrop=\"true\"/>
+  </policy>
+  <limit name=\"max_message_size\">262144</limit>
+  <limit name=\"max_outgoing_bytes\">524288</limit>
+  <limit name=\"max_completed_connections\">16</limit>
+</busconfig>
+"""
+
 SERVICE_FILE = (
     "[D-BUS Service]\n"
     f"Name={SERVICE_NAME}\n"
@@ -117,10 +135,33 @@ class Serial:
     def send(self, text: str):
         self.sock.sendall(text.encode() + b"\n")
 
+    def drain_prompt(self, timeout: float = 2.0) -> None:
+        """Consume a shell prompt already buffered by an earlier read."""
+        end = time.time() + timeout
+        while time.time() < end:
+            idx = self.buf.find(b"ferrum:/# ")
+            if idx < 0:
+                r, _, _ = select.select([self.sock], [], [], 0.1)
+                if not r:
+                    return
+                chunk = self.sock.recv(65536)
+                if not chunk:
+                    return
+                self.buf += chunk
+                continue
+            self.buf = self.buf[idx + len(b"ferrum:/# "):]
+            return
+
     def wait_contains(self, needle: bytes, timeout: float) -> bool:
+        # Search everything already consumed as well as the pending buffer: a
+        # marker may have arrived inside a `run_cmd` result before this call.
+        if needle in self.all or needle in self.buf:
+            return True
         end = time.time() + timeout
         while time.time() < end:
             if needle in self.buf:
+                self.all += self.buf
+                self.buf = b""
                 return True
             r, _, _ = select.select([self.sock], [], [], 0.2)
             if r:
@@ -128,6 +169,10 @@ class Serial:
                 if not chunk:
                     break
                 self.buf += chunk
+                if needle in self.buf:
+                    self.all += self.buf
+                    self.buf = b""
+                    return True
         return needle in self.buf
 
 
@@ -266,6 +311,10 @@ def make_disk(work: str, libs: list[tuple[str, str]]) -> str:
         with open(path, "w", encoding="ascii") as f:
             f.write(text)
         put(hostfs, fs, path, f"/scripts/{name}")
+    with open(os.path.join(work, "system.conf"), "w", encoding="ascii") as f:
+        f.write(SYSTEM_CONF)
+    put(hostfs, fs, os.path.join(work, "system.conf"),
+        "/etc/dbus-1/system.conf")
     with open(os.path.join(work, "glib-service.service"), "w",
               encoding="ascii") as f:
         f.write(SERVICE_FILE)
@@ -286,6 +335,10 @@ def wait_prompt(s: Session, timeout=120) -> bytes:
 
 
 def run_cmd(s: Session, command: str, marker: bytes, timeout=180) -> bytes:
+    # A previous read may have stopped after the marker but before the shell
+    # prompt; consume that stale prompt so the wait below observes this
+    # command's own completion.
+    s.serial.drain_prompt()
     s.serial.send(command)
     out = s.serial.read_until(marker, timeout)
     out += wait_prompt(s, timeout)
@@ -475,9 +528,9 @@ def run(disk: str, timeout: int, keep: bool) -> None:
         # BecomeMonitor through the native CLI (a read-only eavesdrop view) while
         # gdbus emits a signal from another connection.
         s.serial.send("spawn /bin/sh /disk/scripts/become-monitor.sh")
-        bm = s.serial.read_until(b"DBUS-MONITOR-READY", 120)
-        if b"DBUS-MONITOR-READY" not in bm:
-            bm += s.serial.read_until(b"DBUS-MONITOR-READY", 120)
+        bm = s.serial.read_until(b"DBUS-MONITOR-READY mode=monitor", 120)
+        if b"DBUS-MONITOR-READY mode=monitor" not in bm:
+            bm += s.serial.read_until(b"DBUS-MONITOR-READY mode=monitor", 120)
         need(bm, b"DBUS-MONITOR-READY mode=monitor", "BecomeMonitor CLI ready")
         out = run_cmd(s, "run /bin/sh /disk/scripts/gdbus-arg-filter.sh",
                       b"ferrum:/# ", timeout)
@@ -492,7 +545,8 @@ def run(disk: str, timeout: int, keep: bool) -> None:
         # Clean quit through the service, then a clean broker shutdown.
         out = run_cmd(s, "run /bin/sh /disk/scripts/gdbus-quit-service.sh",
                       b"ferrum:/# ", timeout)
-        if not s.serial.wait_contains(b"GLIB-SERVICE-EXIT code=0", 120):
+        if (b"GLIB-SERVICE-EXIT code=0" not in out
+                and not s.serial.wait_contains(b"GLIB-SERVICE-EXIT code=0", 120)):
             tail = bytes(s.serial.all[-3000:])
             fail(f"GLib service did not exit 0: {tail!r}")
         print("  PASS activated GLib service clean exit 0")
@@ -506,6 +560,8 @@ def run(disk: str, timeout: int, keep: bool) -> None:
                 fail(f"broker exit status not 0: {out[-2500:]!r}")
         print("  PASS broker clean exit 0")
 
+        s.serial.all += s.serial.buf
+        s.serial.buf = b""
         allbytes = bytes(s.serial.all)
         for marker in (
             b"DBUSD-ACTIVATE name=org.ferrum.GlibService",
@@ -520,7 +576,7 @@ def run(disk: str, timeout: int, keep: bool) -> None:
         s.stop()
         try:
             with open(LOG, "wb") as f:
-                f.write(bytes(s.serial.all))
+                f.write(bytes(s.serial.all) + bytes(s.serial.buf))
         except Exception:
             pass
 
