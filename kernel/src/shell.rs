@@ -672,7 +672,14 @@ fn execute(text: &str) {
         "vlan" => vlan_cmd(n, &args),
         "pci" => pci_cmd(),
         "pcie" => crate::pcie::print_info(),
-        "iommu" => crate::iommu::print_info(),
+        "iommu" => {
+            if n > 1 && args[1] == "selftest" {
+                crate::platform_cmd::iommu_selftest();
+            } else {
+                crate::iommu::print_info();
+            }
+        }
+        "msix" => crate::platform_cmd::msix_shell(&args[1..n]),
         "sockstat" => sockstat_cmd(),
         "tcpselftest" => {
             let failures = crate::net::tcp_selftest();

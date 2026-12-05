@@ -126,12 +126,16 @@ const VTD_REG_FSTS: u64 = 0x34;
 const VTD_REG_FECTL: u64 = 0x38;
 const VTD_REG_FEDATA: u64 = 0x3C;
 const VTD_REG_FEADDR: u64 = 0x40;
-const VTD_REG_FRCD_BASE: u64 = 0x100;
+const VTD_REG_FRCD_BASE: u64 = 0x220; // DMAR spec: fault records at 0x220
 const VTD_REG_IQH: u64 = 0x80;
 const VTD_REG_IQT: u64 = 0x88;
 const VTD_REG_IQA: u64 = 0x90;
 const VTD_REG_ICS: u64 = 0x9C;
 const VTD_REG_IRTA: u64 = 0xB8;
+const VTD_REG_IOTLB: u64 = 0xF8;
+const VTD_FRCD_F: u64 = 1 << 63;
+const VTD_TLB_IVT: u64 = 1 << 63;
+const VTD_TLB_GLOBAL_FLUSH: u64 = 1 << 60;
 const VTD_FRCD_COUNT: u32 = 32;
 const VTD_FRCD_SIZE: u64 = 16;
 
@@ -144,6 +148,7 @@ const VTD_GCMD_IRE: u32 = 1 << 25;
 const VTD_GCMD_CFI: u32 = 1 << 23;
 const VTD_CCMD_ICC: u64 = 1 << 63;
 const VTD_CCMD_CIRG_GLOBAL: u64 = 1 << 61;
+
 const VTD_CCMD_CIRG_DOMAIN: u64 = 2 << 61;
 const VTD_CCMD_CIRG_DEVICE: u64 = 3 << 61;
 const VTD_FSTS_PPF: u32 = 1 << 1;
@@ -176,6 +181,7 @@ static DMAR_PHYS: AtomicU64 = AtomicU64::new(0);
 static IVRS_PHYS: AtomicU64 = AtomicU64::new(0);
 static GLOBAL_READY: AtomicBool = AtomicBool::new(false);
 static TRANSLATION_READY: AtomicBool = AtomicBool::new(false);
+static mut TRANSLATION_ACTIVE: bool = false;
 static mut UNITS: [Unit; MAX_UNITS] = [Unit::empty(); MAX_UNITS];
 static mut RESERVED: [ReservedRegion; MAX_RESERVED] = [ReservedRegion::empty(); MAX_RESERVED];
 
@@ -367,7 +373,7 @@ unsafe fn vtd_drain_faults(u: &Unit) {
     write32(u, VTD_REG_FSTS, fsts);
     for i in 0..VTD_FRCD_COUNT {
         let hi = reg64(u, VTD_REG_FRCD_BASE + i as u64 * VTD_FRCD_SIZE + 8);
-        if hi & 1 != 0 {
+        if hi & VTD_FRCD_F != 0 {
             write64(u, VTD_REG_FRCD_BASE + i as u64 * VTD_FRCD_SIZE + 8, hi);
         }
     }
@@ -639,27 +645,22 @@ const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 /// (below 4 GiB) is a hardware requirement for some VT-d units with a narrow
 /// MGAW.
 fn alloc_table_page() -> Option<u64> {
-    pmm::alloc_zeroed_page_below(4 * 1024 * 1024 * 1024).or_else(pmm::alloc_zeroed_page)
+    // Any zeroed page the PMM hands out is reachable by the IOMMU through
+    // its *physical* address; the low-4-GiB preference was unnecessary and
+    // risked landing on a page below 1 MiB that firmware still uses.
+    pmm::alloc_zeroed_page()
 }
 
-/// Build a VT-d second-level table for an identity domain: the first
-/// `IDENTITY_LIMIT` bytes map IOVA=PA with 2 MiB pages, plus the reserved
-/// regions outside that range (RMRRs above 4 GiB are rare but must not be
-/// silently unmapped for an identity device).
+/// Build a VT-d second-level table for an identity domain.  The context
+/// entry uses AW=1 (39-bit AGAW), whose translation starts at the **PDPT**
+/// level: PDPT[38:30] -> PD[29:21] -> PT[20:12].  A 4-level (PML4) table
+/// would be walked as a PDPT and every leaf would be misread, which is the
+/// exact failure "invalid context"/no-translation seen on the first bench
+/// run.  The low 4 GiB are mapped with 2 MiB PD leaves.
 pub unsafe fn build_vtd_identity() -> Option<u64> {
-    let pml4 = alloc_table_page()?;
     let pdpt = alloc_table_page()?;
-    // PML4[0] -> PDPT (covers 0..512 GiB)
-    *(pml4 as *mut u64) = pdpt | PRESENT | WRITE;
-    let mut pages = (IDENTITY_LIMIT / (512 * 1024 * 1024)).min(4);
-    if pages == 0 {
-        pages = 1;
-    }
-    // Each PDPT entry covers 1 GiB; a page directory per entry maps 2 MiB
-    // leaves.  Only the low 4 GiB of IOVA are mapped; a DMA above that must
-    // fault rather than alias a random page.
-    pages = 4;
-    for i in 0..pages as usize {
+    // 4 GiB / 1 GiB = 4 page directories.
+    for i in 0..4usize {
         let pd = alloc_table_page()?;
         *((pdpt as *mut u64).add(i)) = pd | PRESENT | WRITE;
         for j in 0..512usize {
@@ -670,86 +671,105 @@ pub unsafe fn build_vtd_identity() -> Option<u64> {
             *((pd as *mut u64).add(j)) = pa | PRESENT | WRITE | HUGE;
         }
     }
-    Some(pml4)
+    Some(pdpt)
 }
 
-/// Build an empty VT-d second-level table for a translation domain.  The
-/// caller maps pages through [`map_vtd_page`], so only granted pages are
-/// reachable.
+/// Build an empty VT-d second-level table for a translation domain.  Only
+/// pages granted through [`map_vtd_page`] are reachable.
 pub unsafe fn build_vtd_empty() -> Option<u64> {
     alloc_table_page()
 }
 
+/// Walk to the page table that holds `iova`, splitting a 2 MiB identity leaf
+/// into 512 4 KiB leaves if the translation domain overlays it.  Returns the
+/// page-table physical address.
+unsafe fn vtd_walk_or_split(pdpt: u64, iova: u64) -> Option<u64> {
+    let i3 = ((iova >> 30) & 0x1FF) as usize;
+    let i2 = ((iova >> 21) & 0x1FF) as usize;
+    let i1 = ((iova >> 12) & 0x1FF) as usize;
+    let pd = {
+        let e = *((pdpt as *mut u64).add(i3));
+        if e & PRESENT == 0 {
+            let p = alloc_table_page()?;
+            *((pdpt as *mut u64).add(i3)) = p | PRESENT | WRITE;
+            p
+        } else {
+            e & ADDR_MASK
+        }
+    };
+    let pde = *((pd as *mut u64).add(i2));
+    let pt = if pde & PRESENT == 0 {
+        let p = alloc_table_page()?;
+        *((pd as *mut u64).add(i2)) = p | PRESENT | WRITE;
+        p
+    } else if pde & HUGE != 0 {
+        // Split one 2 MiB identity leaf into a 4 KiB page table so a single
+        // page can be revoked without tearing down the whole block.
+        let base = pde & ADDR_MASK & !((2 * 1024 * 1024) - 1);
+        let p = alloc_table_page()?;
+        for k in 0..512usize {
+            *((p as *mut u64).add(k)) =
+                base + (k as u64) * 0x1000 | PRESENT | WRITE;
+        }
+        *((pd as *mut u64).add(i2)) = p | PRESENT | WRITE;
+        p
+    } else {
+        pde & ADDR_MASK
+    };
+    let _ = i1;
+    Some(pt)
+}
+
 /// Map one 4 KiB IOVA to one 4 KiB PA in a VT-d second-level table.
-/// Allocates the three intermediate tables lazily; returns false on
-/// allocation failure or on an address outside the 4-level walk.
 pub unsafe fn map_vtd_page(root: u64, iova: u64, pa: u64, writable: bool) -> bool {
     let iova = iova & !0xFFF;
     let pa = pa & !0xFFF;
-    if iova >= (1u64 << 48) || pa >= (1u64 << 52) {
+    if iova >= (1u64 << 39) || pa >= (1u64 << 52) {
         return false;
     }
-    let i1 = ((iova >> 39) & 0x1FF) as usize;
-    let i2 = ((iova >> 30) & 0x1FF) as usize;
-    let i3 = ((iova >> 21) & 0x1FF) as usize;
-    let i4 = ((iova >> 12) & 0x1FF) as usize;
-    let pdpt = {
-        let e = *((root as *mut u64).add(i1));
-        if e & PRESENT == 0 {
-            let Some(p) = alloc_table_page() else { return false };
-            *((root as *mut u64).add(i1)) = p | PRESENT | WRITE;
-            p
-        } else {
-            e & ADDR_MASK
-        }
+    let Some(pt) = vtd_walk_or_split(root, iova) else {
+        return false;
     };
-    let pd = {
-        let e = *((pdpt as *mut u64).add(i2));
-        if e & PRESENT == 0 {
-            let Some(p) = alloc_table_page() else { return false };
-            *((pdpt as *mut u64).add(i2)) = p | PRESENT | WRITE;
-            p
-        } else {
-            e & ADDR_MASK
-        }
-    };
-    let pt = {
-        let e = *((pd as *mut u64).add(i3));
-        if e & PRESENT == 0 {
-            let Some(p) = alloc_table_page() else { return false };
-            *((pd as *mut u64).add(i3)) = p | PRESENT | WRITE;
-            p
-        } else {
-            e & ADDR_MASK
-        }
-    };
+    let i1 = ((iova >> 12) & 0x1FF) as usize;
     let flags = if writable { PRESENT | WRITE } else { PRESENT };
-    *((pt as *mut u64).add(i4)) = pa | flags;
+    *((pt as *mut u64).add(i1)) = pa | flags;
     true
 }
 
 /// Remove a leaf mapping.  Returns true when a present leaf was cleared.
 pub unsafe fn unmap_vtd_page(root: u64, iova: u64) -> bool {
     let iova = iova & !0xFFF;
-    let i1 = ((iova >> 39) & 0x1FF) as usize;
-    let i2 = ((iova >> 30) & 0x1FF) as usize;
-    let i3 = ((iova >> 21) & 0x1FF) as usize;
-    let i4 = ((iova >> 12) & 0x1FF) as usize;
-    let e1 = *((root as *mut u64).add(i1));
-    if e1 & PRESENT == 0 {
+    if iova >= (1u64 << 39) {
         return false;
     }
-    let e2 = *(((e1 & ADDR_MASK) as *mut u64).add(i2));
-    if e2 & PRESENT == 0 {
-        return false;
-    }
-    let e3 = *(((e2 & ADDR_MASK) as *mut u64).add(i3));
+    let i3 = ((iova >> 30) & 0x1FF) as usize;
+    let i2 = ((iova >> 21) & 0x1FF) as usize;
+    let i1 = ((iova >> 12) & 0x1FF) as usize;
+    let e3 = *((root as *mut u64).add(i3));
     if e3 & PRESENT == 0 {
         return false;
     }
-    let pt = (e3 & ADDR_MASK) as *mut u64;
-    let old = *pt.add(i4);
-    *pt.add(i4) = 0;
+    let e2 = *(((e3 & ADDR_MASK) as *mut u64).add(i2));
+    if e2 & PRESENT == 0 {
+        return false;
+    }
+    if e2 & HUGE != 0 {
+        // A 2 MiB identity leaf: split first so only this page is revoked.
+        let base = e2 & ADDR_MASK & !((2 * 1024 * 1024) - 1);
+        let Some(p) = alloc_table_page() else {
+            return false;
+        };
+        for k in 0..512usize {
+            *((p as *mut u64).add(k)) = base + (k as u64) * 0x1000 | PRESENT | WRITE;
+        }
+        *(((e3 & ADDR_MASK) as *mut u64).add(i2)) = p | PRESENT | WRITE;
+        let old = *((p as *mut u64).add(i1));
+        *((p as *mut u64).add(i1)) = 0;
+        return old & PRESENT != 0;
+    }
+    let pt = (e2 & ADDR_MASK) as *mut u64;
+    let old = *pt.add(i1);
+    *pt.add(i1) = 0;
     old & PRESENT != 0
 }
 
@@ -761,22 +781,25 @@ pub unsafe fn unmap_vtd_page(root: u64, iova: u64) -> bool {
 /// Root entry: lower = context-table PA | present, upper = 0 for legacy mode.
 /// Context entry (128-bit): lower has translation-type bits [2:0], AW at
 /// [5:3], domain id at [23:16], SLPT ptr; upper holds the address mask.
-pub const VTD_CTX_TT_2LEVEL: u64 = 1 << 1; // 2-level page table (SLPT)
+/// Translation type field bits [3:2]: 0 = multi-level (legacy 2/3/4-level
+/// SLPT), 2 = pass-through, 3 = device-IOTLB.  `msi.rs`'s name for the
+/// 2-level form was wrong; the value is zero.
+pub const VTD_CTX_TT_MULTI_LEVEL: u64 = 0;
 
-fn ctx_entry_low(did: u16, pml4: u64) -> u64 {
-    // TT[3:0] = 2 (2-level), AW[2:0] = 2 (48-bit? 0=30,1=39,2=48,3=57).
-    // Use 39-bit (AW=1) because the identity/translation tables only cover
-    // 48 bits of IOVA and QEMU's aw-bits default is 39.
-    (VTD_CTX_TT_2LEVEL)
-        | (1u64 << 3) // AW = 1 (39-bit)
-        | ((did as u64) << 16)
-        | (pml4 & ADDR_MASK)
-        | PRESENT
+fn ctx_entry_low(_did: u16, pml4: u64) -> u64 {
+    // Legacy 128-bit context entry, **low** 64-bit word: P bit 0, FPD bit 1
+    // (0 so faults are recorded), TT bits 3:2 = 0 (multi-level), SLPT
+    // pointer bits 63:12.  AW, DID and the address mask live in the high
+    // word (see `ctx_entry_high`); putting DID here silently corrupts the
+    // page-table pointer (bits 8..15 overlap it) and the hardware walks
+    // random memory.
+    VTD_CTX_TT_MULTI_LEVEL | PRESENT | (pml4 & ADDR_MASK)
 }
 
-fn ctx_entry_high(_did: u16) -> u64 {
-    // Address mask = 0 in legacy/2-level mode.
-    0
+fn ctx_entry_high(did: u16) -> u64 {
+    // High word: AW bits 2:0 (1 = 39-bit AGAW), DID bits 15:8, address mask
+    // bits 63:48 (zero in legacy 2/3/4-level mode).
+    (1u64 << 0) | ((did as u64) << 8)
 }
 
 unsafe fn write_ctx(root_table: u64, bus: u8, dev: u8, func: u8, did: u16, pml4: u64) {
@@ -867,7 +890,11 @@ static ROOT_TABLE: AtomicU64 = AtomicU64::new(0);
 /// multi-segment machine would need one per unit) and enable translation.
 /// Returns false when the unit does not accept the tables (a firmware-locked
 /// IOMMU), leaving the state `Unusable` and DMA unchanged.
-pub unsafe fn enable_vtd(unit_index: usize) -> bool {
+/// Allocate the root table and program RTADDR, without turning translation
+/// on.  Root-table presence (SRTP) is required before any context entry is
+/// installed, so this runs at boot; TE is deferred to
+/// [`enable_translation`], after identity domains exist.
+pub unsafe fn install_vtd_root(unit_index: usize) -> bool {
     let Some(u) = unit_at(unit_index) else {
         return false;
     };
@@ -884,26 +911,67 @@ pub unsafe fn enable_vtd(unit_index: usize) -> bool {
         }
         r => r,
     };
-    // Sanity: RTADDR must be 4 KiB aligned and within the low 4 GiB for the
-    // units QEMU models; the physical page allocator already guarantees it.
     vtd_clear_gcmd(&u, VTD_GCMD_TE);
-    vtd_set_gcmd(&u, VTD_GCMD_SRTP | VTD_GCMD_SFL | VTD_GCMD_EAFL);
+    // Poll faults rather than taking an interrupt; mask the fault event.
+    write32(&u, VTD_REG_FECTL, reg32(&u, VTD_REG_FECTL) | 0x8000_0000);
+    vtd_drain_faults(&u);
+    // RTADDR must be programmed *before* SRTP is set.  Setting SRTP with
+    // RTADDR still zero makes the hardware (and QEMU) read the root table
+    // from physical 0 -- the real-mode IVT -- and every "root entry" is
+    // then garbage (observed as `invalid root entry hi=0xf000ff53...`).
     write64(&u, VTD_REG_RTADDR, root);
+    vtd_set_gcmd(&u, VTD_GCMD_SRTP | VTD_GCMD_SFL | VTD_GCMD_EAFL);
+    let rb = reg64(&u, VTD_REG_RTADDR);
+    crate::sprintln!(
+        "iommu: RTADDR readback {:#x} (wrote {:#x}) root[0]={:#018x}",
+        rb,
+        root,
+        core::ptr::read_volatile(root as *const u64)
+    );
     let gsts = reg32(&u, VTD_REG_GSTS);
     if gsts & VTD_GCMD_SRTP == 0 {
-        crate::sprintln!("iommu: VT-d unit{} refused SRTP (gsts {:#x})", unit_index, gsts);
+        crate::sprintln!(
+            "iommu: VT-d unit{} refused root table (gsts {:#x})",
+            unit_index,
+            gsts
+        );
         return false;
+    }
+    crate::sprintln!(
+        "iommu: VT-d unit{} root table {:#x} installed (translation deferred)",
+        unit_index,
+        root
+    );
+    true
+}
+
+/// Turn translation on after identity domains are in the context tables.
+pub unsafe fn enable_translation(unit_index: usize) -> bool {
+    let Some(u) = unit_at(unit_index) else {
+        return false;
+    };
+    if u.kind != Kind::Vtd {
+        return false;
+    }
+    // A global context-cache invalidation makes every installed context entry
+    // visible before TE is set.
+    if let Some(u0) = unit_at(unit_index) {
+        write64(&u0, VTD_REG_CCMD, VTD_CCMD_ICC | VTD_CCMD_CIRG_GLOBAL);
     }
     vtd_set_gcmd(&u, VTD_GCMD_TE);
     let gsts = reg32(&u, VTD_REG_GSTS);
     if gsts & VTD_GCMD_TE == 0 {
-        crate::sprintln!("iommu: VT-d unit{} refused TE (gsts {:#x})", unit_index, gsts);
+        crate::sprintln!(
+            "iommu: VT-d unit{} refused TE (gsts {:#x})",
+            unit_index,
+            gsts
+        );
         return false;
     }
     crate::sprintln!(
         "iommu: VT-d unit{} translating, root {:#x} gsts {:#x}",
         unit_index,
-        root,
+        ROOT_TABLE.load(Ordering::Acquire),
         gsts
     );
     true
@@ -937,7 +1005,9 @@ pub unsafe fn attach_identity(bus: u8, dev: u8, func: u8) -> bool {
     DOMAIN_COUNT.fetch_add(1, Ordering::Relaxed);
     write_ctx(root, bus, dev, func, did, pml4);
     write64(&UNITS[ui], VTD_REG_CCMD, VTD_CCMD_ICC | VTD_CCMD_CIRG_GLOBAL);
-    STATE.store(State::IdentityOnly as u32, Ordering::Release);
+    if STATE.load(Ordering::Acquire) != State::Translating as u32 {
+        STATE.store(State::IdentityOnly as u32, Ordering::Release);
+    }
     true
 }
 
@@ -966,6 +1036,7 @@ pub unsafe fn attach_translation(bus: u8, dev: u8, func: u8) -> Option<(usize, u
         write64(&u, VTD_REG_CCMD, VTD_CCMD_ICC | VTD_CCMD_CIRG_GLOBAL);
     }
     STATE.store(State::Translating as u32, Ordering::Release);
+    TRANSLATION_ACTIVE = true;
     Some((slot, pml4))
 }
 
@@ -984,7 +1055,12 @@ pub unsafe fn detach(bus: u8, dev: u8, func: u8) {
             }
         }
     }
-    STATE.store(State::IdentityOnly as u32, Ordering::Release);
+    // A detached device has no context entry, so DMA from it faults.  The
+    // self-test immediately attaches an identity domain again; the state is
+    // only downgraded when no translation domain was ever created.
+    if !TRANSLATION_ACTIVE {
+        STATE.store(State::IdentityOnly as u32, Ordering::Release);
+    }
 }
 
 /// Count pending VT-d faults and return the first one's source id, reason
@@ -998,14 +1074,13 @@ pub fn pending_faults(unit_index: usize) -> u32 {
         return 0;
     }
     unsafe {
-        let fsts = reg32(&u, VTD_REG_FSTS);
-        if fsts & VTD_FSTS_PPF == 0 {
-            return 0;
-        }
+        // Do **not** gate on PPF: QEMU can record a fault without setting
+        // PPF when faults are compressed or the FSTS write raced.  The
+        // per-record F bit is authoritative.
         let mut n = 0;
         for i in 0..VTD_FRCD_COUNT.min(u.fault_regs) {
             let hi = reg64(&u, VTD_REG_FRCD_BASE + i as u64 * VTD_FRCD_SIZE + 8);
-            if hi & 1 != 0 {
+            if hi & VTD_FRCD_F != 0 {
                 n += 1;
             }
         }
@@ -1024,12 +1099,14 @@ pub fn first_fault(unit_index: usize) -> Option<(u16, u8, u64, bool)> {
             let off = VTD_REG_FRCD_BASE + i as u64 * VTD_FRCD_SIZE;
             let lo = reg64(&u, off);
             let hi = reg64(&u, off + 8);
-            if hi & 1 == 0 {
+            if hi & VTD_FRCD_F == 0 {
                 continue;
             }
-            let sid = ((hi >> 48) & 0xFFFF) as u16;
+            // Fault record (DMAR spec): SID in the high half bits 15:0,
+            // fault reason bits 39:32, T (bit 62) set for a read.
+            let sid = (hi & 0xFFFF) as u16;
             let reason = ((hi >> 32) & 0xFF) as u8;
-            let write = hi & (1 << 62) == 0; // bit 62: request was a write
+            let write = hi & (1 << 62) == 0;
             let addr = lo & 0x000F_FFFF_FFFF_F000;
             return Some((sid, reason, addr, write));
         }
@@ -1049,11 +1126,40 @@ pub fn clear_faults(unit_index: usize) {
         for i in 0..VTD_FRCD_COUNT.min(u.fault_regs) {
             let off = VTD_REG_FRCD_BASE + i as u64 * VTD_FRCD_SIZE;
             let hi = reg64(&u, off + 8);
-            if hi & 1 != 0 {
+            if hi & VTD_FRCD_F != 0 {
                 write64(&u, off + 8, hi);
             }
         }
         write32(&u, VTD_REG_FSTS, reg32(&u, VTD_REG_FSTS));
+    }
+}
+
+/// Issue a global IOTLB invalidation on one VT-d unit.  Page-table changes
+/// after a device is live are not visible until this runs; QEMU and real
+/// hardware both require it.
+pub fn invalidate_iotlb(unit_index: usize) {
+    let Some(u) = unit_at(unit_index) else {
+        return;
+    };
+    if u.kind != Kind::Vtd {
+        return;
+    }
+    unsafe {
+        // IOTLB invalidation is the dedicated register at 0xF8, **not**
+        // CCMD (0x28 is the context-cache command).  IVT bit 63 starts the
+        // flush, IIRG bits 61:60 = 01 is a global flush, and the hardware
+        // clears IVT when done.  Writing CCMD with the IOTLB bits set does
+        // nothing at all, which is why the first isolation attempt still
+        // hit the stale translation.
+        write64(&u, VTD_REG_IOTLB, VTD_TLB_IVT | VTD_TLB_GLOBAL_FLUSH);
+        let mut spins = 0u32;
+        while spins < 1_000_000 {
+            if reg64(&u, VTD_REG_IOTLB) & VTD_TLB_IVT == 0 {
+                return;
+            }
+            core::hint::spin_loop();
+            spins += 1;
+        }
     }
 }
 
@@ -1115,11 +1221,13 @@ pub unsafe fn init() -> bool {
     if let Some(dmar) = crate::acpi::find_table_phys(b"DMAR") {
         if parse_dmar(dmar) > 0 {
             any = true;
-            // Enable the first VT-d unit that accepts the root table.  A
-            // second unit (multi-segment) would need its own root table;
-            // report rather than half-configure.
+            // Install the root table now, but do **not** enable translation
+            // until every enumerated device has an identity domain.  Turning
+            // TE on first would fault the first AHCI/NVMe DMA that runs
+            // before `attach_all_known` (observed as "AHCI: bad command list
+            // buffer address" on the bench).
             if unit_at(0).map(|u| u.kind == Kind::Vtd).unwrap_or(false) {
-                if enable_vtd(0) {
+                if install_vtd_root(0) {
                     STATE.store(State::IdentityOnly as u32, Ordering::Release);
                 } else {
                     STATE.store(State::Unusable as u32, Ordering::Release);
@@ -1159,12 +1267,22 @@ pub unsafe fn attach_all_known() -> u32 {
         attached,
         n
     );
+    // Every enumerated function now has a context entry; turn translation on.
+    for i in 0..unit_count() as usize {
+        if unit_at(i).map(|u| u.kind == Kind::Vtd).unwrap_or(false) {
+            if !enable_translation(i) {
+                STATE.store(State::Unusable as u32, Ordering::Release);
+            }
+            break;
+        }
+    }
     attached
 }
 
 /// Report one line per unit and the global state.  Every line is prefixed
 /// `boot.iommu` so the machine-readable boot report can be grepped.
 pub fn report() {
+    crate::sprintln!("IOMMU-REPORT-BEGIN");
     let n = unit_count();
     crate::sprintln!(
         "boot.iommu state={} units={} vtd={} amdvi={} reserved={} domains={}",
@@ -1217,6 +1335,7 @@ pub fn report() {
             }
         }
     }
+    crate::sprintln!("IOMMU-REPORT-END");
 }
 
 pub fn dmar_phys() -> u64 {
@@ -1308,6 +1427,49 @@ pub fn coverage() -> (u32, u32) {
         }
     }
     (functions, unowned)
+}
+
+/// Diagnostic: read back the raw 128-bit context entry for a device and the
+/// 64-bit leaf PTE for an IOVA in a domain root.
+pub fn debug_context(bus: u8, dev: u8, func: u8) -> (u64, u64) {
+    unsafe {
+        let root = ROOT_TABLE.load(Ordering::Acquire);
+        if root == 0 {
+            return (0, 0);
+        }
+        let re = (root as *const u64).add(bus as usize * 2);
+        let rlo = *re;
+        if rlo & PRESENT == 0 {
+            return (0, 0);
+        }
+        let table = (rlo & ADDR_MASK) as *const u64;
+        let devfn = ((dev as usize) << 3) | (func as usize & 7);
+        let p = table.add(devfn * 2);
+        (*p, *p.add(1))
+    }
+}
+
+pub fn debug_leaf(root: u64, iova: u64) -> u64 {
+    if root == 0 {
+        return 0;
+    }
+    unsafe {
+        let i3 = ((iova >> 30) & 0x1FF) as usize;
+        let i2 = ((iova >> 21) & 0x1FF) as usize;
+        let i1 = ((iova >> 12) & 0x1FF) as usize;
+        let e3 = *((root as *const u64).add(i3));
+        if e3 & PRESENT == 0 {
+            return e3;
+        }
+        let e2 = *(((e3 & ADDR_MASK) as *const u64).add(i2));
+        if e2 & PRESENT == 0 {
+            return e2;
+        }
+        if e2 & HUGE != 0 {
+            return e2;
+        }
+        *(((e2 & ADDR_MASK) as *const u64).add(i1))
+    }
 }
 
 /// The root table physical address, for diagnostics and the self-test.
