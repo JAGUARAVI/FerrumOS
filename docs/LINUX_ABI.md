@@ -337,8 +337,10 @@ Recognized-but-unimplemented requests are `EOPNOTSUPP`; unknown requests are `EI
 * `personality` stores the 32-bit value per task (`0xffffffff` queries); it does not switch to
   32-bit exec. A forked child starts at 0.
 * `rseq`: registration accepts a 32-byte-aligned area, `32 <= len <= 4096`, flags 0, and writes
-  `cpu_id = 0`; `RSEQ_FLAG_UNREGISTER` supports the legacy `(NULL, 0)` and registered
-  `(area, len)` forms. There is no restartable sequence handler and no migration update.
+  `cpu_id = 0`; a second registration on an already-registered thread is `EINVAL` (Linux's
+  `sys_rseq` answer, confirmed on a 7.0 host), and `RSEQ_FLAG_UNREGISTER` supports the legacy
+  `(NULL, 0)` and registered `(area, len)` forms. There is no restartable sequence handler and no
+  migration update (ring-3 tasks are BSP-pinned, so CPU 0 is the real answer).
 * `membarrier` QUERY returns 0; every other command is `ENOSYS`.
 * `process_vm_readv`/`process_vm_writev`: both iovec arrays are imported first,
   `iovcnt <= 1024`, 64 MiB per call, partial counts on a mid-range fault. Targets sharing the caller's
@@ -476,10 +478,15 @@ nonblocking operations return `EAGAIN`.
 
 ### 5.2 memfd and shared memory objects
 
-`memfd_create` supports `MFD_CLOEXEC` and `MFD_ALLOW_SEALING` in a 256-object table. Each memfd is
+`memfd_create` supports `MFD_CLOEXEC`, `MFD_ALLOW_SEALING`, `MFD_EXEC` and `MFD_NOEXEC_SEAL` in a
+256-object table. Each memfd is
 capped at 16 MiB. `ftruncate`, `read`/`write`/`pread`/`pwrite`, mmap (private and `MAP_SHARED`) and
 `msync` work. `F_ADD_SEALS`/`F_GET_SEALS` implement `F_SEAL_SEAL`, `F_SEAL_SHRINK`, `F_SEAL_GROW`,
-`F_SEAL_WRITE` and `F_SEAL_FUTURE_WRITE`; adding `F_SEAL_WRITE` while a mapping exists is `EBUSY`. A
+`F_SEAL_WRITE`, `F_SEAL_FUTURE_WRITE` and `F_SEAL_EXEC`; adding `F_SEAL_WRITE` while a mapping
+exists is `EBUSY`, and `F_SEAL_EXEC` (or `MFD_NOEXEC_SEAL`, which creates the object with exactly
+that seal) makes a later `fchmod` that would add an execute bit `EPERM` while a `PROT_EXEC` map of an
+already-executable object still succeeds, matching Linux 6.3+ and a 7.0 host. `MFD_EXEC` asks for
+the unsealed executable form, and `MFD_NOEXEC_SEAL|MFD_EXEC` is `EINVAL`. A
 `MAP_SHARED` memfd mapping gives two processes coherent views of the same pages, and `SCM_RIGHTS`
 can pass the descriptor. Regular-file `MAP_SHARED` mappings are page-cache backed and are written
 back by `msync`/`munmap`.
@@ -585,9 +592,14 @@ asynchronous completion interrupt.
 pointer updates in place, a NULL pointer advances the shared offset, short counts never advance past
 unwritten data, `in_fd == out_fd` and `O_APPEND` destinations are `EINVAL`. `splice` and `tee`
 require at least one pipe end and copy through a bounded kernel buffer (4 KiB chunks, 64 MiB per
-call); the unwritten tail is restored ahead of queued bytes. `vmsplice` is a copy-based pipe ingest,
-not zero-copy. `copy_file_range` supports regular files on FFS2/FAT32 and memfds with explicit or
-NULL offsets; same-object overlapping ranges and `O_APPEND` are `EINVAL`. `fallocate` supports mode
+call); the defined splice hint bits (`0x1..0x8`, including `SPLICE_F_MOVE`/`MORE`/`GIFT`) are
+accepted on `splice`/`tee`/`vmsplice` and only undefined bits are `EINVAL`, matching a 7.0 host;
+`tee`'s `SPLICE_F_NONBLOCK` is `EAGAIN` only on an empty source. The unwritten tail is restored
+ahead of queued bytes. `vmsplice` is a copy-based pipe ingest,
+not zero-copy. `copy_file_range` supports regular files on one filesystem and memfds with explicit
+or NULL offsets; Linux 5.19's rule applies, so a cross-filesystem or memfd↔file copy is `EXDEV`
+(memfd→memfd succeeds because every memfd shares the internal shmem filesystem), and
+same-object overlapping ranges and `O_APPEND` are `EINVAL`. `fallocate` supports mode
 0 (sparse grow), `PUNCH_HOLE|KEEP_SIZE`, `ZERO_RANGE` (with or without `KEEP_SIZE`) and
 `COLLAPSE_RANGE` on FFS2 and memfds; zeroing goes through the write path and does not promise block
 deallocation. `INSERT_RANGE`/`UNSHARE_RANGE`/bare `KEEP_SIZE` are `EOPNOTSUPP`; a pipe is `ESPIPE`,
@@ -1598,10 +1610,27 @@ each against the Linux answer rather than "did it return 0":
   hole is `ENOMEM`. `PARITY-POPULATE-NEG-OK`, `PARITY-POPULATE-HOLE-OK`.
 * `linkat(fd, "", ..., AT_EMPTY_PATH)` links the descriptor's object and both
   names share an inode. `PARITY-LINKAT-EMPTY-OK ino=…`.
+* `F_SEAL_EXEC`/`MFD_NOEXEC_SEAL` block a later `fchmod` that adds an execute
+  bit (`EPERM`) but still allow a `PROT_EXEC` mapping of an already
+  executable object; `MFD_NOEXEC_SEAL` starts at exactly seal word `0x20`
+  and stays sealable, `MFD_EXEC` starts unsealed and `fchmod` succeeds.
+  `PARITY-SEAL-EXEC-OK`, `PARITY-MFD-NOEXEC-OK seals=20`.
+* `copy_file_range` follows Linux 5.19's same-filesystem rule: a
+  memfd↔file copy is `EXDEV`, memfd→memfd (one object class) copies with the
+  explicit in/out offsets advancing. `PARITY-CFR-XDEV-OK`.
+* `rseq` validation is `EINVAL` (bad flags, misaligned area, short length)
+  and a second registration on an already-registered thread is `EINVAL`;
+  `sched_getcpu()` reads the live area. `PARITY-RSEQ-ERR-OK`,
+  `PARITY-RSEQ-OK`.
+* `tee`/`vmsplice` accept every defined splice hint bit (`0x1..0x8`) and
+  reject undefined bits (`>=0x10`); `tee` `NONBLOCK` is `EAGAIN` only on an
+  empty source. `PARITY-TEE-FLAGS-OK`, `PARITY-VMSPLICE-FLAGS-OK`.
 * `sched_setattr` util-clamp round-trips through `sched_getattr`
   (`PARITY-UCLAMP-OK min=… max=…`), and `min > max` with both flags is
   `EINVAL`; `procabi_probe.c` also asserts the round-trip.
 * `process_madvise` on a hole is `ENOMEM`, asserted by `procabi_probe.c`.
+* `sync_file_range` rejects a negative offset and an offset+length past the
+  signed `loff_t` range with `EINVAL`, asserted by `fileabi_probe.c`.
 
 The probe's negative cases are what make it useful: "accept the flag and
 return 0" fails `PARITY-DONTFORK-OK` (the child would still read the page) and

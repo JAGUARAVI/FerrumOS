@@ -277,9 +277,9 @@
 273	set_robust_list	2	live	sys_set_robust_list(regs)	procabi_probe.c	direct:procabi_probe.c;required-headless	24-byte x86_64 head stored per task; threaded exits mark FUTEX_OWNER_DIED
 274	get_robust_list	3	live	sys_get_robust_list(regs)	procabi_probe.c	direct:procabi_probe.c	per-task head + 24-byte length; same-uid/root permission
 275	splice	6	live	sys_splice(regs)	data_movement_probe.c	direct:data_movement_probe.c	pipe<->file/memfd/socket, pipe<->pipe; same fd and non-pipe ends EINVAL; bounded kernel-buffer copy (4 KiB chunks, 64 MiB/call); pipe short write restores the tail; no zero-copy page handoff
-276	tee	4	live	sys_tee(regs)	data_movement_probe.c,syscall_parity_probe.c	direct:data_movement_probe.c,syscall_parity_probe.c	pipe->pipe only, SPLICE_F_NONBLOCK only (other flags EINVAL); bounded read/write-back preserves source order; no vmsplice
+276	tee	4	live	sys_tee(regs)	data_movement_probe.c,syscall_parity_probe.c	direct:data_movement_probe.c,syscall_parity_probe.c	pipe->pipe only; the defined splice hint bits (0x1..0x8, including SPLICE_F_MOVE/MORE/GIFT) are accepted and only undefined bits are EINVAL; SPLICE_F_NONBLOCK is the one that changes behaviour (EAGAIN on an empty source); bounded read/write-back preserves source order
 277	sync_file_range	4	live	sys_sync_file_range(regs)	fileabi_probe.c	direct:fileabi_probe.c	flags validated; WRITE flushes dirty cache pages in range clamped to EOF; WAIT_* implicit
-278	vmsplice	4	live	sys_vmsplice(regs)	fileabi_probe.c,syscall_parity_probe.c	direct:fileabi_probe.c,syscall_parity_probe.c	pipe copy from user; SPLICE_F_MOVE/GIFT hints ignored; no zero-copy
+278	vmsplice	4	live	sys_vmsplice(regs)	fileabi_probe.c,syscall_parity_probe.c	direct:fileabi_probe.c,syscall_parity_probe.c	pipe copy from user; the defined splice hint bits (0x1..0x8) are accepted and ignored, undefined bits EINVAL; no zero-copy
 279	move_pages	6	live	sys_move_pages(regs)	admin_probe.c,numa_probe.c	direct:admin_probe.c,numa_probe.c	not implemented
 280	utimensat	4	live	regs.rsi	utime_probe.c	direct:utime_probe.c
 281	epoll_pwait	6	live	sys_epoll_pwait(regs)	abi_matrix_probe.c	direct:abi_matrix_probe.c	sigmask ignored; pending signals checked between polls
@@ -335,7 +335,7 @@
 331	pkey_free	1	live	sys_pkey_free(regs)	facility_probe.c,sec_probe.c	direct:facility_probe.c,sec_probe.c	live: EINVAL for key 0/unallocated; CPUID-gated ENOSYS without PKU
 332	statx	5	live	regs.rsi	statx_probe.c,syscall_parity_probe.c,sysfs_probe.c,utime_probe.c	direct:statx_probe.c,syscall_parity_probe.c,sysfs_probe.c,utime_probe.c;required-headless	basic stats + STATX_MNT_ID always and STATX_BTIME when the filesystem records a birth time (FFS2); no DIO-alignment attributes
 333	io_pgetevents	6	live	sys_io_pgetevents(regs)	fileabi_probe.c	direct:fileabi_probe.c	io_getevents; sigmask accepted and ignored
-334	rseq	4	live	sys_rseq(regs)	abi_gap_probe.c,syscall_parity_probe.c	direct:abi_gap_probe.c,syscall_parity_probe.c;required-headless	registration + CPU 0; no restartable-sequence or migration handling
+334	rseq	4	live	sys_rseq(regs)	abi_gap_probe.c,syscall_parity_probe.c	direct:abi_gap_probe.c,syscall_parity_probe.c;required-headless	registration + CPU 0 (a second registration is EINVAL like Linux); no restartable-sequence handler or migration update
 335	uretprobe	0	ENOSYS	-	enosys_probe.c	direct:enosys_probe.c	ENOSYS, the CONFIG_UPROBES=n answer: Linux 6.11 added 335 as a no-argument syscall accepted only from the kernel-installed uretprobe trampoline (a normal call raises SIGILL); the 6.1-era table this kernel reports has no number 335 at all. No uprobes infrastructure exists here; proven by enosys_probe.c
 336	uprobe	0	ENOSYS	-	enosys_probe.c	direct:enosys_probe.c	ENOSYS, the CONFIG_UPROBES=n answer: Linux 6.18 added 336, accepted only from the uprobe trampoline (a normal call is -EPROTO); this kernel has no uprobes/trampoline mapping; proven by enosys_probe.c
 424	pidfd_send_signal	4	live	sys_pidfd_send_signal(regs)	modern_probe.c,pidfd_probe.c	direct:modern_probe.c,pidfd_probe.c	flags 0; NULL or positive-si_code siginfo (payload ignored); kill permission; generation-guarded ESRCH
