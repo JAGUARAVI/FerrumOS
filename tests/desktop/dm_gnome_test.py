@@ -228,8 +228,13 @@ def packages_ready() -> bool:
                     if os.path.exists(p))
     name = "ferrum-gnome-46.2-x86_64.fpkg"
     if os.path.getmtime(os.path.join(PACKAGES, name)) < src_mtime:
-        out(f"  package {name} is older than the GNOME stage sources")
-        return False
+        if os.environ.get("DM_GNOME_ALLOW_STALE_LAUNCHER") == "1":
+            # Development lane only: a launcher-only edit otherwise forces a
+            # 283 MiB payload rebuild.  Never accepted for the install claim.
+            out(f"  development: reusing {name} across a launcher edit")
+        else:
+            out(f"  package {name} is older than the GNOME stage sources")
+            return False
     # The session payload changes when its own Rust source or the launcher
     # changes, not when the GNOME stage does.
     session_sources = [SESSION,
@@ -697,9 +702,15 @@ def stage_packages(work: str) -> None:
     with open(flag, "w", encoding="ascii") as f:
         f.write("1\n")
     put_list = os.path.join(work, "stage-put.txt")
+    launcher = os.path.join(BUILD, "diskbin", "gnome-launch")
     with open(put_list, "w", encoding="utf-8") as f:
         for src, guest in files:
             f.write(f"{src}\t{guest}\n")
+        if os.path.exists(launcher):
+            # The development lane pairs the extracted payload with the
+            # current launcher build; the install lane reuses the packaged
+            # one and is gated on freshness instead.
+            f.write(f"{launcher}\t/bin/gnome-launch\n")
         f.write(f"{flag}\t/etc/ferrum/dm.enabled\n")
     run([HOSTFS, "--image", fs, "--put-list", put_list], timeout=7200)
 
