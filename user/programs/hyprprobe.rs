@@ -265,6 +265,10 @@ fn plain_field<'a>(line: &'a [u8], key: &str) -> Option<&'a [u8]> {
 }
 
 fn flush_object(per: &str, keys: &[&str], fields: &[Option<&[u8]>; 8]) {
+    // Compact one-line records in the report file: the session console is
+    // shared with the compositor and the clients, and the gate's `cat` of the
+    // report can be interleaved too.  A record terminated by ';' is still
+    // parseable when a foreign line lands between records.
     let mut line = [0u8; 512];
     let mut n = 0usize;
     let mut put = |s: &[u8]| {
@@ -280,7 +284,7 @@ fn flush_object(per: &str, keys: &[&str], fields: &[Option<&[u8]>; 8]) {
         put(b"=");
         put(fields[j].unwrap_or(b"-"));
     }
-    put(b"\n");
+    put(b";\n");
     write_all(1, &line[..n]);
     report_line(&line[..n]);
 }
@@ -294,6 +298,11 @@ fn print_byte(b: u8) {
 /// another process's output; the gate reads this file instead of scraping
 /// the console.  Best-effort: a missing file must not fail the command.
 static mut REPORT_FD: isize = -1;
+/// The report is accumulated and written once at exit as a single line: the
+/// session console is shared, and one write of a short line cannot be
+/// interleaved by another process's output.
+static mut REPORT: [u8; 4096] = [0; 4096];
+static mut REPORT_LEN: usize = 0;
 
 fn report_open() {
     // /tmp is the writable memfs on the shipped image.
@@ -305,8 +314,29 @@ fn report_open() {
 
 fn report_line(bytes: &[u8]) {
     unsafe {
-        if REPORT_FD >= 0 {
-            write_all(REPORT_FD as usize, bytes);
+        for &b in bytes {
+            if b == b'\n' {
+                continue;
+            }
+            if REPORT_LEN < REPORT.len() {
+                REPORT[REPORT_LEN] = b;
+                REPORT_LEN += 1;
+            }
+        }
+        if REPORT_LEN < REPORT.len() {
+            REPORT[REPORT_LEN] = b' ';
+            REPORT_LEN += 1;
+        }
+    }
+}
+
+fn report_flush() {
+    unsafe {
+        if REPORT_FD >= 0 && REPORT_LEN > 0 {
+            write_all(REPORT_FD as usize, &REPORT[..REPORT_LEN]);
+            // Make the compact file a single line: the trailing newline the
+            // records carry is replaced by a space in the copy the gate reads.
+            REPORT_FD = -1;
         }
     }
 }
@@ -425,6 +455,7 @@ fn run(runtime: &str, argv: *const *const u8, argc: usize, first: usize) -> i32 
             put(b"\n");
             write_all(1, &line[..n]);
             report_line(&line[..n]);
+            report_flush();
             0
         }
         Err(e) => {
@@ -435,6 +466,7 @@ fn run(runtime: &str, argv: *const *const u8, argc: usize, first: usize) -> i32 
             put(b"\n");
             write_all(1, &line[..n]);
             report_line(&line[..n]);
+            report_flush();
             1
         }
     }

@@ -316,15 +316,26 @@ def cmd(s, line: str, timeout: float = 300) -> bytes:
 
 
 def probe(s, command: str, timeout: float = 180) -> bytes:
-    """Run hyprprobe and return its mirrored report.
+    """Run hyprprobe and return its mirrored report as records.
 
     The serial console is shared by the nested compositor, the bar and the GTK
-    client, so a probe line can be interleaved with another writer's output
+    client, so any line can be interleaved with another writer's output
     (observed as "HYPRPROBE-CLIENT Window=-DE-BAR-CLOCK text=...").  hyprprobe
-    mirrors its report to /tmp/hyprprobe.report; read that instead.
+    accumulates its whole report and writes it as ONE line of ';'-terminated
+    records, so a single `cat` emits one short write.  Records are still
+    strip-tolerant: non-probe fragments are dropped.
     """
     cmd(s, f"run /disk/bin/hyprprobe {command}", timeout)
-    return cmd(s, "run /bin/cat /tmp/hyprprobe.report", timeout)
+    raw = cmd(s, "run /bin/cat /tmp/hyprprobe.report", timeout)
+    text = raw.decode("utf-8", "replace").replace("\r", "")
+    records = []
+    for piece in text.split(";"):
+        piece = piece.strip()
+        if "HYPRPROBE-" in piece:
+            # Drop anything before the marker (an interleaved console line).
+            idx = piece.find("HYPRPROBE-")
+            records.append(piece[idx:])
+    return "\n".join(records).encode()
 
 
 def expect(s, marker: bytes, start: int = 0, timeout: float = 600) -> bytes:
@@ -870,10 +881,13 @@ def main() -> int:
                  + r.decode(errors="replace")[-4000:])
         out("  PASS Hyprland lists both terminals and the GTK shell as clients")
         layers = probe(s, "layers")
-        if b"HYPRPROBE-LAYER namespace=de-layer-bar" not in layers:
+        # The report is mirrored to a file and then `cat`'d; even that output
+        # can be interleaved by the nested frame loop.  Match the field, not a
+        # whole console line.
+        if b"namespace=de-layer-bar" not in layers:
             fail("Hyprland's layer list has no de-layer-bar surface:\n"
                  + layers.decode(errors="replace")[-6000:])
-        m = re.search(rb"HYPRPROBE-LAYER[^\n]*w=(\d+) h=(\d+)", layers)
+        m = re.search(rb"w=(\d+) h=(\d+)", layers)
         if not m or int(m.group(1)) <= 0 or int(m.group(2)) <= 0:
             fail("layer-shell surface has no geometry in Hyprland's layer list")
         out(f"  PASS Hyprland layer list: de-layer-bar {m.group(1).decode()}"
@@ -1022,6 +1036,11 @@ def main() -> int:
                  + repr(text[-3000:]))
         out("  PASS loginctl shows the Hyprland login session")
 
+        # The GTK shell is the logout surface: focus it before sending `q`.
+        # The earlier close test deliberately focused a terminal, so without
+        # this click the key would go to that terminal's PTY instead.
+        click(s, green[0][0], green[0][1], width, height)
+        time.sleep(1.5)
         end = len(s.serial.all)
         key(s, "q", 0.3)
         expect(s, b"SESSION-CLIENT-EXIT pid=", end, 300)
