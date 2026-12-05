@@ -1086,17 +1086,23 @@ def main() -> int:
             fail("Hyprland did not register xdg-decoration for the session")
         shot_deco = os.path.join(work, "hypr-deco.ppm")
         border = None
-        for _ in range(20):
+        last_n = 0
+        for _ in range(30):
+            time.sleep(0.5)
             s.qmp.screendump(shot_deco)
             dw, dh, dpx = w.read_ppm(shot_deco)
-            hits = find_colour(dpx, dw, dh, (131, 161, 242), tol=8, step=1)
-            if len(hits) >= 200:
+            # col.active_border = rgba(8aa9ffee) blended over the client and
+            # the background; both composites are near (131,161,242).
+            hits = find_colour(dpx, dw, dh, (131, 161, 242), tol=16, step=1)
+            last_n = len(hits)
+            if last_n >= 200:
                 border = hits
                 break
-            time.sleep(0.7)
         if border is None:
-            fail("QMP shows no 2 px server-side Hyprland window border "
-                 "(col.active_border) around the client")
+            if w.save_png(shot_deco, os.path.join(BUILD, "dm-hyprland-deco-fail.png")):
+                out("  wrote build/dm-hyprland-deco-fail.png")
+            fail(f"QMP shows no 2 px server-side Hyprland window border "
+                 f"(col.active_border) around the client (hits={last_n})")
         # The border is two pixels on an edge: verify a run of at least
         # `border_size = 2` on one scan line rather than a single stray pixel.
         rows = {}
