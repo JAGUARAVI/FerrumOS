@@ -367,7 +367,15 @@ $(AUTH_SEED_BIN): tests/auth/seed.rs $(wildcard user/auth/*.rs) \
 	@echo "[5a/7] auth seed generator"
 	@rustc --edition 2021 -O tests/auth/seed.rs -o $@
 
-$(AUTH_ETC_STAMP): $(AUTH_SEED_BIN)
+# The seed copies tests/pam/pam.d/*, limits.conf, environment, securetty and
+# the service files into $(AUTH_ETC).  Without these prerequisites a new
+# pam.d service (e.g. ferrum-sddm from the greeter lane) never regenerated
+# the seed and mkffs2 failed with "missing host file".
+$(AUTH_ETC_STAMP): $(AUTH_SEED_BIN) $(wildcard tests/pam/pam.d/*) \
+                   tests/pam/limits.conf tests/pam/environment \
+                   tests/pam/securetty tests/pam/login.defs tests/pam/motd \
+                   tests/pam/mail-ferrum tests/pam/lastlog \
+                   $(wildcard system/dbus-1/services/*)
 	@rm -rf $(AUTH_ETC)
 	@$(AUTH_SEED_BIN) --out $(AUTH_ETC)
 	@touch $@
