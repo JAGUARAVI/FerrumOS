@@ -275,7 +275,7 @@ def host_checks(work: str) -> list[str]:
 
 
 def run_gate(pkgs: list[str], mem: int, timeout: float, work: str,
-             start_at: int = 1) -> None:
+             start_at: int = 1, end_at: int = 0) -> None:
     d = tempfile.mkdtemp(prefix="ferrum-toolchain-pkg-", dir=work)
     serial_path = os.path.join(d, "serial.sock")
     cmd = [
@@ -357,7 +357,7 @@ def run_gate(pkgs: list[str], mem: int, timeout: float, work: str,
             raise Fail("could not mount the package repository volume")
 
         for i, name in enumerate(pkgs, 1):
-            if i < start_at:
+            if i < start_at or (end_at and i > end_at):
                 continue
             print(f">>> install {i}/{len(pkgs)}: {name}", flush=True)
             t0 = time.monotonic()
@@ -436,6 +436,9 @@ def main(argv: list[str]) -> int:
                          "rebuilding empty volumes")
     ap.add_argument("--start", type=int, default=1,
                     help="resume at package N (1-based) with --reuse-target")
+    ap.add_argument("--end", type=int, default=0,
+                    help="stop after package N (0 = the whole closure; "
+                         "focused runs)")
     ap.add_argument("--skip-host-checks", action="store_true",
                     help="do not extract and inspect guest ELF artifacts")
     a = ap.parse_args(argv[1:])
@@ -445,7 +448,7 @@ def main(argv: list[str]) -> int:
         pkgs = package_order()
         if not a.reuse_target:
             build_images()
-        run_gate(pkgs, a.mem, a.timeout, work, a.start)
+        run_gate(pkgs, a.mem, a.timeout, work, a.start, a.end)
         if not a.skip_host_checks:
             checks = host_checks(work)
             for c in checks:
