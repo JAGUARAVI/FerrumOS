@@ -680,7 +680,12 @@ def install_packages(s) -> None:
 
 
 def stage_packages(work: str) -> None:
-    """Development fallback: extract .fpkg payloads host-side."""
+    """Development fallback: extract .fpkg payloads host-side.
+
+    This is a debugging lane only (a passing --stage run is not a package
+    install claim): the package manager path is the default.  Inject all
+    payloads in one hostfs `--put-list` transaction so the fallback is not
+    thousands of separate image commits."""
     out("  DEVELOPMENT FALLBACK: extracting .fpkg payloads host-side")
     root = os.path.join(work, "stage-root")
     files: list[tuple[str, str]] = []
@@ -688,12 +693,15 @@ def stage_packages(work: str) -> None:
         if name.endswith(".fpkg"):
             files += sddm_test.extract_fpkg(os.path.join(PACKAGES, name), root)
     fs = os.path.join(work, "dm-gnome-ffs2.img")
-    for src, guest in files:
-        hostfs_put(fs, src, guest)
     flag = os.path.join(work, "dm.enabled")
     with open(flag, "w", encoding="ascii") as f:
         f.write("1\n")
-    hostfs_put(fs, flag, "/etc/ferrum/dm.enabled")
+    put_list = os.path.join(work, "stage-put.txt")
+    with open(put_list, "w", encoding="utf-8") as f:
+        for src, guest in files:
+            f.write(f"{src}\t{guest}\n")
+        f.write(f"{flag}\t/etc/ferrum/dm.enabled\n")
+    run([HOSTFS, "--image", fs, "--put-list", put_list], timeout=7200)
 
 
 def prepare(work: str, stage: bool) -> tuple[str, list[dict]]:
