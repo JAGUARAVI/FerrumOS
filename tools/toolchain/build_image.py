@@ -686,7 +686,7 @@ def stage_tree():
                  "rust_std.rs", "pyprobe.py", "pyembed.c", "nodeprobe.js",
                  "pyext.c", "nodeaddon.c", "native_hello.c", "native_tls.c",
                  "staticprobe.cpp", "pyrepl.py", "nodehttp.js",
-                 "staticc.c"):
+                 "staticc.c", "looptcp.c"):
         copy(os.path.join(ROOT, "tests", "toolchain", name),
              os.path.join(src, name), 0o644)
     copy(os.path.join(ROOT, "tests", "toolchain", "repl.sh"),
@@ -918,8 +918,15 @@ def build_ffs2(out_img, size_mb):
             stdout=subprocess.DEVNULL)
         os.unlink(plist)
     run([HOSTFS, "--image", raw, "--check"], stdout=subprocess.DEVNULL)
-    partition_fs(raw, out_img)
-    os.unlink(raw)
+    # Ship the raw FFS2 image, not an MBR-partitioned wrapper.  The kernel
+    # mounts either shape (`mount ffs2 ahci1:0`), but the host tools in this
+    # repo (`fsck.ffs2`, `hostfs`, and so every host artifact check) read a
+    # raw FFS2 image only; a partitioned volume could not be verified on the
+    # host at all.  The volume is generated output, never committed.
+    if os.path.exists(out_img):
+        os.unlink(out_img)
+    if os.path.exists(raw):
+        os.replace(raw, out_img)
 
 
 NODE_BUILTINS = (

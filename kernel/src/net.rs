@@ -3287,14 +3287,17 @@ fn handle_arp(n: &mut NetState, frame: &[u8]) {
 }
 
 fn ensure_mac(ip: u32, timeout_ms: u32) -> Result<[u8; 6], NetError> {
+    // Guest-internal destinations never touch the wire: a loopback connect
+    // must work on a machine with no network card at all, so this check
+    // precedes the NIC test.  (It returned NoDevice first, which made every
+    // 127.0.0.1 connect fail as ECONNREFUSED on a NIC-less guest.)
+    if is_loopback(ip) {
+        return Ok(with_net(|n| {
+            if n.present { n.primary().mac } else { [0; 6] }
+        }));
+    }
     if !present() {
         return Err(NetError::NoDevice);
-    }
-    // Guest-internal destinations never touch the wire (no ARP entry can
-    // exist for 127.0.0.1).  A local address returns the owning interface's
-    // MAC so the caller can short-circuit without ARP.
-    if is_loopback(ip) {
-        return Ok(with_net(|n| n.primary().mac));
     }
     let target = with_net(|n| {
         if let Some(i) = n
@@ -6434,8 +6437,20 @@ fn tcp_no_conn(
             return;
         }
     }
-    if flags & TCP_RST == 0 && tcp_find_listener(n, family, dport, dst).is_none() {
-        tcp_reject(n, family, src, dst, sport, dport, seq, ackno, flags, payload_len);
+    // This branch is only reached when the segment matched no live
+    // connection.  A listener is looked up by the *destination* port; a
+    // previous revision tested the client's source port here, so a SYN-ACK
+    // from a client's ephemeral port with no connection was answered with a
+    // RST.  On loopback that RST was delivered re-entrantly and tore down the
+    // connection whose SYN had just been accepted, which made every
+    // 127.0.0.1 connect() fail with ECONNREFUSED.
+    if flags & TCP_RST == 0 {
+        let has_listener = tcp_find_listener(n, family, dport, dst).is_some()
+            || tcp_find_listener(n, family, sport, src).is_some();
+        if !has_listener {
+            tcp_reject(n, family, src, dst, sport, dport, seq, ackno, flags,
+                       payload_len);
+        }
     }
 }
 

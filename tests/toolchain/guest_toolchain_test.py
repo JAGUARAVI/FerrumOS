@@ -182,6 +182,14 @@ COMMANDS = [
       "PYMOD-SQLITE file=1 sum=42", "PYMOD-CODERS ",
       "PYMOD-HTTP port=", "PYMOD-OK true", "PYMOD-SOCKET-OK loopback=1"],
      1200),
+    ("looptcp-compile",
+     "linux /disk/bin/dash /disk/tc/wrap/clang -O2 -o /disk/tc/out/looptcp "
+     "/disk/tc/src/looptcp.c",
+     [], 900),
+    ("looptcp-run",
+     "linux /disk/tc/out/looptcp",
+     ["LOOP-TCP plain connect=0 errno=0 accept=",
+      "LOOP-TCP sequential=3", "LOOP-TCP OK"], 600),
     ("static-c-compile",
      "linux /disk/bin/dash /disk/tc/wrap/clang -std=c11 -O2 -pthread "
      "-static -o /disk/tc/out/staticc /disk/tc/src/staticc.c -lm",
@@ -365,7 +373,7 @@ def prepare_images(a):
                  "pyprobe.py", "nodeprobe.js", "pyext.c", "nodeaddon.c",
                  "native_hello.c", "native_tls.c", "native_hello.rs",
                  "staticprobe.cpp", "pyrepl.py", "nodehttp.js", "repl.sh",
-                 "staticc.c"):
+                 "staticc.c", "looptcp.c"):
         watch.append(os.path.join(HERE, name))
     present = all(os.path.exists(p) for p in (IMAGE, FS_IMG, NODE_IMG))
     stale = not present
@@ -408,6 +416,8 @@ class Session:
         self.proc = None
         self.serial = None
         self.vars = None
+        self.fs_copy = None
+        self.checked_fs = self.toolchain_fs
 
     def start(self) -> None:
         # A remote KVM host can run the guest while this process keeps the
@@ -457,7 +467,27 @@ class Session:
             ]
         cmd += ["-drive", f"file={self.image},format=raw,if=ide,snapshot=on"]
         if self.toolchain_fs:
-            cmd += ["-drive", f"file={self.toolchain_fs},format=raw,if=ide"]
+            # Work on a per-run copy.  The guest writes /disk/tc/out on every
+            # compile; a hard kill mid-COW-commit leaves a torn superblock and
+            # the *staged* volume is then unusable for every later run (that
+            # happened once here).  A copy also keeps the guest's artifacts
+            # readable by the host after shutdown, which snapshot=on would
+            # discard.  Copy-on-write when the filesystem supports it.
+            self.fs_copy = (self.fs_copy or
+                            os.path.join(self.dir, "toolchain-fs.img"))
+            if not os.path.exists(self.fs_copy):
+                # Exact copy.  `cp --sparse=always` on this filesystem produced
+                # a copy whose holes QEMU read as zeros while the source bytes
+                # were non-zero, so the guest saw a damaged volume.  A reflink
+                # is exact when available; fall back to a plain copy and check
+                # the size.
+                subprocess.run(["cp", "--reflink=auto", self.toolchain_fs,
+                                self.fs_copy], check=True)
+                if (os.path.getsize(self.fs_copy) !=
+                        os.path.getsize(self.toolchain_fs)):
+                    raise Fail("toolchain volume copy is the wrong size")
+            self.checked_fs = self.fs_copy
+            cmd += ["-drive", f"file={self.fs_copy},format=raw,if=ide"]
         if self.node_fs is not False:
             if self.node_fs:
                 cmd += ["-drive", f"file={self.node_fs},format=raw,if=ide"]
@@ -658,6 +688,20 @@ def run_gate(image: str, work: str, timeout: float, keep: bool,
             out = s.serial.read_until(PROMPT, 300)
             transcript += out
             text = out.decode("utf-8", "replace")
+            if "clang" in text:
+                # The kernel may auto-mount a volume from any AHCI port.  A
+                # stale/wrong volume still lists clang, so check a file that
+                # only the current stage has before trusting /disk.
+                s.serial.send("ls /disk/tc/src/repl.sh /disk/tc/src/staticc.c")
+                probe = s.serial.read_until(PROMPT, 300)
+                transcript += probe
+                ptext = probe.decode("utf-8", "replace")
+                if "repl.sh" not in ptext or "staticc.c" not in ptext:
+                    raise Fail(
+                        "mounted /disk is not this stage (repl.sh/staticc.c "
+                        "missing); QEMU attached "
+                        f"{getattr(s, 'checked_fs', s.toolchain_fs)!r}\n"
+                        + ptext[-800:])
             if "clang" not in text:
                 # The separate toolchain volume is a raw FFS2 image (no MBR),
                 # so `ahci1:1` need not exist.  Try the partition, the
@@ -775,7 +819,9 @@ def run_gate(image: str, work: str, timeout: float, keep: bool,
         if fetch:
             print(f">>> fetching artifact volume: {fetch}", flush=True)
             subprocess.run(fetch, shell=True, check=True)
-        checks = host_checks(image, work, toolchain_fs, artifact_fs)
+        checks = host_checks(image, work,
+                             getattr(s, "checked_fs", toolchain_fs),
+                             artifact_fs)
         for c in checks:
             print(f"toolchain: host artifact check: {c}", flush=True)
     return ok
