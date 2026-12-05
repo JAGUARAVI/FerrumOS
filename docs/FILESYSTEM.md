@@ -938,6 +938,15 @@ FFS2 images offline.  Repeated `--put` writes share one transaction; parent dire
 permission bits preserved.  `--get` does not preserve host mode.  `--check` runs strict fsck and prints
 `RESULT: PASS`/`FAIL`.  `hostfs` has no `readlink`, snapshot creation or directory removal.
 
+Host suites run on this tree: `tests/ffs2/run.sh` EXIT 0 with 21 read-only/probe checks, 19 write/COW/
+ENOSPC/corruption checks, 23 repair checks (including a live quota tree preserved byte-identically) and
+15 quota/fallocate/punch checks (persistence, lowered-limit fsck rule, unwritten allocation, sparse and
+mid-block punch, truncate shrink/regrow).  Guest suites: `make test-ffs2-quota` EXIT 0 (14 host + 12 guest
+checks; EDQUOT on a hard inode limit, real `fallocate`/`PUNCH_HOLE`/`statvfs`/`st_blocks` through libc, and a
+5-case quota-set/remove crash matrix), `make test-ntfs` EXIT 0 (including a real 4Kn NVMe mount),
+`make test-fs`, `test-ffs2`, `test-ffs2-rw`, `test-ffs2-snap`, `test-4kn`, `test-largefile`, `test-ext4`,
+`test-exfat` and `test-fat12-16` all EXIT 0.
+
 **Evidence:** `ffs2/README.md`, `ffs2/mkfs/src/*`, `ffs2/reader/src/*`, `ffs2/writer/src/*`,
 `ffs2/fsck/src/*`, `hostfs/src/main.rs`, `tools/mkffs2.py`, `Makefile` (`ffs2-tools`, `hostfs`, `fs`,
 `ffs2-inspect`), `tests/ffs2/{test_ffs2,test_write,test_repair}.py`.
