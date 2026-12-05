@@ -1,7 +1,7 @@
-# pamsubstack: a substack's result folds through its own control line.  The
-# inner `ferrum-auth` succeeds for the right password; with `[success=done
-# default=ignore]` the outer stack must finish rather than run pam_deny.
-auth     [success=done default=ignore] substack ferrum-auth
-auth     required   pam_deny.so
+# pamsubstack: `type substack service` runs a whole management group in place.
+# A success therefore lets the following permit decide success; a failure
+# inside the substack fails the outer group even though pam_permit follows.
+auth     substack   ferrum-auth
+auth     required   pam_permit.so
 
 account  required   pam_permit.so

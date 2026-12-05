@@ -363,16 +363,21 @@ def run(work: str, image: str, keep: bool) -> tuple[bool, str, bytes]:
         expect(out, b"PAMTEST-AUTH-OK", "substack success")
         print("  PASS jump/done/reset/substack", flush=True)
 
-        # pam_unix remember=N: a token in history is rejected.
+        # pam_unix remember=2: the previous *and* current token are rejected.
+        # ferrum -> A succeeds (history gains ferrum); A -> ferrum is rejected
+        # (ferrum is retained); A -> C succeeds.
         out = cmd("run /disk/bin/pamtest chauthtok pamhist ferrum ferrum Hist-Pass-77",
                   b"PAMTEST-RESULT", 1800)
         expect(out, b"PAMTEST-CHAUTHTOK-OK", "history first change")
         out = cmd("run /disk/bin/pamtest chauthtok pamhist ferrum Hist-Pass-77 ferrum",
                   b"PAMTEST-RESULT", 1800)
-        expect(out, b"PAMTEST-CHAUTHTOK-OK", "history change back")
-        out = cmd("run /disk/bin/pamtest chauthtok pamhist ferrum ferrum Hist-Pass-77",
-                  b"PAMTEST-RESULT", 1800)
         expect(out, b"PAMTEST-CHAUTHTOK rc=20", "history reuse rejected")
+        out = cmd("run /disk/bin/pamtest chauthtok pamhist ferrum Hist-Pass-77 Other-Pass-99",
+                  b"PAMTEST-RESULT", 1800)
+        expect(out, b"PAMTEST-CHAUTHTOK-OK", "fresh token accepted")
+        out = cmd("run /disk/bin/pamtest auth pamhist ferrum Other-Pass-99",
+                  b"PAMTEST-RESULT", 900)
+        expect(out, b"PAMTEST-AUTH-OK", "new history token works")
         print("  PASS pam_unix remember history", flush=True)
 
         # A live session is visible through logind while it is open.
