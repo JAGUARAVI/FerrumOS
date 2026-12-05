@@ -668,9 +668,14 @@ def stage_tree(include_hyprland: bool = True) -> tuple[dict[str, tuple[str, int]
         add("/bin/gnome-app", app, 0o755)
         add("/usr/share/applications/org.ferrum.GnomeApp.desktop",
             os.path.join(BUILD, "gnome-app.desktop"), 0o644)
-    # The shell's in-process automation module (test-only control surface).
-    js = os.path.join(ROOT, "tests/desktop/gnome_desktop.js")
-    add("/usr/share/ferrum-gnome/gnome-desktop.js", js, 0o644)
+    # The shell's test control extension (a normal GNOME Shell extension; it
+    # exports the shell's own window/overview/notification state and turns on
+    # the shell's development unsafe mode so org.gnome.Shell.Eval answers).
+    ext = os.path.join(ROOT, "system/gnome-extension")
+    add("/usr/share/gnome-shell/extensions/ferrum-gnome-test@ferrum.invalid/"
+        "extension.js", os.path.join(ext, "extension.js"), 0o644)
+    add("/usr/share/gnome-shell/extensions/ferrum-gnome-test@ferrum.invalid/"
+        "metadata.json", os.path.join(ext, "metadata.json"), 0o644)
     add("/bin/dbusd", os.path.join(DISKBIN, "dbusd"), 0o755)
     add("/bin/wayland-native", os.path.join(DISKBIN, "wayland-native"), 0o755)
     xwayland = X11_XWAYLAND if os.path.exists(X11_XWAYLAND) else "/usr/bin/Xwayland"

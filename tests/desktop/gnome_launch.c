@@ -117,6 +117,15 @@ static void set_generic_fallback(const char *key, const char *generic,
   set_env(key, value);
 }
 
+/* The packaged FerrumOS GNOME test extension.  It is a normal GNOME Shell
+ * extension installed at /disk/usr/share/gnome-shell/extensions; the session
+ * settings below enable it.  It exports org.ferrum.GnomeTest (the shell's own
+ * window/overview/notification state) and turns on the shell's development
+ * "unsafe mode", which is what lets org.gnome.Shell.Eval answer the gate. */
+static const char extension_dir[] =
+    "/disk/usr/share/gnome-shell/extensions/"
+    "ferrum-gnome-test@ferrum.invalid";
+
 /* GNOME's default idle delay is 300 s.  A TCG shell can take that long to
  * reach its first frame, at which point the screensaver/lock shield paints the
  * solid screensaver primary colour (#023c88) over the desktop.  The package
@@ -153,7 +162,11 @@ static void write_session_settings(void) {
       "num-workspaces=4\n"
       "\n"
       "[org/gnome/shell/keybindings]\n"
-      "toggle-application-view=['<Super>a']\n";
+      "toggle-application-view=['<Super>a']\n"
+      "\n"
+      "[org/gnome/shell]\n"
+      "enabled-extensions=['ferrum-gnome-test@ferrum.invalid']\n"
+      "disable-user-extensions=false\n";
   size_t off = 0;
   while (off < sizeof(text) - 1) {
     ssize_t n = write(fd, text + off, sizeof(text) - 1 - off);
@@ -161,34 +174,10 @@ static void write_session_settings(void) {
     off += (size_t)n;
   }
   close(fd);
-  printf("GNOME-LAUNCH-SETTINGS keyfile=%s bytes=%zu\n", path, off);
+  printf("GNOME-LAUNCH-SETTINGS keyfile=%s bytes=%zu extension=%s\n", path,
+         off, access(extension_dir, R_OK) == 0 ? "present" : "absent");
 }
 
-/* gnome-shell's hidden --automation-script hook imports a JS module into the
- * shell process after startup.  The packaged file turns on the shell's
- * development "unsafe mode" (the same state Looking Glass' debug flag sets,
- * which is what makes the documented org.gnome.Shell.Eval interface
- * reachable) and exports org.ferrum.GnomeTest, which reports the shell's own
- * window/overview/notification state.  It is loaded only when the installed
- * package carries it, so the session the DM starts is the packaged session
- * and the gate does not inject anything.  FERRUM_GNOME_AUTOMATION overrides
- * the path for development. */
-static const char *automation_script(void) {
-  const char *override = getenv("FERRUM_GNOME_AUTOMATION");
-  static const char packaged[] =
-      "/disk/usr/share/ferrum-gnome/gnome-desktop.js";
-  const char *path = (override && *override) ? override : packaged;
-  if (access(path, R_OK) != 0) return NULL;
-  return path;
-}
-
-/* GSettings stores the default background as an absolute
- * file:///usr/share/backgrounds/gnome/adwaita-{l,d}.jpg URI.  The initrd owns
- * /usr/share but not /usr/share/backgrounds, so the common case is one
- * directory symlink.  If a future initrd already creates the directory (or a
- * previous launcher left one), symlink the individual files instead of
- * skipping the whole directory; a skipped directory is indistinguishable
- * from a successful publish until GNOME falls back to its gradient. */
 static void publish_backgrounds(void) {
   const char *link = "/usr/share/backgrounds";
   const char *target = "/disk/usr/share/backgrounds";
@@ -553,12 +542,6 @@ static int run_nested_session(const char *display) {
   shell_argv[sn++] = (char *)"--wayland";
   shell_argv[sn++] = (char *)"--no-x11";
   shell_argv[sn++] = (char *)"--wayland-display=wayland-gnome";
-  const char *automation = automation_script();
-  if (automation) {
-    shell_argv[sn++] = (char *)"--automation-script";
-    shell_argv[sn++] = (char *)automation;
-    printf("GNOME-SESSION-AUTOMATION path=%s\n", automation);
-  }
   shell_argv[sn] = NULL;
   pid_t shell = spawn_child(shell_argv, NULL);
   if (shell < 0) { stop_child(wm); stop_child(xw); return 1; }

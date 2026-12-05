@@ -218,7 +218,8 @@ def packages_ready() -> bool:
     gnome_sources = [
         os.path.join(ROOT, "tests/desktop/gnome_launch.c"),
         os.path.join(ROOT, "tests/desktop/gnome_app.c"),
-        os.path.join(ROOT, "tests/desktop/gnome_desktop.js"),
+        os.path.join(ROOT, "system/gnome-extension/extension.js"),
+        os.path.join(ROOT, "system/gnome-extension/metadata.json"),
         os.path.join(ROOT, "tests/desktop/gnome_pkg.py"),
         os.path.join(ROOT, "tests/desktop/gnome_stage.py"),
         os.path.join(ROOT, "system/sessions/wayland-sessions/gnome.desktop"),
@@ -1076,7 +1077,7 @@ def main() -> int:
         # ------------------------------------------------------------------
         # Desktop-use phases (tests/desktop/gnome_use.py).  These are the
         # things a user does in the session, asserted against the shell's own
-        # state through the packaged automation module and QMP pixels.  The
+        # state through the packaged test extension and QMP pixels.  The
         # input proof above already established that real QMP input reaches
         # Mutter; these phases drive the desktop and check the result.
         # ------------------------------------------------------------------
@@ -1108,23 +1109,23 @@ def main() -> int:
                 raise
 
         # The gate needs the shell's real window list for every later phase;
-        # wait for the automation module to answer before starting.
-        out("== GNOME shell automation module")
+        # wait for the test extension to answer before starting.
+        out("== GNOME shell test extension")
         st = gnome_use.wait_shell_state(
             use, lambda s: "unsafe_mode" in s, timeout=180)
         if not st:
-            fail("the packaged session did not load the GNOME test automation "
-                 "module (org.ferrum.GnomeTest is silent)")
+            fail("the packaged session did not enable the GNOME test "
+                 "extension (org.ferrum.GnomeTest is silent)")
         if not st.get("unsafe_mode"):
-            fail("the automation module did not enable the shell's unsafe "
-                 "mode, so org.gnome.Shell.Eval is unavailable")
-        report["gnome_use"] = {"automation": {
+            fail("the test extension did not enable the shell's unsafe mode, "
+                 "so org.gnome.Shell.Eval is unavailable")
+        report["gnome_use"] = {"extension": {
             "unsafe_mode": True,
             "windows": st.get("n_windows"),
             "workspaces": st.get("n_workspaces"),
             "apps": len(st.get("apps", [])),
         }}
-        out(f"  PASS automation module: unsafe_mode=1 "
+        out(f"  PASS test extension: unsafe_mode=1 "
             f"windows={st.get('n_windows')} "
             f"workspaces={st.get('n_workspaces')} "
             f"apps={len(st.get('apps', []))}")
