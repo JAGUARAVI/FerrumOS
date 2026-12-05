@@ -243,10 +243,9 @@ def run_one(mode: str, work: str, keep: bool) -> tuple[bool, str, bytes]:
         print(f"  {tag}: PASS pam_faillock unlock_time reset", flush=True)
 
         # ---- pam_unix remember=N history -------------------------------
-        # A separate service with remember=2 so the test does not disturb the
-        # shared gdm-password loop.  Change to a fresh token, back to `ferrum`
-        # (allowed while the old one is only current), then to the fresh token
-        # again (must be rejected: it is in history).
+        # A separate service with remember=2.  Change to a fresh token, then
+        # straight back to `ferrum` (must be rejected: it is the retained
+        # history entry), then to a second fresh token that is accepted.
         out = cmd(s, "run /disk/bin/pamtest chauthtok pamhist ferrum ferrum Hist-Pass-77",
                   b"PAMTEST-RESULT", 1800)
         transcript += out
