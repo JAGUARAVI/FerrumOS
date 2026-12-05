@@ -535,6 +535,34 @@ longer being forced off by the probe's 16 KiB write pattern.  These are
 **test-bench numbers on TCG with slirp**, not hardware line-rate or Linux
 comparison claims.
 
+### Gate results on this milestone (2026-12-05, BIOS+UEFI, TCG)
+
+Every gate below was run from this worktree with `QEMU_SLOTS=1` and a fresh
+disk copy per run.  Exit codes are the shell's; the log is named.
+
+| Gate | Result |
+|---|---|
+| `make test-net` | exit 0 |
+| `make test-net-msix` | exit 0 (BIOS+UEFI) |
+| `make test-net-vlan` | exit 0 (BIOS+UEFI) |
+| `make test-ipv6` | exit 0 (updated V6ONLY/mapped assertions) |
+| `make test-ipv4-frag` | exit 0 |
+| `make test-net-sockets` | exit 0 |
+| `make test-tcp-server` | exit 0 (SO_REUSEPORT second bind) |
+| `make test-tcp-m4` | exit 0 after raising the post-2MSL serial bound |
+| `make test-net-e1000e` | exit 0 |
+| `make test-ping` | exit 0 after raising the per-command serial bound |
+| `make test-settings` | exit 0 |
+| `make test-wifi` | exit 0 (parser/firmware only; no hardware) |
+| `make test-net-maturity` | exit 0 |
+| `make test-dhcp6` | exit 0 |
+
+Two gates needed a larger harness timeout, not a kernel change: on a loaded
+TCG host the 22-line `net` transcript and the post-`sleep 65` `sockstat`
+transcript can take longer than 60-90 s to drain even though the guest has
+finished.  The baseline tree fails identically at the old timeout and passes
+at the new one, so it is harness pacing.
+
 ### Zero-copy status
 
 The TX path no longer copies TCP payload twice: `tcp_emit` checksums and

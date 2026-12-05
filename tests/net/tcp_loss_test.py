@@ -400,7 +400,7 @@ def run_icmp_error_peer(disk: str, workdir: str):
         state["probe_sport"] = sp
         # The probe exits after its bounded wait; only then is it safe to run
         # another shell command on the same serial line.
-        res = strip(ser.wait(rb"UDPerr-RESULT[^\r\n]*", 300))
+        res = strip(ser.wait(rb"UDPerr-RESULT[^\r\n]*", 600))
         try:
             ser.wait(PROMPT, 120)
         except TimeoutError:
