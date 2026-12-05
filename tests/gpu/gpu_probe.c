@@ -715,8 +715,8 @@ static void render_node_tests(void)
     ver.date_len = sizeof(date);
     ver.desc = desc;
     ver.desc_len = sizeof(desc);
-    if (ioctl(fd, DRM_IOCTL_VERSION, &ver) != 0 || strcmp(name, "ferrum") ||
-        strstr(desc, "render") == NULL) {
+    if (ioctl(fd, DRM_IOCTL_VERSION, &ver) != 0 || strcmp(name, "virtio_gpu") ||
+        strstr(desc, "virtio-gpu") == NULL) {
         fail("render DRM_VERSION", errno ? errno : EINVAL);
         close(fd);
         return;
@@ -757,14 +757,29 @@ static void render_node_tests(void)
     expect_errno("render KMS GETCONNECTOR", ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR,
                                                   &conn), EACCES);
     expect_errno("render unknown ioctl", ioctl(fd, 0xdeadbeef, NULL), ENOTTY);
+    /* Linux marks dumb-buffer create/map/destroy DRM_RENDER_ALLOW: they are
+     * GEM allocations with a CPU map and GBM's kms_swrast backend needs them
+     * on the render node.  The mode/plane/master family above stays EACCES. */
     struct drm_mode_create_dumb dumb;
     memset(&dumb, 0, sizeof(dumb));
     dumb.width = 16;
     dumb.height = 16;
     dumb.bpp = 32;
-    expect_errno("render CREATE_DUMB", ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB,
-                                             &dumb), EACCES);
-    printf("GPU-RENDER-REJECT-OK kms=EACCES dumb=EACCES unknown=ENOTTY\n");
+    if (ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &dumb) != 0 || dumb.handle == 0 ||
+        dumb.pitch < 64 || dumb.size < 1024) {
+        fail("render CREATE_DUMB", errno ? errno : EINVAL);
+        close(fd);
+        return;
+    }
+    struct drm_mode_destroy_dumb dd;
+    memset(&dd, 0, sizeof(dd));
+    dd.handle = dumb.handle;
+    if (ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dd) != 0) {
+        fail("render DESTROY_DUMB", errno);
+        close(fd);
+        return;
+    }
+    printf("GPU-RENDER-REJECT-OK kms=EACCES dumb=allowed unknown=ENOTTY\n");
 
     /* Standard GEM_CLOSE lifetime, independent of the private destroy. */
     struct ferrum_gem_create a;
@@ -1290,7 +1305,7 @@ int main(int argc, char **argv)
     ver.date_len = sizeof(date);
     ver.desc = desc;
     ver.desc_len = sizeof(desc);
-    if (ioctl(fd, DRM_IOCTL_VERSION, &ver) != 0 || strcmp(name, "ferrum")) {
+    if (ioctl(fd, DRM_IOCTL_VERSION, &ver) != 0 || strcmp(name, "virtio_gpu")) {
         fail("DRM_VERSION", errno);
         return 1;
     }
