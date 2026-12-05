@@ -503,7 +503,22 @@ int main(void)
     /* Main loop: Wayland events plus PTY output polled together. */
     t.configured = 1;
     int rounds = 0;
+    int reconfigure_at = 25;
+    int reconfigure_count = 0;
     while (t.configured && rounds++ < 20000) {
+        /* Hyprland can create the Window and predict its size before the
+         * monitor/workspace arrangement is finished, and then not send the
+         * first xdg_surface.configure.  An initial commit is normally enough
+         * to be configured; re-commit while the surface is still unmapped so
+         * a lost/not-yet-processed initial commit is retried instead of
+         * leaving a permanent unmapped toplevel. */
+        if (!t.mapped && reconfigure_count < 20 && rounds >= reconfigure_at) {
+            reconfigure_count++;
+            reconfigure_at = rounds + 25;
+            logline("DE-TERM-RECONFIGURE attempt=%d round=%d",
+                    reconfigure_count, rounds);
+            wl_surface_commit(t.surface);
+        }
         struct pollfd fds[2] = {
             { .fd = wl_display_get_fd(t.display), .events = POLLIN },
             { .fd = t.master_fd, .events = POLLIN },
