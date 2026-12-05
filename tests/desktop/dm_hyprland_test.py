@@ -824,7 +824,15 @@ def main() -> int:
         m = re.search(rb"HYPRPROBE-ACTIVEWS id=(\d+)", r)
         ws_initial = int(m.group(1)) if m else -1
         out(f"  PASS Hyprland IPC activeworkspace id={ws_initial}")
+        # foot constructs its window asynchronously (font config, PTY, first
+        # frame); under TCG it can take a minute after the helper's pid
+        # marker.  Wait for it to appear instead of sampling once.
         r = probe(s, "clients")
+        for _ in range(24):
+            if b"class=foot" in r or b"class=foot " in r:
+                break
+            time.sleep(5.0)
+            r = probe(s, "clients")
         if b"HYPRPROBE-OK command=clients" not in r:
             fail("Hyprland IPC clients query failed:\n"
                  + r.decode(errors="replace")[-6000:])
@@ -840,8 +848,12 @@ def main() -> int:
         # are the two classes the earlier gate only had as a claim.
         classes_joined = b" ".join(client_classes).lower()
         if b"foot" not in classes_joined:
+            # foot writes its own log; the serial console drops or interleaves
+            # it, so read the captured file for the teardown reason.
+            footlog = cmd(s, "run /bin/cat /tmp/foot.log", 120)
             fail("Hyprland does not list the terminal client (foot):\n"
-                 + r.decode(errors="replace")[-6000:])
+                 + r.decode(errors="replace")[-4000:] + "\nfoot log:\n"
+                 + footlog.decode(errors="replace")[-4000:])
         if b"de-layer-bar" not in classes_joined:
             fail("Hyprland does not list the layer-shell bar:\n"
                  + r.decode(errors="replace")[-4000:])

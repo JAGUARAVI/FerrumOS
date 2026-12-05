@@ -19,6 +19,7 @@
 #define _GNU_SOURCE 1
 #include <errno.h>
 #include <stdlib.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -35,10 +36,26 @@
 #define CLIENT "/disk/bin/de-session-client"
 #define TERM_SHELL "/disk/bin/sh"
 
+/* Capture a client's stderr to a file: foot's own log is the only place its
+ * teardown reason appears, and the serial console is too contended to keep
+ * it reliably. */
+static void redirect_stderr(const char *path)
+{
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) {
+        dup2(fd, STDERR_FILENO);
+        close(fd);
+    }
+}
+
 static pid_t spawn(char *const argv[], const char *what, const char *shell)
 {
     pid_t pid = fork();
     if (pid == 0) {
+        if (strcmp(what, "TERMINAL") == 0)
+            redirect_stderr("/tmp/foot.log");
+        else if (strcmp(what, "TERMINAL2") == 0)
+            redirect_stderr("/tmp/foot2.log");
         /* A terminal runs $SHELL.  The display manager sets SHELL from the
          * account database, which is /bin/sh -- the *native* FerrumOS shell
          * and not executable through the Linux ABI.  A Linux-ABI terminal
