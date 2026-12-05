@@ -302,6 +302,11 @@ def package_hyprland(out: str, stage_root: str) -> str:
     else:
         raise SystemExit("hypr-session missing: " + helper +
                          " (run the Hyprland gate build step)")
+    # XCursor theme.  weston-terminal and foot load a cursor theme at
+    # startup; without one they log "could not load cursor" and never create
+    # their surface.  Ship the minimal 208 KiB subset.
+    copy_into(stage, os.path.join(ROOT, "system/hyprland/cursors"),
+              "share/icons")
     # A UTF-8 locale is part of the session contract: foot calls
     # setlocale(LC_ALL, "") and refuses a non-UTF-8 locale, and the base image
     # ships no locale archive.  C.utf8 is 12 small files (408 KiB).

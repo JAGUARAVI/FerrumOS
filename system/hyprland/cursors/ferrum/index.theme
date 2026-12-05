@@ -1,0 +1,4 @@
+[Icon Theme]
+Name=Ferrum cursors
+Comment=Minimal XCursor theme for the FerrumOS session clients
+Inherits=Adwaita

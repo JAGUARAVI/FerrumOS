@@ -670,6 +670,10 @@ fn base_env(session: &Desktop) -> Vec<String> {
     // (the guest's /usr is the read-only initrd).  glibc looks in
     // /usr/lib/locale unless LOCPATH says otherwise.
     push_env(&mut env, "LOCPATH", "/disk/lib/locale");
+    // The terminal/bar clients load an XCursor theme at startup; the base
+    // image ships none, so the session package installs a minimal one.
+    push_env(&mut env, "XCURSOR_PATH", "/disk/share/icons");
+    push_env(&mut env, "XCURSOR_THEME", "ferrum");
     push_env(&mut env, "LD_LIBRARY_PATH", "/disk/lib:/lib:/disk/lib64:/lib64");
     push_env(&mut env, "XKB_CONFIG_ROOT", "/disk/share/X11/xkb");
     push_env(&mut env, "XKB_CONFIG_EXTRA_PATH", "/disk/share/X11/xkb");

@@ -193,6 +193,8 @@ def packages_ready() -> bool:
     if not any(rel.startswith("lib/locale/C.utf8/")
                for rel in files):
         return False
+    if "share/icons/ferrum/cursors/default" not in files:
+        return False
     for src, rel in stale:
         try:
             with open(src, "rb") as f:
