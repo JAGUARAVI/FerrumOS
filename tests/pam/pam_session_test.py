@@ -411,9 +411,14 @@ def dm_phase(s, tag: str, transcript: bytearray) -> None:
     # typing again, then use the published field rectangles instead of
     # assuming which field kept focus.
     restart = len(s.serial.all)
-    u = greeter_rect(s, b"USERNAME", 300, restart)
-    p = greeter_rect(s, b"PASSWORD", 60, restart)
-    time.sleep(1.0)
+    # The greeter is respawned after a failed attempt.  Wait for the fresh
+    # process to announce GREETER-READY and take keyboard focus before typing;
+    # the field rectangles are stable across the restart.
+    expect(s, b"GREETER-READY", restart, 600)
+    expect(s, b"WAYLAND-INPUT keyboard-focus", restart, 300)
+    u = greeter_rect(s, b"USERNAME", 300)
+    p = greeter_rect(s, b"PASSWORD", 60)
+    time.sleep(1.5)
 
     start = len(s.serial.all)
     click(s, u[0] + u[2] // 2, u[1] + u[3] // 2)
