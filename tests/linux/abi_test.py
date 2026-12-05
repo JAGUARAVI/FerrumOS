@@ -96,6 +96,13 @@ class Qemu:
         raise RuntimeError(f"QEMU serial socket did not appear: {tail}")
 
     def read_until(self, pattern, timeout=30.0):
+        # Host contention is the norm on a shared TCG builder: the whole guest
+        # runs maybe 10-30x slower than an idle machine, and a 30 s window
+        # expires while a Linux program is still faulting in its first pages.
+        # Stretch every in-guest command window by the same factor the boot
+        # window already honours; an idle host never waits for the ceiling
+        # because the helper returns as soon as the pattern matches.
+        timeout *= float(os.environ.get("FERRUM_IN_GUEST_TIMEOUT_SCALE", "1"))
         buf = self.buf
         self.buf = b""
         end = time.time() + timeout
@@ -1198,8 +1205,10 @@ def main() -> int:
                 failures.append("fs txn probe did not exit 0")
 
             # A batch left open at process exit must be published by the
-            # kernel, and the mount must accept a new one afterwards.
-            q.send("TXN_EXIT_OPEN=1 linux /disk/bin/fstxnprobe")
+            # kernel, and the mount must accept a new one afterwards.  The
+            # kernel shell has no `VAR=value cmd` prefix, so pass the mode as
+            # the probe's own argv switch.
+            q.send("linux /disk/bin/fstxnprobe --exit-open")
             out_open = q.read_until(rb"ferrum:/# ", 300)
             transcript.append(out_open)
             if b"TXN-EXIT-OPEN" not in out_open:
