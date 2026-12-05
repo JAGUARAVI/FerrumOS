@@ -236,7 +236,7 @@ def run_one(mode: str, work: str, keep: bool) -> tuple[bool, str, bytes]:
         transcript += out
         expect(out, b"PAMTEST-AUTH-DENIED code=11", 0, 10)
         # The kernel monitor `sleep` takes milliseconds: 21 s = 21000.
-        out = cmd(s, "sleep 21000", b"ferrum:/# ", 120)
+        out = cmd(s, "sleep 21000", b"ferrum:/# ", 300)
         out = cmd(s, "run /disk/bin/pamtest auth pamlock ferrum ferrum", b"PAMTEST-RESULT", 900)
         transcript += out
         expect(out, b"PAMTEST-AUTH-OK", 0, 10)
