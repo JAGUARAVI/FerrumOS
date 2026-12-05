@@ -1721,16 +1721,13 @@ is required to reach logind (`GDM-LOCK-NONE` when no session is live, as in
 the SDDM lane), and the Power tool powers off through logind.  It applies the
 same payload-identity and kernel-autostart checks against `ferrum-gdm`.
 
-The first green SDDM run is recorded in `build/sddm-full-run.log` with
-captures [the Breeze-shaped SDDM greeter](screenshot-sddm-greeter.png) and
-[the greeter after two-account logout](screenshot-sddm-return.png), and
-`build/sddm-full-evidence.json` with `result: PASS`; the GDM lane's captures
-are [the GDM-shaped greeter](screenshot-gdm-greeter.png) and
-`build/gdm-return.png`.  The builds were committed before each long gate, and
-both gates finish with a host FFS2 check of the extracted partition.  Those
-captures and runs predate the boot-flag and payload-identity checks above, so
-the current gates are strictly stronger; the recorded PASS lines remain the
-description of the login/logout/power path they exercise.  Both gates are
+The final SDDM and GDM runs are recorded in `build/sddm-full-run.log` (19
+`PASS` lines, `EXIT=0`) and `build/gdm-run.log` (9 `PASS` lines,
+`EXIT=0`), with captures [the Breeze-shaped SDDM greeter](screenshot-sddm-greeter.png),
+[the greeter after two-account logout](screenshot-sddm-return.png) and
+[the GDM-shaped greeter](screenshot-gdm-greeter.png).  Those runs include the
+payload-identity and kernel-autostart checks above, plus the GDM Lock control;
+they finish with a host FFS2 check of the extracted partition.  Both gates are
 opt-in while the tree is being merged; they do not replace `make test-dm`,
 `make test-dm-sddm`, `make test-dm-sway` or `make test-dm-gnome`, and none of
 those were weakened.
