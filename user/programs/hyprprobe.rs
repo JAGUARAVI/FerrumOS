@@ -265,15 +265,50 @@ fn plain_field<'a>(line: &'a [u8], key: &str) -> Option<&'a [u8]> {
 }
 
 fn flush_object(per: &str, keys: &[&str], fields: &[Option<&[u8]>; 8]) {
-    emit(per);
+    let mut line = [0u8; 512];
+    let mut n = 0usize;
+    let mut put = |s: &[u8]| {
+        let m = s.len().min(line.len() - n);
+        line[n..n + m].copy_from_slice(&s[..m]);
+        n += m;
+    };
+    put(b"HYPRPROBE-");
+    put(per.as_bytes());
     for (j, k) in keys.iter().enumerate().take(fields.len()) {
-        kv(k, fields[j]);
+        put(b" ");
+        put(k.as_bytes());
+        put(b"=");
+        put(fields[j].unwrap_or(b"-"));
     }
-    print_byte(b'\n');
+    put(b"\n");
+    write_all(1, &line[..n]);
+    report_line(&line[..n]);
 }
 
 fn print_byte(b: u8) {
     write_all(1, &[b]);
+}
+
+/// Mirror of the report for the gate.  The serial console is shared by the
+/// compositor, the clients and this probe, so a line can be interleaved with
+/// another process's output; the gate reads this file instead of scraping
+/// the console.  Best-effort: a missing file must not fail the command.
+static mut REPORT_FD: isize = -1;
+
+fn report_open() {
+    // /tmp is the writable memfs on the shipped image.
+    let fd = open(b"/tmp/hyprprobe.report", O_WRONLY | O_CREAT | O_TRUNC);
+    unsafe {
+        REPORT_FD = fd;
+    }
+}
+
+fn report_line(bytes: &[u8]) {
+    unsafe {
+        if REPORT_FD >= 0 {
+            write_all(REPORT_FD as usize, bytes);
+        }
+    }
 }
 
 fn dispatch(runtime: &str, msg: &str, out: &mut [u8]) -> Result<(), &'static str> {
@@ -294,6 +329,7 @@ fn dispatch(runtime: &str, msg: &str, out: &mut [u8]) -> Result<(), &'static str
 
 fn run(runtime: &str, argv: *const *const u8, argc: usize, first: usize) -> i32 {
     let mut buf = [0u8; 64 * 1024];
+    report_open();
     let Some(cmd) = (unsafe { argv_get(argc, argv, first) }) else {
         write_all(1, b"HYPRPROBE-FAIL reason=usage\n");
         return 2;
@@ -303,13 +339,13 @@ fn run(runtime: &str, argv: *const *const u8, argc: usize, first: usize) -> i32 
                                      &["Monitor", "width", "height", "scale"], &mut buf),
         b"clients" => plain_objects(runtime, "clients", "CLIENT",
                                     &["Window", "mapped", "at", "size", "workspace",
-                                      "floating", "class", "title", "focusHistoryID"], &mut buf),
+                                      "class", "floating", "title", "focusHistoryID"], &mut buf),
         b"workspaces" => plain_objects(runtime, "workspaces", "WORKSPACE",
                                        &["id", "windows", "lastwindow"], &mut buf),
         b"activeworkspace" => plain_objects(runtime, "activeworkspace", "ACTIVEWS",
                                             &["id", "windows", "lastwindow"], &mut buf),
         b"activewindow" => plain_objects(runtime, "activewindow", "ACTIVEWINDOW",
-                                         &["Window", "class", "title", "floating", "mapped"], &mut buf),
+                                         &["class", "floating", "title", "mapped"], &mut buf),
         b"layers" => {
             // Plain layers reply, one line per surface:
             //   "\t\tLayer <addr>: xywh: x y w h, namespace: <ns>"
@@ -373,18 +409,32 @@ fn run(runtime: &str, argv: *const *const u8, argc: usize, first: usize) -> i32 
             return 2;
         }
     };
+    // Build the terminal line once and mirror it, for the same reason as
+    // flush_object.
+    let mut line = [0u8; 256];
+    let mut n = 0usize;
+    let mut put = |b: &[u8]| {
+        let m = b.len().min(line.len() - n);
+        line[n..n + m].copy_from_slice(&b[..m]);
+        n += m;
+    };
     match result {
         Ok(()) => {
-            emit("OK");
-            kv("command", Some(cmd));
-            print_byte(b'\n');
+            put(b"HYPRPROBE-OK command=");
+            put(cmd);
+            put(b"\n");
+            write_all(1, &line[..n]);
+            report_line(&line[..n]);
             0
         }
         Err(e) => {
-            emit("FAIL");
-            kv("command", Some(cmd));
-            kv("reason", Some(e.as_bytes()));
-            print_byte(b'\n');
+            put(b"HYPRPROBE-FAIL command=");
+            put(cmd);
+            put(b" reason=");
+            put(e.as_bytes());
+            put(b"\n");
+            write_all(1, &line[..n]);
+            report_line(&line[..n]);
             1
         }
     }

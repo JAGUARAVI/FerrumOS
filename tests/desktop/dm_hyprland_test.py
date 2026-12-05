@@ -303,6 +303,18 @@ def cmd(s, line: str, timeout: float = 300) -> bytes:
     return wait_prompt(s, timeout)
 
 
+def probe(s, command: str, timeout: float = 180) -> bytes:
+    """Run hyprprobe and return its mirrored report.
+
+    The serial console is shared by the nested compositor, the bar and the GTK
+    client, so a probe line can be interleaved with another writer's output
+    (observed as "HYPRPROBE-CLIENT Window=-DE-BAR-CLOCK text=...").  hyprprobe
+    mirrors its report to /tmp/hyprprobe.report; read that instead.
+    """
+    cmd(s, f"run /disk/bin/hyprprobe {command}", timeout)
+    return cmd(s, "run /bin/cat /tmp/hyprprobe.report", timeout)
+
+
 def expect(s, marker: bytes, start: int = 0, timeout: float = 600) -> bytes:
     end = time.time() + timeout
     while time.time() < end:
@@ -801,19 +813,19 @@ def main() -> int:
         # native-ABI client installed by the package; it reports Hyprland's
         # state, which hyprctl could not reach before the runtime-dir fix.
         ipc_start = len(s.serial.all)
-        r = cmd(s, "run /disk/bin/hyprprobe activeworkspace", 180)
+        r = probe(s, "activeworkspace")
         if b"HYPRPROBE-FAIL" in r or b"HYPRPROBE-OK command=activeworkspace" not in r:
             fail("Hyprland IPC did not answer (the session is not scriptable):\n"
                  + r.decode(errors="replace")[-6000:])
         m = re.search(rb"HYPRPROBE-ACTIVEWS id=(\d+)", r)
         ws_initial = int(m.group(1)) if m else -1
         out(f"  PASS Hyprland IPC activeworkspace id={ws_initial}")
-        r = cmd(s, "run /disk/bin/hyprprobe clients", 180)
+        r = probe(s, "clients")
         if b"HYPRPROBE-OK command=clients" not in r:
             fail("Hyprland IPC clients query failed:\n"
                  + r.decode(errors="replace")[-6000:])
-        client_classes = re.findall(rb"HYPRPROBE-CLIENT class=(\S*)", r)
-        titles = re.findall(rb"HYPRPROBE-CLIENT[^\n]*title=([^\n]*)", r)
+        client_classes = re.findall(rb"HYPRPROBE-CLIENT[^\n]*? class=(\S+)", r)
+        titles = re.findall(rb"HYPRPROBE-CLIENT[^\n]*? title=([^\n]*)", r)
         if not client_classes:
             fail("Hyprland reports no mapped clients:\n"
                  + r.decode(errors="replace")[-6000:])
@@ -833,7 +845,7 @@ def main() -> int:
             fail("Hyprland does not list the GTK session shell:\n"
                  + r.decode(errors="replace")[-4000:])
         out("  PASS Hyprland lists terminal, bar and GTK shell as clients")
-        layers = cmd(s, "run /disk/bin/hyprprobe layers", 180)
+        layers = probe(s, "layers")
         if b"HYPRPROBE-LAYER namespace=de-layer-bar" not in layers:
             fail("Hyprland's layer list has no de-layer-bar surface:\n"
                  + layers.decode(errors="replace")[-6000:])
@@ -849,7 +861,7 @@ def main() -> int:
         key(s, "meta_l", 0.05)
         key(s, "2", 0.15)
         time.sleep(2.0)
-        r = cmd(s, "run /disk/bin/hyprprobe activeworkspace", 180)
+        r = probe(s, "activeworkspace")
         m = re.search(rb"HYPRPROBE-ACTIVEWS id=(\d+)", r)
         if not m or int(m.group(1)) != 2:
             fail("Super+2 did not switch to workspace 2: "
@@ -858,7 +870,7 @@ def main() -> int:
         key(s, "meta_l", 0.05)
         key(s, "1", 0.15)
         time.sleep(2.0)
-        r = cmd(s, "run /disk/bin/hyprprobe activeworkspace", 180)
+        r = probe(s, "activeworkspace")
         m = re.search(rb"HYPRPROBE-ACTIVEWS id=(\d+)", r)
         if not m or int(m.group(1)) != 1:
             fail("Super+1 did not switch back to workspace 1: "
@@ -871,32 +883,33 @@ def main() -> int:
         def tiled_order(blob: bytes) -> list:
             order = []
             for line in blob.splitlines():
-                if b"HYPRPROBE-CLIENT class=" not in line:
+                if b"HYPRPROBE-CLIENT" not in line:
                     continue
-                if b"floating=true" in line:
+                mf = re.search(rb"floating=(\S+)", line)
+                if not mf or mf.group(1) != b"0":
                     continue
-                m2 = re.search(rb"class=(\S*)", line)
+                m2 = re.search(rb"class=(\S+)", line)
                 if m2:
                     order.append(m2.group(1))
             return order
 
-        before = cmd(s, "run /disk/bin/hyprprobe clients", 180)
+        before = probe(s, "clients")
         before_order = tiled_order(before)
         if len(before_order) < 2:
             fail("master/stack layout needs two tiled clients, got "
                  f"{before_order}")
-        aw_before = cmd(s, "run /disk/bin/hyprprobe activewindow", 180)
-        m = re.search(rb"HYPRPROBE-ACTIVEWINDOW[^\n]*class=(\S*)", aw_before)
+        aw_before = probe(s, "activewindow")
+        m = re.search(rb"HYPRPROBE-ACTIVEWINDOW[^\n]*class=(\S+)", aw_before)
         if not m:
             fail("Hyprland IPC reports no active window before the layout key")
         focused_before = m.group(1)
         key(s, "meta_l", 0.05)
         key(s, "j", 0.2)
         time.sleep(2.0)
-        after = cmd(s, "run /disk/bin/hyprprobe clients", 180)
+        after = probe(s, "clients")
         after_order = tiled_order(after)
-        aw_after = cmd(s, "run /disk/bin/hyprprobe activewindow", 180)
-        m = re.search(rb"HYPRPROBE-ACTIVEWINDOW[^\n]*class=(\S*)", aw_after)
+        aw_after = probe(s, "activewindow")
+        m = re.search(rb"HYPRPROBE-ACTIVEWINDOW[^\n]*class=(\S+)", aw_after)
         if not m:
             fail("Hyprland IPC reports no active window after the layout key")
         focused_after = m.group(1)
@@ -950,8 +963,8 @@ def main() -> int:
         # proof uses a tiled terminal: focus it, press Super+Q (killactive)
         # and require foot to disappear from Hyprland's own client list.
         out("== close a client through Hyprland (Super+Q / killactive)")
-        before_close = cmd(s, "run /disk/bin/hyprprobe clients", 180)
-        n_before = len(re.findall(rb"HYPRPROBE-CLIENT class=", before_close))
+        before_close = probe(s, "clients")
+        n_before = len(re.findall(rb"HYPRPROBE-CLIENT ", before_close))
         # Focus a tiled terminal by clicking in the right half of the nested
         # output (the floating GTK shell occupies the left margin).
         click(s, width * 3 // 4, height // 2, width, height)
@@ -963,8 +976,8 @@ def main() -> int:
         r = b""
         end = time.time() + 120
         while time.time() < end:
-            r = cmd(s, "run /disk/bin/hyprprobe clients", 180)
-            n_after = len(re.findall(rb"HYPRPROBE-CLIENT class=", r))
+            r = probe(s, "clients")
+            n_after = len(re.findall(rb"HYPRPROBE-CLIENT ", r))
             if n_after < n_before:
                 closed = True
                 break
