@@ -176,7 +176,13 @@ def build_images() -> list[str]:
         raise Fail("install order must start with ferrum-toolchain-base-01")
 
     # Empty target volume (2 GiB; compiler payload plus COW headroom).
+    # A previous interrupted install leaves an image whose superblock ring is
+    # mid-commit from the guest's point of view; start from zero bytes rather
+    # than trying to reinterpret it.
     raw = TARGET + ".raw"
+    for p in (raw, TARGET):
+        if os.path.exists(p):
+            os.unlink(p)
     mkraw(raw, 2048)
     if not os.path.exists(PKG_ELF):
         raise Fail(f"missing {PKG_ELF}; run make kernel")
