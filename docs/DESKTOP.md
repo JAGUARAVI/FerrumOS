@@ -1629,6 +1629,15 @@ scoped runtime contract: `DM-SESSION-ENV ... runtime=/run/user/1000`,
 `SESSION-START id=hyprland ... display=/run/hypr/wayland-1`, with the
 session bus left at `/tmp/ferrum-dm-session/run-<pid>/bus`.
 
+A third 2026-12-05 run (exit 0) exercised the gate's infrastructure
+recovery: on a host running several TCG guests, the display-manager boot
+stopped accumulating QEMU CPU time and the gate reported
+`display manager: QEMU made no CPU progress for 150 s; treating the boot as
+wedged`, restarted the guest, and then passed every session assertion from
+`PASS display-manager boot shell is responsive` onward.  That retry is not a
+relaxed assertion: each attempt must still reach a responsive shell and the
+full marker chain.
+
 The `make` run also exercises the prerequisite graph: `hyprland-stage`
 reuses the prefix only when the recorded port-patch hash matches, and the
 gate rebuilds the `.fpkg` closure when the client/config payload changes.
