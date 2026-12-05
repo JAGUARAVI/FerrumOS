@@ -463,11 +463,12 @@ def main(argv: list[str]) -> int:
     try:
         pkgs = package_order()
         if a.packages:
+            # Exactly the named packages.  Do not prepend base: on a reused
+            # target it is already installed and pkg correctly refuses a
+            # second fresh install.
             want = [x for x in a.packages.split(",") if x]
-            base = [n for n in pkgs if n.startswith("ferrum-toolchain-base-01")]
-            pkgs = base + [n for n in pkgs
-                           if any(n.startswith(w + "-1.0.0") for w in want)
-                           and n not in base]
+            pkgs = [n for n in pkgs
+                    if any(n.startswith(w + "-1.0.0") for w in want)]
         if not a.reuse_target:
             build_images(pkgs)
         run_gate(pkgs, a.mem, a.timeout, work, a.start, a.end,
