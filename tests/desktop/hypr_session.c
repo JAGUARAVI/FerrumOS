@@ -83,7 +83,7 @@ int main(void)
         (char *)"-w", (char *)"600x360",
         (char *)"-H",
         (char *)"-d", (char *)"info",
-        (char *)"/disk/bin/sh", (char *)"-c", (char *)"sleep 3600; true",
+        (char *)"/disk/bin/sh", (char *)"-c", (char *)"while :; do :; done",
         NULL,
     };
     pid_t term1_pid = spawn(term1, "TERMINAL", TERM_SHELL);
@@ -94,7 +94,7 @@ int main(void)
         (char *)"-w", (char *)"600x360",
         (char *)"-H",
         (char *)"-d", (char *)"info",
-        (char *)"/disk/bin/sh", (char *)"-c", (char *)"sleep 3600; true",
+        (char *)"/disk/bin/sh", (char *)"-c", (char *)"while :; do :; done",
         NULL,
     };
     pid_t term2_pid = spawn(term2, "TERMINAL2", TERM_SHELL);
@@ -112,27 +112,31 @@ int main(void)
         fflush(stdout);
     }
 
-    /* Give the freshly started clients a moment, then report which are still
-     * alive: a terminal that exits immediately is a session defect the gate
-     * must see, not something to hide.  This is bounded and does not gate the
-     * session. */
+    /* Supervise the terminals.  A client that exits mid-session is a real
+     * defect; report its wait status so the gate transcript carries the
+     * reason instead of only a missing window.  The supervisor is a child so
+     * this helper can still replace itself with the session client. */
     {
-        struct timespec ts = { .tv_sec = 3, .tv_nsec = 0 };
-        nanosleep(&ts, NULL);
-        for (int i = 0; i < 2; i++) {
-            pid_t p = i == 0 ? term1_pid : term2_pid;
-            if (p <= 0)
-                continue;
-            int status = 0;
-            pid_t r = waitpid(p, &status, WNOHANG);
-            if (r == p)
-                printf("HYPR-SESSION-EXITED what=TERMINAL%d status=%d\n",
-                       i + 1, WIFEXITED(status) ? WEXITSTATUS(status) : -1);
-            else
-                printf("HYPR-SESSION-ALIVE what=TERMINAL%d pid=%d\n",
-                       i + 1, (int)p);
+        pid_t sup = fork();
+        if (sup == 0) {
+            for (int i = 0; i < 2; i++) {
+                pid_t p = i == 0 ? term1_pid : term2_pid;
+                if (p <= 0)
+                    continue;
+                int status = 0;
+                pid_t r = waitpid(p, &status, 0);
+                if (r == p) {
+                    printf("HYPR-SESSION-EXITED what=TERMINAL%d status=%d "
+                           "signaled=%d signal=%d\n",
+                           i + 1,
+                           WIFEXITED(status) ? WEXITSTATUS(status) : -1,
+                           WIFSIGNALED(status) ? 1 : 0,
+                           WIFSIGNALED(status) ? WTERMSIG(status) : 0);
+                    fflush(stdout);
+                }
+            }
+            _exit(0);
         }
-        fflush(stdout);
     }
 
     /* The session client is the process the launcher reaps and the DM logs
