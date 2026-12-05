@@ -341,7 +341,13 @@ def run_gate(pkgs: list[str], mem: int, timeout: float, work: str) -> None:
         for i, name in enumerate(pkgs, 1):
             print(f">>> install {i}/{len(pkgs)}: {name}", flush=True)
             t0 = time.monotonic()
-            shell(f"run /disk/bin/pkg install /mnt/{name}", max(timeout, 1800))
+            # One package is a single guest command.  A 49-130 MiB payload is
+            # thousands of FFS2 COW writes; under heavy TCG host load the
+            # per-command serial wait must not expire while the guest is still
+            # working (that is a harness timeout, not a guest failure).
+            shell(f"run /disk/bin/pkg install /mnt/{name}",
+                  max(timeout, float(os.environ.get(
+                      "FERRUM_PKG_INSTALL_TIMEOUT", "7200"))))
             print(f"    {time.monotonic() - t0:.1f}s", flush=True)
         shell("run /disk/bin/pkg list", 120, ["ferrum-toolchain-base-01"])
 

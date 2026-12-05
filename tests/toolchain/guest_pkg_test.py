@@ -394,7 +394,9 @@ def install_packages(s: Session, pkgs: list[str], timeout: float) -> None:
     for i, name in enumerate(pkgs, 1):
         print(f">>> {s.mode} install {i}/{len(pkgs)}: {name}", flush=True)
         t0 = time.monotonic()
-        s.shell(f"run /disk/bin/pkg install /mnt/{name}", max(timeout, 3600))
+        s.shell(f"run /disk/bin/pkg install /mnt/{name}",
+                max(timeout, float(os.environ.get(
+                    "FERRUM_PKG_INSTALL_TIMEOUT", "7200"))))
         dt = time.monotonic() - t0
         s.timings.append((f"install {i:02d}", dt))
         print(f"    {dt:.1f}s", flush=True)
