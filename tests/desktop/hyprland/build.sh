@@ -28,7 +28,17 @@ STAMP="$PREFIX/.ferrum-hyprland-stamp"
 PATCHES="$ROOT/tests/desktop/hyprland/patches"
 
 mkdir -p "$SRC" "$PREFIX"
-if [ -f "$STAMP" ] && [ -x "$PREFIX/bin/Hyprland" ]; then
+# The stamp records the patch set: a changed FerrumOS port patch (for example
+# the Aquamarine v3 dmabuf fix) must rebuild, not silently reuse a prefix
+# built from the old patch.  Otherwise a tree with an old prefix runs the
+# previous client which aborts on the v3 server.
+PATCH_HASH_FILE="$PREFIX/.ferrum-hyprland-patches.sha256"
+patch_hash() {
+    cat "$PATCHES"/*.patch | sha256sum | cut -d' ' -f1
+}
+if [ -f "$STAMP" ] && [ -x "$PREFIX/bin/Hyprland" ] &&
+   [ -f "$PATCH_HASH_FILE" ] &&
+   [ "$(cat "$PATCH_HASH_FILE")" = "$(patch_hash)" ]; then
     echo "hyprland-build: reusing $PREFIX"
     exit 0
 fi
@@ -156,6 +166,7 @@ python3 "$ROOT/tests/gpu/stage_mesa.py" >/dev/null
     echo "udis86 5336633af70f3917760a6d441ff02d93477b0c86"
     echo "Mesa: see build/mesa-host/provenance.json"
 } > "$PREFIX/provenance.txt"
+patch_hash > "$PATCH_HASH_FILE"
 touch "$STAMP"
 
 echo "hyprland-build: prefix $PREFIX"
