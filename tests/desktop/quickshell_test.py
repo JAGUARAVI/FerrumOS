@@ -207,7 +207,6 @@ def build_qt_probe(name: str, moc: bool = False) -> str:
     run(["g++", "-O2", "-fPIC", src, "-o", dst] + inc + [
         f"-L{QT_PREFIX}/lib",
         "-lQt6Core", "-lQt6Gui", "-lQt6Qml", "-lQt6Quick",
-        f"-Wl,-rpath,{QT_PREFIX}/lib",
     ])
     return dst
 

@@ -11854,6 +11854,9 @@ impl Server {
             }
             1 => {
                 if !r.done() {
+                    logline!(
+                        "WAYLAND-LAYER-DESTROY-TRAILING client={} id={} remaining={}",
+                        ci, id, r.remaining());
                     return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "layer_shell destroy trailing data"));
                 }
                 Ok(false)
