@@ -5627,10 +5627,10 @@ impl Server {
         s.i32(info.buffer_scale());
         self.emit(ci, &mut s);
         if version >= 4 {
-            let mut n = Writer::new(id, 5); // wl_output.name
+            let mut n = Writer::new(id, 4); // wl_output.name
             n.string(info.name);
             self.emit(ci, &mut n);
-            let mut d = Writer::new(id, 6); // wl_output.description
+            let mut d = Writer::new(id, 5); // wl_output.description
             d.string(info.description);
             self.emit(ci, &mut d);
         }
@@ -8801,6 +8801,16 @@ impl Server {
             // firmware framebuffer has no flip) the historical synchronous
             // path is preserved.
             if self.frame_interval_ms > 0 {
+                // Bounded: a client that keeps requesting callbacks while the
+                // flip fd never completes them must not grow the vector
+                // without limit.  256 in-flight callbacks is far beyond any
+                // real client's window; the oldest is completed instead.
+                if self.pending_flip_callbacks.len() >= 256 {
+                    if let Some(old) = self.pending_flip_callbacks.first().copied() {
+                        self.pending_frame_callbacks.push(old);
+                        self.pending_flip_callbacks.remove(0);
+                    }
+                }
                 self.pending_flip_callbacks.push((ci, cb, serial));
             } else {
                 self.pending_frame_callbacks.push((ci, cb, serial));

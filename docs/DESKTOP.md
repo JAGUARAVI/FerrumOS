@@ -515,9 +515,30 @@ The compositor now runs a real per-output frame clock over DRM:
   damage_only=N full=N full_pct=N damage_pixels=N full_frame_pixels=N
   interval_ms=N last_frame_us=N` is logged at shutdown.
 
-The gate `tests/wayland/desktop_test.py` prints the measured table row. The
-firmware-framebuffer and heap (`--headless`) scanouts have no page flip, so
-they keep the synchronous `DIRTYFB` path and `interval_ms=0`; a callback
+The gate `tests/wayland/desktop_test.py` prints the measured counters. On
+BIOS TCG q35/virtio-gpu at 1280x800, two consecutive runs measured
+`frames=48 flips=60 completed=59 coalesced=14..25 damage_only=48 full=0
+full_pct=0`: every frame was a damage-limited composite, no full redraws.
+
+Commit-to-callback cost, same 120-frame `wlclient-native` workload and host,
+three builds (`tests/wayland/perf_test.py`, TCG, one guest at a time):
+
+| Build | client_ms | us/frame | qemu CPU s | wall s |
+|---|---:|---:|---:|---:|
+| before (no frame clock) | 8866 | 73883 | 3.17 | 12.19 |
+| after, `--no-pacing` | 7667 | 63891 | 2.99 | 10.87 |
+| after, paced (default) | 18178 | 151483 | 3.91 | 25.11 |
+
+The `--no-pacing` build is the honest like-for-like comparison (present on
+every commit): the added per-output bookkeeping and flip-event drain did not
+slow the commit path (63.9 vs 73.9 us/frame). The default paced build is
+*slower per client frame* by design: it rate-limits presentation to the 60 Hz
+frame interval and coalesces up to 25/120 commits, trading wall time for a
+stable frame cadence and real completion-driven callbacks. Neither row is a
+physical-hardware claim.
+
+The firmware-framebuffer and heap (`--headless`) scanouts have no page flip,
+so they keep the synchronous `DIRTYFB` path and `interval_ms=0`; a callback
 there still fires after composite.
 
 Not claimed: vblank timestamps (`DRM_CAP_TIMESTAMP_MONOTONIC = 0`), multi-CRTC

@@ -79,6 +79,8 @@ def main() -> int:
     ap.add_argument("--frames", type=int, default=120)
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--label", default="", help="tag printed with the PERF line")
+    ap.add_argument("--compositor-args", default="",
+                    help="extra compositor arguments (for example --no-pacing)")
     args = ap.parse_args()
 
     work = tempfile.mkdtemp(prefix="ferrum-wayland-perf-")
@@ -89,7 +91,8 @@ def main() -> int:
         s.start()
         s.serial.read_until(b"ferrum:/# ", 180)
         start = len(s.serial.all)
-        s.serial.send("spawn /disk/bin/wayland-native --socket /run/wayland-0")
+        s.serial.send("spawn /disk/bin/wayland-native --socket /run/wayland-0 "
+                      + args.compositor_args)
         s.serial.read_until(b"WAYLAND-READY", 180)
         s.serial.read_until(b"ferrum:/# ", 60)
         ready = bytes(s.serial.all)[start:]

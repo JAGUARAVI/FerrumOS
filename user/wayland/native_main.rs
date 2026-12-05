@@ -75,6 +75,7 @@ fn usage() -> ! {
     println!("  --output WxH         add a synthetic companion output (multi-output)");
     println!("  --scale N            first output fractional scale in 1/120 units");
     println!("  --keymap us|de       seat layout (alternate needs /disk/share/xkb/de.xkb)");
+    println!("  --no-pacing          present on every commit without the frame clock");
     crate::exit(2);
 }
 
@@ -144,6 +145,7 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
     let mut extra_output: Option<(i32, i32)> = None;
     let mut output_scale120: u32 = 120;
     let mut keymap_layout: u8 = 0;
+    let mut no_pacing = false;
     // Optional privilege drop for a compositor that only needs the evdev
     // nodes.  The display manager currently starts the DRM compositor as root
     // because devtmpfs DRM nodes are 0644; this flag is the path for a future
@@ -267,6 +269,7 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
                     }
                 }
             }
+            b"--no-pacing" => no_pacing = true,
             b"-h" | b"--help" => usage(),
             _ => {
                 println!("wayland-native: unknown argument");
@@ -362,7 +365,7 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
     if let Some((ow, oh)) = extra_output {
         server.add_synthetic_output(ow, oh, output_scale120);
     }
-    server.set_frame_pacing(server.scanout_backend() == "drm");
+    server.set_frame_pacing(server.scanout_backend() == "drm" && !no_pacing);
     if keymap_layout == 1 {
         if let Ok(fd) = crate::sys::open(b"/disk/share/xkb/de.xkb", crate::sys::O_RDONLY | crate::sys::O_CLOEXEC) {
             let n = crate::sys::lseek(fd, 0, 2).unwrap_or(-1);
