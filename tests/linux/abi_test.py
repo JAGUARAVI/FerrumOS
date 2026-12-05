@@ -1529,7 +1529,7 @@ def main() -> int:
             q.send("linux /disk/bin/abi-gap-probe")
             out_gap = q.read_until(rb"ferrum:/# ", 240)
             transcript.append(out_gap)
-            for marker in (b"GAP-RSEQ-OK", b"GAP-EPOLL-PWAIT2-OK",
+            for marker in (b"GAP-EPOLL-PWAIT2-OK",
                            b"GAP-FACCESSAT2-OK", b"GAP-FCHMODAT2-OK",
                            b"GAP-SCHED-OK", b"GAP-PRIORITY-OK",
                            b"GAP-SENDMMSG-OK", b"GAP-OK"):
@@ -1541,6 +1541,13 @@ def main() -> int:
                     b"GAP-FAILED" in out_gap:
                 failures.append(
                     "ABI gap probe reported a failure; got:\n"
+                    + out_gap.decode("utf-8", "replace")[-2000:])
+            # rseq is registered by glibc at startup, so the probe's own
+            # registration takes the already-registered branch; either marker
+            # proves sched_getcpu() agrees with the live area.
+            if b"GAP-RSEQ-OK" not in out_gap and b"GAP-RSEQ-BUSY-OK" not in out_gap:
+                failures.append(
+                    "ABI gap probe: rseq marker missing; got:\n"
                     + out_gap.decode("utf-8", "replace")[-2000:])
             if not re.search(rb"linux: pid \d+ exited \(0\)", out_gap):
                 failures.append("ABI gap probe did not exit 0")
@@ -1677,6 +1684,7 @@ def main() -> int:
                 b"PARITY-LINKAT-EMPTY-OK",
                 b"PARITY-SEAL-EXEC-OK", b"PARITY-MFD-NOEXEC-OK",
                 b"PARITY-CFR-XDEV-OK",
+                b"PARITY-RSEQ-OK", b"PARITY-RSEQ-ERR-OK",
                 b"PARITY-VMA-OK", b"PARITY-STATX-OK", b"PARITY-OK",
             ):
                 if marker not in out_parity:

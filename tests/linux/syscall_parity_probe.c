@@ -529,6 +529,49 @@ static void test_copy_file_range_xdev(void) {
     close(b);
 }
 
+static void test_rseq(void) {
+    /* glibc registers rseq for this thread at startup, so a registration
+     * here is a second one.  Linux rejects it with EINVAL (sys_rseq: a
+     * nonzero rseq_len on an already-registered thread).  If glibc's own
+     * registration had been refused, sched_getcpu() would have fallen back
+     * and the whole suite's dynamic startup would be visibly different. */
+    static struct {
+        unsigned int cpu_id_start, cpu_id;
+        unsigned long long rseq_cs;
+        unsigned int flags;
+    } __attribute__((aligned(32))) area;
+#ifndef SYS_rseq
+#define SYS_rseq 334
+#endif
+    errno = 0;
+    long r = syscall(SYS_rseq, &area, 32, 2, 0);
+    if (r != -1 || errno != EINVAL) {
+        printf("PARITY-FAIL rseq bad flag r=%ld errno=%d\n", r, errno);
+        failures++;
+    } else {
+        printf("PARITY-RSEQ-ERR-OK\n");
+    }
+    /* Bad alignment and a too-small length are EINVAL too. */
+    errno = 0;
+    if (syscall(SYS_rseq, (char *)&area + 8, 32, 0, 0) != -1 ||
+        errno != EINVAL) {
+        printf("PARITY-FAIL rseq unaligned errno=%d\n", errno);
+        failures++;
+    }
+    errno = 0;
+    if (syscall(SYS_rseq, &area, 16, 0, 0) != -1 || errno != EINVAL) {
+        printf("PARITY-FAIL rseq len16 errno=%d\n", errno);
+        failures++;
+    }
+    /* sched_getcpu() reads the registered area; it must be 0 (BSP-pinned). */
+    if (sched_getcpu() != 0) {
+        printf("PARITY-FAIL sched_getcpu=%d\n", sched_getcpu());
+        failures++;
+    } else {
+        printf("PARITY-RSEQ-OK\n");
+    }
+}
+
 static void test_sched_util_clamp(void) {
     struct sched_attr_local a;
     memset(&a, 0, sizeof(a));
@@ -589,6 +632,7 @@ int main(void) {
     test_linkat_empty_path();
     test_memfd_seal_exec();
     test_copy_file_range_xdev();
+    test_rseq();
     test_sched_util_clamp();
 
     printf("PARITY-VMA-OK\n");

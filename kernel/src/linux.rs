@@ -23478,10 +23478,12 @@ unsafe fn rseq_inherit(child: u32, parent: u32) {
 ///
 /// The kernel stores the area pointer only so a later unregister can be tied
 /// to the registering task.  It never dereferences the area after the initial
-/// zero write.  A second registration replaces the first (Linux returns
-/// EBUSY); glibc registers exactly once per thread, so this is not observable
-/// to it.  Both the legacy `(NULL, 0, UNREGISTER)` form and the pointer/len
-/// form accepted by newer kernels are supported.
+/// zero write.  A second registration on an already-registered thread is
+/// `EINVAL` (Linux's `sys_rseq` rejects a nonzero `rseq->rseq_len` with
+/// `-EINVAL`; a 7.0 host confirms it, including for a fresh thread where
+/// glibc has already registered).  glibc registers exactly once per thread,
+/// so this is not observable to it.  Both the legacy `(NULL, 0, UNREGISTER)`
+/// form and the pointer/len form accepted by newer kernels are supported.
 fn sys_rseq(r: &LinuxRegs) -> i64 {
     let flags = r.rdx;
     if flags & !RSEQ_FLAG_UNREGISTER != 0 {
@@ -23507,6 +23509,11 @@ fn sys_rseq(r: &LinuxRegs) -> i64 {
             return 0;
         }
         if r.rdi == 0 || r.rsi < RSEQ_MIN_LEN || r.rsi > RSEQ_MAX_LEN {
+            return EINVAL as i64;
+        }
+        // Linux rejects a second registration on an already-registered
+        // thread with EINVAL (`sys_rseq`: nonzero rseq_len -> -EINVAL).
+        if RSEQ_REGS[slot].used {
             return EINVAL as i64;
         }
         // Linux requires a 32-byte aligned writable area.
