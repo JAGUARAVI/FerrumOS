@@ -15,7 +15,17 @@ implementation.  Two Mesa paths run through the Linux ABI on the render node:
   sends virgl resources and command buffers to QEMU's host virglrenderer and
   reads the host-rendered pixels back through `TRANSFER_FROM_HOST_3D`; and
 * the same virgl driver through an EGL **GBM window surface** registered with
-  `ADDFB2` and bound to scanout 0 without a guest copy (`make test-egl-gbm`).
+  `ADDFB2` and bound to scanout 0 without a guest copy (`make test-egl-gbm`);
+  and
+* **EGLImage <-> dma-buf interop** on both the surfaceless and GBM platforms
+  (`make test-egl-image`): `EGL_MESA_image_dma_buf_export` of a render
+  target, `EGL_EXT_image_dma_buf_import` of the exported fd with its real
+  fourcc/stride/offset/modifier, `glEGLImageTargetTexture2DOES` sampling,
+  a CPU map of the same dma-buf (fresh on a second frame), two GLES2
+  contexts switched across two surfaces, a GLES3 context exercising VAOs,
+  `glTexStorage2D`, `glVertexAttribIPointer`, `glVertexAttribDivisor` and an
+  instanced draw, plus `eglSwapBuffersWithDamageKHR` and `eglSwapBuffers` on
+  the GBM window with a front-buffer readback.
 
 The test machine is QEMU 8.2.2 with TCG and no `/dev/kvm`; its virgl backend
 is software (virglrenderer + Mesa llvmpipe), so no physical-GPU or Venus claim
@@ -30,20 +40,27 @@ Bounded**; primary-node master/auth **Implemented, Bounded**; caps and
 read-only plane/property enumeration **Implemented, Bounded**;
 GEM/PRIME/syncobj **Implemented, Bounded**; render-node virtgpu UAPI
 **Implemented, Bounded**; Mesa softpipe EGL/GLES2 through the Linux ABI
-**Implemented, Bounded**; Mesa virgl EGL/GLES2 3D through the Linux ABI
+**Implemented, Bounded**; Mesa virgl EGL/GLES2/GLES3 3D through the Linux ABI
 **Implemented, Bounded** (host virglrenderer required); GBM linear BO
 create/map **Implemented, Bounded**; EGL GBM window surface through the Linux
 ABI **Implemented, Bounded**; ADDFB2 direct full-display virgl scanout
 **Implemented, Bounded**; Wayland EGL-readback -> `wl_shm`
 presentation **Implemented, Bounded**; real `eglinfo` client on virgl
-**Implemented, Bounded**; Xwayland GLX `glxinfo`/`glxgears` and GTK3/GTK4
-GtkGLArea **Implemented, Bounded** (QMP pixels); virgl clear and Mesa 3D
+**Implemented, Bounded**; EGLImage <-> dma-buf export/import, multi-context,
+GLES3 entry points and GBM `eglSwapBuffersWithDamageKHR`
+**Implemented, Bounded** (`make test-egl-image`); Xwayland GLX
+`glxinfo`/`glxgears` and GTK3/GTK4 GtkGLArea **Implemented, Bounded** (QMP
+pixels; see `tests/gpu/evidence-egl-image-2026-12-05/README.md` for a run
+where only the direct-context half was measured); virgl clear and Mesa 3D
 submit/readback **Bounded**; Vulkan loader/ICD probe **Implemented via the Linux ABI**;
 Vulkan compute **Partial / not verified in this tree**; fence-fd/syncobj
-execbuffer, blob/host-visible resources, GBM PRIME export, dmabuf Wayland
-presentation, llvmpipe-in-guest, atomic KMS, vblank events, scaling/plane
-composition, real GPU drivers, display hotplug and a Vulkan runtime
-**Not implemented**.
+execbuffer, blob/host-visible resources, **GBM PRIME export of a wrapped
+texture** (worked around in the kernel by sizing the backing to the whole
+image; Mesa's EGL_DRM export metadata is linear/offset 0), dmabuf Wayland
+presentation, `EGL_KHR_swap_buffers_with_damage` advertisement on the GBM
+platform, integer swap-interval ranges on the GBM platform, llvmpipe-in-guest,
+atomic KMS, vblank events, scaling/plane composition, real GPU drivers,
+display hotplug and a Vulkan runtime **Not implemented**.
 
 QMP pixel capture of a direct virgl scanout is blocked by QEMU 8.2: the
 egl-headless backend leaves every virtio-gpu-gl scanout in `SCANOUT_TEXTURE`
@@ -572,6 +589,57 @@ fails with `ENOENT` (dumb buffers are not GEM objects in this driver), and
 the EGL **GBM platform** has no pbuffer config (`EGL_BAD_CONFIG`); the gate
 records both failures instead of hiding them.  The working EGL platform is
 `EGL_PLATFORM_SURFACELESS_MESA`.
+
+### EGLImage and dma-buf interop
+
+`make test-egl-image` runs `tests/gpu/egl_image_probe.c` on the same
+virtio-gpu-gl render node.  It is the EGL surface a real GTK/WebKit
+compositor needs, and it is deliberately separate from the offscreen
+softpipe gate:
+
+* **Export**: an FBO render-target texture ->
+  `eglCreateImageKHR(EGL_GL_TEXTURE_2D_KHR)` (with the owning context; Mesa
+  dereferences it) -> `eglExportDMABUFImageQueryMESA`/`...MESA`.  The probe
+  prints the fourcc, plane count, modifier, stride and offset and fstats the
+  fd.
+* **CPU read**: maps the exported dma-buf and checks it holds the rendered
+  pixels, then renders a second frame and re-maps, so a compositor read is
+  provably fresh (no stale frame).
+* **Import**: `EGL_EXT_image_dma_buf_import` with the exported
+  fourcc/stride/offset/modifier, re-export (round-trip identity),
+  `glEGLImageTargetTexture2DOES`, and sampling into a *separate* FBO (a
+  texture cannot be sampled into its own attachment).
+* **Contexts**: two GLES2 contexts across two surfaces, switched repeatedly,
+  with the first surface's pixels unchanged; and a real GLES3 context
+  (`EGL_CONTEXT_CLIENT_VERSION=3`) exercising VAOs, `glTexStorage2D`,
+  `glVertexAttribIPointer`, `glVertexAttribDivisor` and an instanced draw
+  whose result pixel differs from the clear colour.
+* **Window**: `EGL_PLATFORM_GBM_KHR`, a GBM window surface,
+  `eglSwapBuffersWithDamageKHR`, `eglSwapBuffers`, and a GBM front-buffer
+  readback of all five colours.
+* **Fence**: `EGL_KHR_fence_sync` create/wait.
+
+The gate prints the actual guest renderer and only calls itself a virgl pass
+when the renderer string starts with `virgl`; `--require-virgl` turns a
+softpipe fallback into a failure.
+
+This gate found a real kernel bug.  Ubuntu Mesa's virgl winsys passes
+`size = stride * format block size` (one row) in
+`DRM_IOCTL_VIRTGPU_RESOURCE_CREATE` for a **wrapped** (GBM/EGLImage)
+texture, and only an unwrapped resource passes its whole byte count.  The
+kernel trusted that value, so exporting a 256x256 RGBA EGLImage produced a
+1-byte GEM object: `PRIME_HANDLE_TO_FD` handed out a 1-byte dma-buf and every
+import/mmap failed `EINVAL`.  `virtgpu_backing_size` now sizes every
+non-`PIPE_BUFFER` backing by `max(caller size, stride*height*depth*layers*
+levels)` (the formula Mesa's `virgl_resource_layout` uses); a byte buffer
+still honours the caller's exact size.
+
+Recorded platform limits: Mesa's `EGL_DRM` (GBM) platform does not advertise
+`EGL_KHR_swap_buffers_with_damage` and does not answer
+`EGL_MIN/MAX_SWAP_INTERVAL`; the probe prints those results and `make
+test-egl-image` accepts an explicit rejection/absence, never a silent pass.
+Mesa's virgl EGLImage export is linear (`modifier=0`, `offset=0`); no
+non-linear modifier or fence-fd/`dma_fence` export is claimed.
 
 ### Wayland presentation
 
