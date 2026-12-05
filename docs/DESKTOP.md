@@ -1735,5 +1735,56 @@ Ferrum has a bounded logind façade for the native DM and rootless Xwayland,
 not systemd's implementation or VT ownership.  No stock-SDDM login, greeter
 screenshot, systemd, VT or Xorg parity is claimed.
 
+### Gate status (measured 2026-12-05)
+
+`make test-wayland-desktop` (BIOS q35, virtio-gpu, QMP) passes and prints:
+
+```
+WL-DESKTOP-OUTPUT-EVENTS names=2 descs=2 bad=0
+WL-DESKTOP-SECOND-OUTPUT present name=FERRUM-2 scale=1 mode=640x480
+WL-DESKTOP-XDG-OUTPUT index=1 logical=640x480 at=1280,0 done=1
+WL-DESKTOP-LAYERS bg=1 bar=1 bar_size=1280x52 note=1
+WL-DESKTOP-DECORATION-OK mode=1
+WL-DESKTOP-ACTIVATION token=yes surface=15
+WL-DESKTOP-CONSTRAINTS lock=1 confine=1
+WL-DESKTOP-TABLET devices=0 tools=0
+WL-DESKTOP-PRIMARY select=59 offer=1 payload=15
+WL-DESKTOP-DATA-CONTROL source=64 device=65
+WL-DESKTOP-FOREIGN export=1
+WL-DESKTOP-IDLE inhibit=1
+WL-DESKTOP-GAMMA failed=1
+WL-DESKTOP-KEYMAP format=1 size=66503
+WL-DESKTOP-RESULT pass
+frame clock: frames=48 flips=60 completed=59 coalesced=30 damage_only=48 full=0 full_pct=0
+```
+
+The keymap size 66,503 is the host-generated German layout (`xkbcli
+compile-keymap --layout de`), so `--keymap de` really delivers a different
+keymap than the 64,756-byte US one.  The gate also proves client-death
+cleanup: after the owning client exits, every layer is destroyed, the primary
+selection is cleared and a new client still connects.
+
+The other wayland gates were re-run on this source: `test-wayland`,
+`test-libwayland`, `test-wayland-native` and `test-wayland-clipboard` pass.
+`test-wayland-tiling` fails at the same `WL-TILE-COMMIT three` wait with the
+pre-change binary as with this one, twice each, under a host load average
+above 18 with up to ten concurrent guest builds from other lanes; it is a
+TCG scheduling timeout in the third client's tile-commit handshake, not a
+tiling-logic regression (this work does not modify the tiling code).  It is
+reported as a flake, not as green.
+
+The X11 apps gate (`make test-x11-apps`) was run against this compositor: the
+first run exposed a real regression (the compositor sent `wl_output`
+`description` at event index 6, which libwayland rejects as "interface
+'wl_output' has no event 6", so Xwayland dropped the connection).  After
+fixing the indices to name=4/description=5, Xwayland connected, the EWMH WM
+became ready, and the gate passed xrdb, xdpyinfo, setxkbmap, MIT-SHM,
+selection, three simultaneous xev clients, XI2 raw events, XTEST and the
+override-redirect popup before timing out at the later activation stage
+under the same host load.  A baseline-compositor run of the same gate under
+that load failed *earlier* (at `xdpyinfo`).  The fix is proven necessary and
+correct (Xwayland no longer errors), but the full X11 apps gate is not
+reported green here.
+
 ## Captures
 QMP captures: [Ferrum Nocturne shell](screenshot-desktop.png), [typed display-manager greeter](screenshot-dm-greeter.png), [display-manager desktop session](screenshot-dm-desktop.png), [Sway 1.9 + GTK3 session through the SDDM-class gate](screenshot-dm-sddm-sway.png), [rootless Xwayland X11 probe through the display manager](screenshot-dm-x11.png), [greeter after logout](screenshot-dm-return.png), [real PTY terminal](screenshot-terminal.png), [framebuffer desktop](screenshot-gui.png), [GTK4 hello window](screenshot-gtk4.png), and the [browser Wayland toplevel](../tests/screenshots/evidence-2026-11-24-browser/browser-wayland.png).  The dated 2026-11-24 gallery, including launcher, System Monitor, drag/maximize/snap/workspace and Wayland frames, is in [`tests/screenshots/evidence-2026-11-24/`](../tests/screenshots/evidence-2026-11-24/) with a per-gate manifest in [`tests/screenshots/README.md`](../tests/screenshots/README.md).
