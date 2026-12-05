@@ -17,6 +17,14 @@ ROOT="$PWD"
 OUT="$ROOT/build/diskbin"
 mkdir -p "$OUT"
 
+# Remove previous outputs first.  A killed/parallel run can leave a binary or
+# a hardlinked inode behind; rustc then fails to replace it and exits non-zero
+# with no diagnostic, which `set -e` turns into a silent build failure.
+rm -f "$OUT/wayland" "$OUT/wayland-native" "$OUT/wl_shm_client" \
+      "$OUT/wlclient-native" "$OUT/wayland.build.log" \
+      "$OUT/wayland-native.build.log" "$OUT/wl_shm_client.build.log" \
+      "$OUT/wlclient-native.build.log"
+
 RUSTC="${RUSTC:-rustc}"
 if ! command -v "$RUSTC" >/dev/null 2>&1; then
     echo "error: rustc not found (set PATH=\$HOME/.cargo/bin:\$PATH)" >&2

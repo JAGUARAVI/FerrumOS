@@ -13613,7 +13613,7 @@ impl Server {
 
     /// Poll timeout for the main loop.  With a frame clock the loop wakes on
     /// the flip event; without one it keeps the historical 20 ms tick.
-    pub fn poll_timeout_ms(&self) -> c_int {
+    pub fn poll_timeout_ms(&self) -> i64 {
         if self.frame_interval_ms > 0 {
             -1
         } else {
