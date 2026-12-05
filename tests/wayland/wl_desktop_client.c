@@ -443,6 +443,8 @@ static void handle_event(struct client *c, uint32_t obj, uint16_t op,
         } else if (op == 5) {
             rd_string(&r, s1, sizeof(s1));
             c->out_desc_seen++;
+        } else if (op <= 5) {
+            /* geometry(0) and done(2): decode nothing, but they are legal. */
         } else {
             /* wl_output v4 has exactly six events.  An event index above 5
                means the compositor is past the advertised version and a real
@@ -1154,6 +1156,8 @@ int main(int argc, char **argv) {
     }
 
     /* Final summary */
+    printf("WL-DESKTOP-OUTPUT-EVENTS names=%d descs=%d bad=%d\n",
+           c->out_name_seen, c->out_desc_seen, c->bad_output_event);
     printf("WL-DESKTOP-SUMMARY outputs=%d xdg_out=%d layers=%d decor=%d activation=%d "
            "constraints=%d,%d tablet_devices=%d primary=%d data_control=%d foreign=%d "
            "idle=%d gamma_failed=%d sync=%d keymap=%d errors=%d\n",
