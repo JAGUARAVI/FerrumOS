@@ -48,6 +48,9 @@ BUILD = os.path.join(ROOT, "build")
 CACHE = os.path.join(BUILD, "cli-agents", "cache")
 TEST_TMP = os.environ.get("TEST_TMPDIR") or tempfile.gettempdir()
 PROMPT = b"ferrum:/# "
+# Hosts running several TCG guests in parallel are much slower than an idle
+# workstation; every guest-side timeout is multiplied by this scale.
+SCALE = float(os.environ.get("CLI_AGENTS_TIMEOUT_SCALE") or 1)
 HTTP_PORT = 18080
 HTTPS_PORT = 18443
 IMAGE_MB = 768
@@ -626,7 +629,7 @@ def run_firmware(firmware, a, boot, fs, native, scratch, args, result, checks):
     try:
         q = Qemu(boot, fs, native, scratch, firmware=firmware, mem=2048)
         q.start()
-        boot_timeout = 420 if firmware == "uefi" else 300
+        boot_timeout = (420 if firmware == "uefi" else 300) * SCALE
         if not q.read_until(PROMPT, boot_timeout):
             checks.check(f"{firmware} guest boot", False, "no shell prompt")
             raise Fail(f"{firmware} guest did not reach the shell")
@@ -635,6 +638,7 @@ def run_firmware(firmware, a, boot, fs, native, scratch, args, result, checks):
         q.buf = b""
 
         def cmd(name, text, timeout, markers, exit_codes=None, required=False):
+            timeout = float(timeout) * SCALE
             try:
                 ok, out = q.run(text, timeout)
             except Fail as exc:
@@ -688,13 +692,13 @@ def run_firmware(firmware, a, boot, fs, native, scratch, args, result, checks):
 
         # Node 22 and the Linux ABI runtime.
         cmd("Node 22 version", "linux /disk/bin/dash /disk/cli/bin/node --version",
-            600, ["v22.21.1"], [0], required=True)
+            900, ["v22.21.1"], [0], required=True)
         cmd("Node 22 version probe",
             "linux /disk/bin/dash /disk/cli/bin/node /disk/cli/guest/version_probe.js",
-            300, ["CLI-NODE22-OK version=v22.21.1"], [0])
+            900, ["CLI-NODE22-OK version=v22.21.1"], [0])
         cmd("Node 22 async fs + event loop",
             "linux /disk/bin/dash /disk/cli/bin/node /disk/cli/guest/async_probe.js",
-            300, ["ASYNC-OK"], [0])
+            900, ["ASYNC-OK"], [0])
         cmd("Node 22 DNS/HTTP/HTTPS",
             "linux /disk/bin/dash /disk/cli/bin/node /disk/cli/guest/node_probe.mjs",
             900, ["CLI-NODE-OK", "CLI-DNS-OK", "CLI-HTTP-OK 200 CLI-AGENTS-HTTP-OK",
@@ -779,7 +783,7 @@ def run_firmware(firmware, a, boot, fs, native, scratch, args, result, checks):
             ("OpenCode native 2.4.3", "/native/opencode", a.pins["opencode"]),
             ("Claude Code native 2.1.332", "/native/claude", a.pins["claude_native"]),
         ):
-            ok, out = q.run(f"linux {path} --version", 300)
+            ok, out = q.run(f"linux {path} --version", 600 * SCALE)
             hit = "exceeds MAX_EXEC_IMAGE" in out
             checks.check(f"{label} rejected by MAX_EXEC_IMAGE", hit,
                          out.strip().splitlines()[-1] if out.strip() else "no output")
@@ -816,7 +820,7 @@ def run_firmware(firmware, a, boot, fs, native, scratch, args, result, checks):
         q.buf = b""
         q.send("linux /disk/bin/runlimit2 480 /disk/bin/ptycli "
                "/disk/bin/dash /disk/cli/bin/claude-fresh")
-        ready = q.read_until(rb"CLI-PTY-READY", 600)
+        ready = q.read_until(rb"CLI-PTY-READY", 900 * SCALE)
         checks.check(f"{firmware} Claude TUI ready", ready,
                      "" if ready else "no CLI-PTY-READY; tail="
                      f"{q.buf[-400:]!r}")
@@ -832,7 +836,7 @@ def run_firmware(firmware, a, boot, fs, native, scratch, args, result, checks):
                     result.setdefault("screenshots", []).append(png)
             except Fail as exc:
                 checks.check(f"{firmware} QMP TUI pixels", False, str(exc))
-        q.read_until(re.escape(PROMPT), 420)
+        q.read_until(re.escape(PROMPT), 600 * SCALE)
         q.buf = b""
         out = cmd("PTY transcript", "cat /tmp/ptycli.out", 180,
                   ["CLI-PTY-RESULT PASS", "RAW icanon=0 echo=0",

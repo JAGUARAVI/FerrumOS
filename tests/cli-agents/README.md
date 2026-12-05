@@ -198,6 +198,28 @@ return within 120 s under TCG (read-only mounts return immediately); the gate
 uses `/work` for writes and records this as an FFS2 mount-time finding rather
 than hiding it.
 
+### Slow / contended hosts
+
+Every guest-side timeout is multiplied by `CLI_AGENTS_TIMEOUT_SCALE` (default
+`1`).  Each Node 22 process exec re-reads the 80.6 MiB `libnode.so.127` through
+the polled ATA path, so its cost tracks host contention rather than the probe.
+
+Measured on this 4-vCPU host at load average 32 (other TCG lanes booting
+concurrently), BIOS/q35 with the same cache images:
+
+| command | wall time |
+|---|---|
+| `node --version` | 144.3 s |
+| `node guest/version_probe.js` (cold) | 227.9 s |
+| `node guest/version_probe.js` (warm) | 227.0 s |
+| `node guest/async_probe.js` | 135.2 s |
+
+All four printed their markers and exited 0.  The Node/Claude probes get 900 s
+and the PTY stages 900 s, which covers that load; on an idle host the whole
+lane took 498.8 s (BIOS) and 558.6 s (UEFI).  Set
+`CLI_AGENTS_TIMEOUT_SCALE=2` or `3` when several gates share the host.  A
+timeout is still a recorded blocker or failure, never a pass.
+
 Diagnostics committed with the gate: `systrace.c` (a minimal `PTRACE_SYSCALL`
 tracer that works with the current ptrace subset; strace 6.8 requests
 unsupported `PTRACE_O_TRACEFORK`), `ptyrun.c`, `ptycli.c`, `runlimit2.c`,
