@@ -1581,9 +1581,12 @@ applied as codec amp plus PCM copy gain).  Capture remains the sink monitor,
 not an ADC/microphone; this is BIOS QEMU only and makes no physical-hardware
 or udev/ACL/seat-policy claim.  See `docs/DRIVERS.md`.
 
-The installable-session gate was re-run on 2026-12-05 as
-`python3 tests/desktop/dm_hyprland_test.py` (BIOS/QMP, TCG, exit 0) and
-recorded, in order: `PASS installer shell is responsive`,
+The installable-session gate was re-run on 2026-12-05 twice: directly as
+`python3 tests/desktop/dm_hyprland_test.py` and then through the product
+target `make test-dm-hyprland` (full userland + kernel + image rebuild);
+both were BIOS/QMP under TCG and exited 0.  The marker list below is the
+`make` run; the direct run recorded the same assertions with only the QMP
+sampling coordinates differing.  In order: `PASS installer shell is responsive`,
 `PASS local .fpkg repository registered`, `PASS ferrum-hyprland and its
 dependencies installed in the guest`, `PASS post-install FFS2 check`,
 `PASS display-manager boot shell is responsive`, `PASS dm, logind, greeter
@@ -1609,6 +1612,10 @@ logout`, `PASS logind session count is 0 after logout`, `PASS returned
 greeter Power off reached logind`, `PASS QEMU exited after logind PowerOff`,
 `PASS post-install FFS2 check`, `PASS post-poweroff FFS2 check`,
 `DM-HYPRLAND: PASS`.
+
+The `make` run also exercises the prerequisite graph: `hyprland-stage`
+reuses the prefix only when the recorded port-patch hash matches, and the
+gate rebuilds the `.fpkg` closure when the client/config payload changes.
 
 The run installed 8 packages (68,877,549 bytes; evidence
 `build/dm-hyprland-packages.json`).  Central SHA-256 prefixes:
