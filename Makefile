@@ -1482,14 +1482,18 @@ test-dm-hyprland: $(BIOS_IMG) $(FFS2_IMG) $(KERNEL_BIN) $(HOSTFS_BIN) \
 # host products (tests/desktop/quickshell/build.sh).  The gate packages the
 # closure with tools/mkpkg.py --format 2, installs it with the guest `pkg`
 # manager, and proves the layer-shell panels and QMP pixels on the real
-# native compositor.  It is not a DM/Hyprland session claim; that gate
-# (test-dm-quickshell) requires the Hyprland lane and its `ferrum-session`.
+# native compositor.  The adapted end-4 tree is committed under
+# system/end4/ (tests/desktop/end4_adapt.py is the one-time generator), so
+# packaging needs no upstream checkout.
+#
+# This is the standalone-compositor proof.  The installed-session variant
+# would need the DM/Hyprland lane to boot into the packaged end4.desktop;
+# that gate does not exist yet and no `test-dm-quickshell` target is claimed.
 quickshell-stage:
 	@set -eu; tests/desktop/quickshell/build.sh
 
 quickshell-packages: quickshell-stage
 	@echo "[qs] package the Qt 6.9.3 + QuickShell + end-4 closure"
-	@set -eu; python3 tests/desktop/end4_adapt.py /tmp/opencode/qs-full/dots-full
 	@set -eu; python3 tests/desktop/quickshell_pkg.py --out build/quickshell-packages
 
 test-quickshell: $(BIOS_IMG) $(FFS2_IMG) $(KERNEL_BIN) $(HOSTFS_BIN) \

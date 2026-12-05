@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """QuickShell + end-4 gate on the standalone FerrumOS Wayland compositor.
 
-This is the lane's standalone-compositor proof, not the DM session gate
-(that one needs the installed Hyprland session and is `make
-test-dm-quickshell`).  It boots a disposable BIOS image with
+This is the lane's standalone-compositor proof, not a DM session gate: a
+DM-driven gate would boot the packaged end4.desktop through the installable
+session launcher, which this lane does not yet provide.  It boots a
+disposable BIOS image with
 q35 + virtio-gpu + virtio-tablet, installs the QuickShell closure with the
 guest `pkg` manager from a local `.fpkg` repository, then proves:
 
