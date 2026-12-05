@@ -390,8 +390,13 @@ def node_builtins(s: Session) -> None:
             ["acorn.js"])
 
 
-def install_packages(s: Session, pkgs: list[str], timeout: float) -> None:
+def install_packages(s: Session, pkgs: list[str], timeout: float,
+                     skip: set[str] | None = None) -> None:
     for i, name in enumerate(pkgs, 1):
+        if skip and any(name.startswith(k + "-1.0.0") for k in skip):
+            print(f">>> {s.mode} install {i}/{len(pkgs)}: {name} (present)",
+                  flush=True)
+            continue
         print(f">>> {s.mode} install {i}/{len(pkgs)}: {name}", flush=True)
         t0 = time.monotonic()
         s.shell(f"run /disk/bin/pkg install /mnt/{name}",
@@ -500,6 +505,26 @@ def program_steps(s: Session, timeout: float,
          f"-static -no-pie -Wl,--image-base=0x400000 "
          f"-o {out}/staticc /disk/tc/src/staticc.c -lm", [],
          max(timeout, 1800)),
+        # GCC's static C/C++ path: same deployment shape but through GNU
+        # as/ld.bfd, which is what the `gcc`/`g++` packages carry; it does not
+        # need the LLVM package at all.
+        ("gcc-static-c-compile",
+         f"linux /disk/bin/dash /disk/tc/wrap/gcc -std=c11 -O2 -pthread "
+         f"-static -no-pie -Wl,-Ttext-segment=0x400000 "
+         f"-o {out}/staticc-gcc /disk/tc/src/staticc.c -lm", [],
+         max(timeout, 1800)),
+        ("gcc-static-c-run", f"linux {out}/staticc-gcc",
+         ["STATICC threads=1000 joined=2000 sorted=139 "
+          "buf=static-7-1.41 sqrt=12.0 OK"], 900),
+        ("gcc-static-cxx-compile",
+         f"linux /disk/bin/dash /disk/tc/wrap/g++ -std=c++17 -O2 -pthread "
+         f"-static -no-pie -Wl,-Ttext-segment=0x400000 "
+         f"-o {out}/staticprobe-gcc /disk/tc/src/staticprobe.cpp", [],
+         max(timeout, 2400)),
+        ("gcc-static-cxx-run", f"linux {out}/staticprobe-gcc",
+         ["STATIC counts=3 sorted=13579 doubled=abab twice=42 "
+          "caught=static-boom rtti=yes balance=4200 thread=5050 total=5050",
+          "STATIC OK"], 900),
         ("static-c-run", f"linux {out}/staticc",
          ["STATICC threads=1000 joined=2000 sorted=139 "
           "buf=static-7-1.41 sqrt=12.0 OK"], 900),
@@ -625,7 +650,8 @@ def host_checks(work: str) -> list[str]:
                         ("native_from_py", "native_from_py"),
                         ("native_from_node", "native_from_node"),
                         ("staticprobe", "staticprobe"),
-                        ("staticc", "staticc")):
+                        ("staticc", "staticc"),
+                        ("staticc-gcc", "staticc-gcc")):
         files[name] = fetch(f"/tc/out/{guest}", name)
 
     def readelf(path: str, *args: str) -> str:
@@ -733,6 +759,12 @@ def host_checks(work: str) -> list[str]:
         raise Fail("static C probe is not a fully static ET_EXEC")
     checks.append("guest-built -static C binary has no interpreter or "
                   "dynamic section")
+    if "staticc-gcc" in files:
+        prog = readelf(files["staticc-gcc"], "-l")
+        dyn = readelf(files["staticc-gcc"], "-d")
+        if "INTERP" in prog or "There is no dynamic section" not in dyn:
+            raise Fail("gcc-built static C probe is not fully static")
+        checks.append("guest GCC-built -static C binary has no interpreter")
 
     listing = subprocess.run([HOSTFS, "--image", fs, "--ls", "/var/lib/pkg"],
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -746,7 +778,8 @@ def host_checks(work: str) -> list[str]:
 def run_mode(mode: str, pkgs: list[str], work: str, mem: int,
              timeout: float, install: bool,
              install_each: bool, install_only: bool,
-             only: set[str] | None = None) -> tuple[int, int]:
+             only: set[str] | None = None,
+             skip: set[str] | None = None) -> tuple[int, int]:
     s = Session(mode, work, mem)
     steps = 0
     try:
@@ -759,14 +792,18 @@ def run_mode(mode: str, pkgs: list[str], work: str, mem: int,
         first_mode = not os.path.exists(os.path.join(BUILD,
                                                      "toolchain-guest.installed"))
         if install:
-            install_packages(s, pkgs, timeout)
+            install_packages(s, pkgs, timeout, skip)
             if first_mode:
                 with open(os.path.join(BUILD, "toolchain-guest.installed"),
                           "w") as fh:
                     fh.write("\n".join(pkgs) + "\n")
         else:
             listing = s.shell("run /disk/bin/pkg list", 300)
-            missing = [n for n in pkgs if n.split("-1.0.0-")[0] not in listing]
+            wanted = [n for n in pkgs
+                      if not (skip and any(n.startswith(k + "-1.0.0")
+                                           for k in skip))]
+            missing = [n for n in wanted
+                       if n.split("-1.0.0-")[0] not in listing]
             if missing:
                 raise Fail(f"{mode}: installed closure is missing {missing}")
             print(f"guest-pkg: {mode} reuses the installed closure "
@@ -817,6 +854,9 @@ def main(argv: list[str]) -> int:
                     help="start at package N (1-based) when resuming an "
                          "install into an existing --reuse-target image")
     ap.add_argument("--keep", action="store_true")
+    ap.add_argument("--skip", default="",
+                    help="comma-separated package names to skip while "
+                         "installing (they are already on --reuse-target)")
     ap.add_argument("--only", default="",
                     help="comma-separated compilation step labels (focused "
                          "run against an already installed target)")
@@ -824,6 +864,7 @@ def main(argv: list[str]) -> int:
     if a.skip_install:
         a.reuse_target = True
     only = {x for x in a.only.split(",") if x} or None
+    skip = {x for x in a.skip.split(",") if x} or None
     work = tempfile.mkdtemp(prefix="ferrum-guest-pkg-run-",
                             dir=os.environ.get("TEST_TMPDIR") or "/tmp")
     modes = ["bios", "uefi"] if a.mode == "both" else [a.mode]
@@ -873,7 +914,7 @@ def main(argv: list[str]) -> int:
                   f"(install={'yes' if install else 'reuse'}) ==", flush=True)
             steps, total = run_mode(mode, pkgs, work, a.mem, a.timeout,
                                     install, a.install_each, a.install_only,
-                                    only)
+                                    only, skip)
             counts[mode] = (steps, total)
         checks = []
         if not a.skip_host_checks:
