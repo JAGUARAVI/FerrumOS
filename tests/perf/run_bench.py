@@ -198,7 +198,7 @@ def run_once(hostfs: str, work: str, mode: str, timeout: float, kernel: str,
         command(f"linux /disk/bin/abi-bench-linux {mode}")
 
         if mode != "quick":
-            # A fresh address space is required for the 32 MiB mapping; the
+            # A fresh address space is required for the large mapping; the
             # 4 KiB loop above deliberately leaves the bump cursor advanced.
             command("run /bin/abibench mmap32")
             command("linux /disk/bin/abi-bench-linux mmap32")
@@ -278,8 +278,8 @@ def summarize(tsc_hz: int, runs, outdir: str, tag: str):
         ("write64_tmp", "write 64 bytes to open /tmp file"),
         ("read1_tmp", "read 1 byte from open /tmp file"),
         ("mmap4k", "anonymous mmap 4 KiB (syscall only)"),
-        ("mmap32", "anonymous mmap 32 MiB (one call)"),
-        ("touch32", "touch one byte per page, 32 MiB"),
+        ("mmap32", "anonymous mmap (one call; 16 MiB on both ABIs)"),
+        ("touch32", "touch one byte per page (same 16 MiB mapping)"),
         ("yield", "sched_yield, one runnable task"),
         ("yield2", "sched_yield, two runnable tasks (100 iters)"),
         ("open_close_disk", "open+close /disk/abibench.tmp (ATA-bound)"),
