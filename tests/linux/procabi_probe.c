@@ -774,6 +774,14 @@ static void test_process_memory(void) {
     check(syscall(SYS_process_madvise, -1, &io, 1, MADV_DONTNEED, 0) == -1 &&
               errno == EBADF,
           "process_madvise bad pidfd EBADF");
+    /* A hole in the target's address space is ENOMEM, not a silent success:
+     * the caller uses the return to learn the range was not mapped. */
+    struct iovec hole = {(void *)0x7efff0000000UL, 4096};
+    errno = 0;
+    check(syscall(SYS_process_madvise, pidf, &hole, 1, MADV_DONTNEED, 0) ==
+                  -1 &&
+              errno == ENOMEM,
+          "process_madvise hole ENOMEM");
     close(pidf);
     munmap((void *)page, 4096);
 

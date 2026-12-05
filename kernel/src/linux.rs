@@ -19362,25 +19362,56 @@ fn sys_link(r: &LinuxRegs) -> i64 {
 }
 
 fn sys_linkat(r: &LinuxRegs) -> i64 {
-    if r.r8 & !AT_SYMLINK_FOLLOW != 0 {
+    // AT_EMPTY_PATH (Linux 2.6.39) links the object behind `olddirfd` with no
+    // name; glibc uses it for `linkat(fd, "", ...)` and `ln /proc/self/fd/N`.
+    if r.r8 & !(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH) != 0 {
         return EINVAL as i64;
     }
     let pml4 = unsafe { (*sched::current()).pml4 };
     let mut old_raw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
     let mut new_raw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
-    let on = match unsafe { read_at_path(pml4, r.rdi as i32, r.rsi, &mut old_raw) } {
-        Ok(n) => n,
-        Err(e) => return e,
-    };
     let nn = match unsafe { read_at_path(pml4, r.rdx as i32, r.r10, &mut new_raw) } {
         Ok(n) => n,
         Err(e) => return e,
     };
-    let old = match str_of(&old_raw, on) {
+    let new = match str_of(&new_raw, nn) {
         Ok(p) => p,
         Err(e) => return e,
     };
-    let new = match str_of(&new_raw, nn) {
+    let empty = match unsafe { path_is_empty(pml4, r.rsi) } {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    if empty {
+        if r.r8 & AT_EMPTY_PATH == 0 {
+            return ENOENT as i64;
+        }
+        let open = unsafe { fd_open(r.rdi as i32) };
+        if open.is_null() {
+            return EBADF as i64;
+        }
+        let ret = unsafe {
+            let (kind, node) = ((*open).kind, (*open).node);
+            let ret = if kind != crate::pipe::FD_FILE {
+                EBADF as i64
+            } else if !fdtable::file_node_valid(open) {
+                ESTALE as i64
+            } else {
+                match crate::vfs::hard_link_node(node, new) {
+                    Ok(()) => 0,
+                    Err(e) => crate::mount::errno(e),
+                }
+            };
+            ret
+        };
+        unsafe { fdtable::open_put(open) };
+        return ret;
+    }
+    let on = match unsafe { read_at_path(pml4, r.rdi as i32, r.rsi, &mut old_raw) } {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let old = match str_of(&old_raw, on) {
         Ok(p) => p,
         Err(e) => return e,
     };
@@ -35418,10 +35449,21 @@ fn sys_process_madvise(r: &LinuxRegs) -> i64 {
                 continue;
             }
             let Some((start, end)) = mm_page_range(base, len) else {
-                return if total > 0 { total } else { EFAULT as i64 };
+                return if total > 0 { total } else { EINVAL as i64 };
             };
             if !mm_user_window(start, end) {
                 return if total > 0 { total } else { EFAULT as i64 };
+            }
+            // process_madvise(2) walks the target's VMAs.  A range that is
+            // not mapped in the target is ENOMEM (the Linux answer for a hole;
+            // verified against a 7.0 host).  Returning success for an unmapped
+            // range made a caller believe the advice was applied.
+            let mut va = start;
+            while va < end {
+                if unsafe { vma_find(pml4, va) }.is_none() {
+                    return if total > 0 { total } else { ENOMEM as i64 };
+                }
+                va += 4096;
             }
             if matches!(advice, MADV_DONTNEED | MADV_FREE) {
                 madvise_drop_range(pml4, start, end);

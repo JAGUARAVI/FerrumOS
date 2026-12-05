@@ -370,6 +370,40 @@ static void test_madvise_populate(void) {
     munmap((void *)p, len);
 }
 
+static void test_linkat_empty_path(void) {
+    /* linkat(fd, "", ..., AT_EMPTY_PATH) hard-links the descriptor's object
+     * with no pathname.  glibc's `ln`/`linkat` wrappers and O_PATH-based
+     * tooling use it; a kernel that ignores AT_EMPTY_PATH resolves "" and
+     * returns ENOENT. */
+    const char *src = "/tmp/parity-link-src";
+    const char *dst = "/tmp/parity-link-dst";
+    unlink(dst);
+    int fd = open(src, O_CREAT | O_TRUNC | O_RDWR, 0644);
+    if (fd < 0) {
+        printf("PARITY-SKIP linkat-empty (open errno=%d)\n", errno);
+        return;
+    }
+    CHECK_RET(write(fd, "L", 1), 1, "linkat-empty write");
+    errno = 0;
+    long r = syscall(SYS_linkat, fd, "", AT_FDCWD, dst, AT_EMPTY_PATH);
+    if (r != 0) {
+        printf("PARITY-FAIL linkat AT_EMPTY_PATH errno=%d\n", errno);
+        failures++;
+    } else {
+        struct stat a, b;
+        if (stat(src, &a) != 0 || stat(dst, &b) != 0 || a.st_ino != b.st_ino) {
+            printf("PARITY-FAIL linkat AT_EMPTY_PATH inode mismatch\n");
+            failures++;
+        } else {
+            printf("PARITY-LINKAT-EMPTY-OK ino=%llu\n",
+                   (unsigned long long)a.st_ino);
+        }
+    }
+    unlink(dst);
+    close(fd);
+    unlink(src);
+}
+
 static void test_sched_util_clamp(void) {
     struct sched_attr_local a;
     memset(&a, 0, sizeof(a));
@@ -427,6 +461,7 @@ int main(void) {
     test_statx_btime();
     test_statx_mnt_id();
     test_madvise_populate();
+    test_linkat_empty_path();
     test_sched_util_clamp();
 
     printf("PARITY-VMA-OK\n");
