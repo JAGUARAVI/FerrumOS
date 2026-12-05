@@ -455,21 +455,32 @@ def type_text(s, text: str) -> None:
 
 
 def select_session(s, target: str, timeout: float = 120) -> None:
-    """Cycle the greeter's real session chooser until it reports `target`."""
+    """Cycle the greeter's real session chooser until it reports `target`.
+
+    The chooser logs every step, and the greeter can restart mid-login
+    (resetting the selection), so read the *latest* selection from the whole
+    phase stream rather than requiring one new line per Down press.
+    """
+    base = len(s.serial.all)
     for _ in range(24):
-        mark = len(s.serial.all)
+        before = len(re.findall(rb"GREETER-SESSION-SELECT id=", all_text(s)[base:]))
         key(s, "down")
-        end = time.time() + timeout
+        time.sleep(0.6)
+        end = time.time() + min(timeout, 40)
         while time.time() < end:
-            m = re.search(rb"GREETER-SESSION-SELECT id=(\S+)", all_text(s)[mark:])
-            if m:
-                if m.group(1).decode("ascii", "replace") == target:
+            text = all_text(s)[base:]
+            hits = re.findall(rb"GREETER-SESSION-SELECT id=(\S+)", text)
+            if len(hits) > before:
+                if hits[-1].decode("ascii", "replace") == target:
                     return
                 break
             time.sleep(0.1)
         else:
             fail(f"session chooser did not log a selection while seeking {target}")
-    fail(f"session chooser never reached {target}")
+    text = all_text(s)[base:]
+    hits = re.findall(rb"GREETER-SESSION-SELECT id=(\S+)", text)
+    fail(f"session chooser never reached {target} (saw "
+         f"{[h.decode() for h in hits[-6:]]})")
 
 
 def greeter_pixels(s, stage: str):
