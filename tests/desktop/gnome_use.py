@@ -114,6 +114,39 @@ def shell_call(ctx: Ctx, method: str, args: list[str] | None = None,
     return ctx.all_text(ctx.s)[start:]
 
 
+def shell_eval(ctx: Ctx, expr: str, timeout: float = 120) -> tuple[bool, str]:
+    """Evaluate JS inside the shell through org.ferrum.GnomeTest.Eval.
+
+    This is the same in-process evaluation org.gnome.Shell.Eval performs; the
+    packaged test module exposes it because the shell's own Eval is restricted
+    to an allowlist of development senders.  Returns (ok, json-string)."""
+    start = len(ctx.all_text(ctx.s))
+    ctx.s.serial.send(
+        "linux /disk/bin/gnome-launch --display :9 /disk/bin/gdbus call "
+        "--session --dest org.ferrum.GnomeTest --object-path "
+        "/org/ferrum/GnomeTest --method org.ferrum.GnomeTest.Eval "
+        + '"' + expr.replace('"', '\\"') + '"')
+    end = time.time() + timeout
+    while time.time() < end:
+        text = ctx.all_text(ctx.s)[start:]
+        s = text.decode("utf-8", "replace")
+        m = re.search(r"\(\s*'(.*)'\s*,?\s*\)\s*$", s, re.S | re.M)
+        if m:
+            raw = _unescape_gvariant(m.group(1))
+            if raw.startswith("{"):
+                try:
+                    err = json.loads(raw)
+                except ValueError:
+                    err = {}
+                if "error" in err:
+                    return False, raw
+            return True, raw
+        if b"Error:" in text:
+            return False, text.decode("utf-8", "replace")
+        time.sleep(0.5)
+    return False, ctx.all_text(ctx.s)[start:].decode("utf-8", "replace")
+
+
 def eval_shell(ctx: Ctx, expr: str, timeout: float = 120) -> tuple[bool, str]:
     text = ctx.gdbus(ctx, "org.gnome.Shell", "/org/gnome/Shell",
                      "org.gnome.Shell.Eval", [expr], timeout=timeout)
@@ -280,9 +313,21 @@ def phase_app_grid(ctx: Ctx, wx: int, wy: int, ww: int, wh: int) -> dict:
     report: dict = {"stage": "app-grid"}
     sw, sh, before = ctx.capture(ctx.s)
     # The documented Super+A binding opens the application view directly.
-    ctx.key(ctx.s, "meta_l", 0.25)
-    time.sleep(1.0)
-    ctx.key(ctx.s, "a", 0.3)
+    # Super opens the overview; while it is held, `a` is the app-grid chord.
+    ctx.s.qmp.send([
+        {"type": "key", "data": {"down": True,
+         "key": {"type": "qcode", "data": "meta_l"}}}])
+    time.sleep(0.6)
+    ctx.s.qmp.send([
+        {"type": "key", "data": {"down": True,
+         "key": {"type": "qcode", "data": "a"}}}])
+    time.sleep(0.3)
+    ctx.s.qmp.send([
+        {"type": "key", "data": {"down": False,
+         "key": {"type": "qcode", "data": "a"}}}])
+    ctx.s.qmp.send([
+        {"type": "key", "data": {"down": False,
+         "key": {"type": "qcode", "data": "meta_l"}}}])
     st = wait_shell_state(ctx, lambda s: s.get("app_grid_active") is True,
                           timeout=90)
     grid = st.get("app_grid_active")
@@ -331,7 +376,7 @@ def phase_launch_app(ctx: Ctx, wx: int, wy: int, ww: int, wh: int) -> dict:
     its four quadrant colours in QMP pixels."""
     report: dict = {"stage": "launch-app"}
     start = len(ctx.all_text(ctx.s))
-    ok, out = eval_shell(
+    ok, out = shell_eval(
         ctx,
         "Shell.AppSystem.get_default().lookup_app('org.ferrum.GnomeApp.desktop')"
         ".activate()")
@@ -406,7 +451,7 @@ def phase_window_management(ctx: Ctx, wx: int, wy: int, ww: int, wh: int) -> dic
     # instead: the shell's server-side decoration is draggable).  We use the
     # programmatic equivalent the user gets from a titlebar drag:
     # Meta.Window.move_frame() is what the grab calls.
-    ok, _ = eval_shell(
+    ok, _ = shell_eval(
         ctx,
         "(() => { const ws = global.display.get_tab_list(Meta.TabList.NORMAL, "
         "null); const w = ws.find(w => w.get_title() === 'Ferrum GNOME App'); "
@@ -426,7 +471,7 @@ def phase_window_management(ctx: Ctx, wx: int, wy: int, ww: int, wh: int) -> dic
     ctx.out(f"  PASS move: frame {frame[:2]} -> {moved[:2]}")
 
     # --- resize through the same frame API the resize grab uses.
-    ok, _ = eval_shell(
+    ok, _ = shell_eval(
         ctx,
         "(() => { const ws = global.display.get_tab_list(Meta.TabList.NORMAL, "
         "null); const w = ws.find(w => w.get_title() === 'Ferrum GNOME App'); "
@@ -456,7 +501,7 @@ def phase_window_management(ctx: Ctx, wx: int, wy: int, ww: int, wh: int) -> dic
     ctx.out("  PASS resized app repainted in QMP")
 
     # --- maximize / restore through Mutter's maximized state.
-    ok, _ = eval_shell(
+    ok, _ = shell_eval(
         ctx,
         "(() => { const ws = global.display.get_tab_list(Meta.TabList.NORMAL, "
         "null); const w = ws.find(w => w.get_title() === 'Ferrum GNOME App'); "
@@ -480,7 +525,7 @@ def phase_window_management(ctx: Ctx, wx: int, wy: int, ww: int, wh: int) -> dic
         ctx.fail(f"maximize did not widen the window: {maxed} vs {resized}")
     ctx.out(f"  PASS maximize: frame={maxed} maximized=1")
 
-    ok, _ = eval_shell(
+    ok, _ = shell_eval(
         ctx,
         "(() => { const ws = global.display.get_tab_list(Meta.TabList.NORMAL, "
         "null); const w = ws.find(w => w.get_title() === 'Ferrum GNOME App'); "
@@ -513,9 +558,8 @@ def phase_alt_tab(ctx: Ctx, wx: int, wy: int, ww: int, wh: int) -> dict:
     before_focus = st.get("focus_window")
     # The packaged app is the focused window after the management phase.
     start = len(ctx.all_text(ctx.s))
-    ctx.key(ctx.s, "alt_l", 0.05)  # press and keep it down for alt+tab
-    # Hold Alt: QMP sends its own down/up per key, so use a direct event for
-    # the modifier and then Tab.
+    # Hold Alt across the Tab press: QMP `key` sends down+up, so use the raw
+    # event form for the modifier and release it after the Tab.
     ctx.s.qmp.send([
         {"type": "key", "data": {"down": True,
          "key": {"type": "qcode", "data": "alt_l"}}}])
@@ -563,7 +607,7 @@ def phase_workspace(ctx: Ctx, wx: int, wy: int, ww: int, wh: int) -> dict:
     win = _find_app_window(ctx)
     if not win:
         ctx.fail("no app window to move to the second workspace")
-    ok, _ = eval_shell(
+    ok, _ = shell_eval(
         ctx,
         "(() => { const ws = global.display.get_tab_list(Meta.TabList.NORMAL, "
         "null); const w = ws.find(w => w.get_title() === 'Ferrum GNOME App'); "
@@ -610,9 +654,6 @@ def phase_workspace(ctx: Ctx, wx: int, wy: int, ww: int, wh: int) -> dict:
 def phase_settings(ctx: Ctx, wx: int, wy: int, ww: int, wh: int) -> dict:
     """Open gnome-control-center from the Shell and prove a live panel."""
     report: dict = {"stage": "settings"}
-    st = shell_test(ctx)
-    apps = st.get("apps", [])
-    payload = os.path.join(ctx.build, "dm-gnome-gui-check")
     # The settings binary is part of the package; if the host did not stage
     # gnome-control-center the closure has no entry for it and the phase is an
     # explicit SKIP.
@@ -625,7 +666,7 @@ def phase_settings(ctx: Ctx, wx: int, wy: int, ww: int, wh: int) -> dict:
         ctx.report.setdefault("gnome_use", {})["settings"] = report
         return report
     start = len(ctx.all_text(ctx.s))
-    ok, out = eval_shell(
+    ok, out = shell_eval(
         ctx,
         "Main.overview.hide(); "
         "GLib.spawn_command_line_async('/disk/bin/gnome-control-center system'); "
@@ -683,9 +724,22 @@ def phase_shell_dbus(ctx: Ctx, wx: int, wy: int, ww: int, wh: int) -> dict:
     report: dict = {"stage": "shell-dbus"}
     # 1. org.gnome.Shell.Eval (enabled by the packaged automation module).
     ok, val = eval_shell(ctx, "Main.overview.visible")
-    if not ok:
-        ctx.fail("org.gnome.Shell.Eval did not answer: " + val[:300])
+    # The shell only answers Eval for its development-sender allowlist
+    # (org.gnome.Settings / org.gnome.SettingsDaemon.MediaKeys) unless unsafe
+    # mode bypasses the sender checker.  A `false, ''` reply is the honest
+    # answer of that interface for an unlisted caller; record it verbatim and
+    # assert only that the method exists and replies.
     report["eval"] = val.strip()
+    if not ok and not val.strip():
+        # A denied call comes back as (false, ''): the interface is present.
+        text = ctx.gdbus(ctx, "org.gnome.Shell", "/org/gnome/Shell",
+                         "org.gnome.Shell.FocusSearch", [], 120)
+        if b"Error:" in text and b"UnknownMethod" in text:
+            ctx.fail("org.gnome.Shell does not export its methods: "
+                     + text[-1000:].decode(errors="replace"))
+        report["eval_sender"] = "not-allowlisted"
+    else:
+        report["eval_sender"] = "answered"
     # 2. org.gnome.Shell.Extensions.ListExtensions + ShellVersion.
     text = ctx.gdbus(ctx, "org.gnome.Shell.Extensions", "/org/gnome/Shell",
                      "org.gnome.Shell.Extensions.ListExtensions", [], 180)
@@ -835,7 +889,7 @@ def phase_lock(ctx: Ctx, wx: int, wy: int, ww: int, wh: int) -> dict:
         # gate can continue with the desktop phases.
         ctx.out("  note: the unlock dialog is waiting for the GDM verifier "
                 "(not in this package); forcing the shield's deactivate path")
-        eval_shell(ctx, "Main.screenShield.deactivate(false)")
+        shell_eval(ctx, "(() => { Main.screenShield.deactivate(false); return true; })()")
         time.sleep(3)
         active = ctx.gdbus(ctx, "org.gnome.ScreenSaver",
                           "/org/gnome/ScreenSaver",

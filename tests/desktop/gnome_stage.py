@@ -999,15 +999,6 @@ def stage_tree(include_hyprland: bool = True) -> tuple[dict[str, tuple[str, int]
     write_fontconfig(os.path.join(BUILD, "gnome-fonts.conf"))
     add("/etc/fonts/fonts.conf", os.path.join(BUILD, "gnome-fonts.conf"))
 
-    # Application desktop entries the Shell reads for the app grid.  The
-    # Settings entry launches gnome-control-center; it is only staged when the
-    # package carries the control center (the About/Network panels come from
-    # the gnome-control-center package).
-    for entry in ("/usr/share/applications/org.gnome.Settings.desktop",
-                  "/usr/share/applications/gnome-about-panel.desktop",
-                  "/usr/share/applications/gnome-network-panel.desktop"):
-        if os.path.exists(entry):
-            add(entry, os.path.basename(entry), 0o644)
 
     # --- gnome-control-center ----------------------------------------------
     # The Settings app the Shell launches from the app grid.  It is a real
