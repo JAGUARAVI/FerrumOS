@@ -256,11 +256,16 @@ def make_disk(work: str, libs: list[tuple[str, str]]) -> str:
     shutil.copyfile(FS_BASE, fs)
     hostfs = build_hostfs()
     for name, src in BINS.items():
-        put(hostfs, fs, src, f"/bin/{name}")
+        put(hostfs, fs, src, f"/disk/bin/{name}")
     for src, guest in libs:
         put(hostfs, fs, src, guest)
     service = os.path.join(WORKBIN, "glib-service")
-    put(hostfs, fs, service, "/bin/glib-service")
+    put(hostfs, fs, service, "/disk/bin/glib-service")
+    for name, text in SCRIPTS.items():
+        path = os.path.join(work, name)
+        with open(path, "w", encoding="ascii") as f:
+            f.write(text)
+        put(hostfs, fs, path, f"/disk/scripts/{name}")
     with open(os.path.join(work, "glib-service.service"), "w",
               encoding="ascii") as f:
         f.write(SERVICE_FILE)
@@ -301,70 +306,70 @@ def check_no_panic(text: bytes):
 GDBUS_ENV = (
     f"export DBUS_SYSTEM_BUS_ADDRESS=unix:path={ADDR}\n"
     "export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/0/bus\n"
-    "export LD_LIBRARY_PATH=/lib:/lib64\n"
+    "export LD_LIBRARY_PATH=/disk/lib:/disk/lib64\n"
 )
 
 SCRIPTS = {
     "gdbus-call.sh": (
         GDBUS_ENV
-        + "/bin/gdbus call --system --dest org.freedesktop.DBus "
+        + "/disk/bin/gdbus call --system --dest org.freedesktop.DBus "
         "--object-path /org/freedesktop/DBus --method org.freedesktop.DBus.GetId\n"
     ),
     "gdbus-introspect-bus.sh": (
         GDBUS_ENV
-        + "/bin/gdbus introspect --system --dest org.freedesktop.DBus "
+        + "/disk/bin/gdbus introspect --system --dest org.freedesktop.DBus "
         "--object-path /org/freedesktop/DBus\n"
     ),
     "gdbus-introspect-root.sh": (
         GDBUS_ENV
-        + "/bin/gdbus introspect --system --dest org.freedesktop.DBus "
-        "--object-path /\n"
+        + "/disk/bin/gdbus introspect --system --dest org.freedesktop.DBus "
+        "--object-path / --recurse\n"
     ),
     "gdbus-activate.sh": (
         GDBUS_ENV
-        + f"/bin/gdbus call --system --dest {SERVICE_NAME} "
+        + f"/disk/bin/gdbus call --system --dest {SERVICE_NAME} "
         f"--object-path {SERVICE_PATH} --method {SERVICE_IFACE}.Echo "
         "activated\n"
     ),
     "gdbus-props.sh": (
         GDBUS_ENV
-        + f"/bin/gdbus call --system --dest {SERVICE_NAME} "
+        + f"/disk/bin/gdbus call --system --dest {SERVICE_NAME} "
         f"--object-path {SERVICE_PATH} --method "
         "org.freedesktop.DBus.Properties.GetAll "
         f"{SERVICE_IFACE}\n"
     ),
     "gdbus-introspect-service.sh": (
         GDBUS_ENV
-        + f"/bin/gdbus introspect --system --dest {SERVICE_NAME} "
+        + f"/disk/bin/gdbus introspect --system --dest {SERVICE_NAME} "
         f"--object-path {SERVICE_PATH}\n"
     ),
     "gdbus-arg-filter.sh": (
         GDBUS_ENV
-        + f"/bin/gdbus call --system --dest {SERVICE_NAME} "
+        + f"/disk/bin/gdbus call --system --dest {SERVICE_NAME} "
         f"--object-path {SERVICE_PATH} --method {SERVICE_IFACE}.Emit "
         "'alpha'\n"
     ),
     "gdbus-bump.sh": (
         GDBUS_ENV
-        + f"/bin/gdbus call --system --dest {SERVICE_NAME} "
+        + f"/disk/bin/gdbus call --system --dest {SERVICE_NAME} "
         f"--object-path {SERVICE_PATH} --method {SERVICE_IFACE}.Bump "
         "'2.0'\n"
     ),
     "gdbus-props-after.sh": (
         GDBUS_ENV
-        + f"/bin/gdbus call --system --dest {SERVICE_NAME} "
+        + f"/disk/bin/gdbus call --system --dest {SERVICE_NAME} "
         f"--object-path {SERVICE_PATH} --method "
         "org.freedesktop.DBus.Properties.Get "
         f"{SERVICE_IFACE} Version\n"
     ),
     "gdbus-monitor.sh": (
         GDBUS_ENV
-        + f"/bin/gdbus monitor --system --dest {SERVICE_NAME} "
+        + f"/disk/bin/gdbus monitor --system --dest {SERVICE_NAME} "
         f"--object-path {SERVICE_PATH}\n"
     ),
     "gdbus-quit-service.sh": (
         GDBUS_ENV
-        + f"/bin/gdbus call --system --dest {SERVICE_NAME} "
+        + f"/disk/bin/gdbus call --system --dest {SERVICE_NAME} "
         f"--object-path {SERVICE_PATH} --method {SERVICE_IFACE}.Quit\n"
     ),
     "become-monitor.sh": (
@@ -374,7 +379,7 @@ SCRIPTS = {
     ),
     "gdbus-shutdown.sh": (
         GDBUS_ENV
-        + "/bin/dbus --address /run/dbus/system_bus_socket shutdown\n"
+        + "/disk/bin/dbus --address /run/dbus/system_bus_socket shutdown\n"
     ),
 }
 

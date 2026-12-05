@@ -590,8 +590,18 @@ impl Server {
             }
         };
         let listener = os::bind_listen(&opts.address, ACCEPT_BACKLOG)?;
+        // The config limit caps connection slots; the CLI `--max-clients`
+        // cannot raise it above the configured/derived bound.
+        let configured = policy
+            .limit("max_completed_connections")
+            .or_else(|| policy.limit("max_connections_per_user"))
+            .map(|v| v.clamp(1, 256) as usize);
+        let slots = match configured {
+            Some(limit) => opts.max_clients.max(1).min(limit),
+            None => opts.max_clients.max(1),
+        };
         let mut clients = Vec::new();
-        for _ in 0..opts.max_clients.max(1) {
+        for _ in 0..slots {
             clients.push(None);
         }
         let service_dirs = if opts.service_dirs.is_empty() {
@@ -615,11 +625,14 @@ impl Server {
             1,
             1024,
         ) as usize;
+        // Default 256 KiB of queued bytes per connection, clamped into
+        // [4 KiB, 4 MiB]; real services flush quickly and a stalled peer is
+        // disconnected by the output timeout.
         let max_out_queue = policy.bounded_limit(
             "max_outgoing_bytes",
-            MAX_OUT_QUEUE as u64,
-            4,
+            (MAX_MESSAGE * 2) as u64,
             4096,
+            4 * 1024 * 1024,
         ) as usize;
         let mut server = Server {
             listener,
@@ -837,7 +850,13 @@ impl Server {
             return false;
         };
         let Some(c) = slot.as_mut() else { return false };
-        if c.out.len() >= self.max_out_queue {
+        // Bound both the queue depth and the total queued bytes: a single
+        // 256 KiB message plus many small ones must not grow this connection's
+        // memory without limit.  `max_out_queue` is the config's
+        // `max_outgoing_bytes` clamped into a workable range; the depth cap
+        // is a conservative messages-per-connection bound.
+        let queued_bytes: usize = c.out.iter().map(|o| o.data.len()).sum();
+        if c.out.len() >= MAX_OUT_QUEUE || queued_bytes + data.len() > self.max_out_queue {
             c.close_after_out = true;
             c.close_reason = "output queue full";
             return false;
