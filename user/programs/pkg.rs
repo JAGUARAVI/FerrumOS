@@ -49,7 +49,15 @@ const V1_MANIFEST_MAX: usize = 192 * 1024;
 // `.fpkg` v2 wire bounds (`FERRPKG2`, format version 2).  The entry encoding
 // is identical; v2 raises only the counts and sizes so a real desktop
 // runtime (GNOME Shell + mutter + mozjs + Mesa) can be one package.
-const V2_MAX_ENTRY_SIZE: u64 = 128 * 1024 * 1024;
+//
+// Per-entry is 256 MiB, the same as v1, not the 128 MiB the first v2 draft
+// used.  128 MiB cannot carry a real shared library: Ubuntu's
+// libLLVM.so.20.1 is 137 MiB, and Mesa's radeonsi/nouveau/llvmpipe drivers
+// link it by DT_NEEDED.  The package-level total (512 MiB) is the bound that
+// actually protects the installer's free-space precheck, and an entry larger
+// than the total is already rejected there, so a smaller per-entry cap only
+// made GPU packages impossible to represent.
+const V2_MAX_ENTRY_SIZE: u64 = 256 * 1024 * 1024;
 const V2_MAX_TOTAL_SIZE: u64 = 512 * 1024 * 1024;
 const V2_MAX_PACKAGE_FILE: u64 = 512 * 1024 * 1024;
 const V2_MANIFEST_MAX: usize = 2 * 1024 * 1024;
