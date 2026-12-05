@@ -66,6 +66,7 @@ const K_MOUNTINFO: u8 = 18;
 const K_FILESYSTEMS: u8 = 19;
 const K_PROC_STAT: u8 = 20;
 const K_PAGECACHE: u8 = 21;
+const K_FFS2STAT: u8 = 22;
 const K_NET_DEV: u8 = 22;
 const K_NET_IF_INET6: u8 = 23;
 const K_NET_TCP: u8 = 24;
@@ -491,6 +492,7 @@ pub fn resolve(path: &str) -> Option<Entry> {
         "/proc/filesystems" => return Some(Entry::new(K_FILESYSTEMS, 0)),
         "/proc/stat" => return Some(Entry::new(K_PROC_STAT, 0)),
         "/proc/pagecache" => return Some(Entry::new(K_PAGECACHE, 0)),
+        "/proc/ffs2stat" => return Some(Entry::new(K_FFS2STAT, 0)),
         "/proc/diskstats" => return Some(Entry::new(K_DISKSTATS, 0)),
         "/proc/partitions" => return Some(Entry::new(K_PARTITIONS, 0)),
         "/proc/devices" => return Some(Entry::new(K_DEVICES, 0)),
@@ -2523,6 +2525,28 @@ fn emit_pagecache(out: &mut Sink) {
         s.invalidations, s.writebacks, s.write_errors));
 }
 
+/// One line per live FerrumFS2 mount: the committed generation/sequence and
+/// the block accounting.  A workload measures its own commit cost by sampling
+/// the `sequence` line before and after; `batching=1 batch_owner=<pid>` means
+/// a grouped transaction is open (only the owner may finish it).
+fn emit_ffs2stat(out: &mut Sink) {
+    crate::mount::ffs2_for_each(|m| {
+        out.line(format_args!(
+            "mount={} point={} generation={} sequence={} commits={} \
+             total_blocks={} free_blocks={} batching={} batch_owner={}\n",
+            m.mount,
+            core::str::from_utf8(&m.point[..m.point_len as usize]).unwrap_or("?"),
+            m.generation,
+            m.sequence,
+            m.sequence,
+            m.total_blocks,
+            m.free_blocks,
+            if m.batching { 1 } else { 0 },
+            m.batch_owner,
+        ));
+    });
+}
+
 /// CPUID.(EAX=1):EDX feature bits that `/proc/cpuinfo` reports after the
 /// always-present baseline.  Names match Linux so engines that parse the file
 /// see the same strings.
@@ -4022,6 +4046,10 @@ unsafe fn generate(e: Entry, out: &mut Sink) -> Result<(), i64> {
             emit_pagecache(out);
             Ok(())
         }
+        K_FFS2STAT => {
+            emit_ffs2stat(out);
+            Ok(())
+        }
         K_FD_DIR => Err(EISDIR),
         K_NET_DIR => Err(EISDIR),
         K_NET_DEV => {
@@ -4538,6 +4566,7 @@ pub fn getdents(e: Entry, start: u64, out: &mut [u8]) -> Result<(usize, u64), i6
             (&b"mounts"[..], K_MOUNTS),
             (&b"net"[..], K_NET_DIR),
             (&b"pagecache"[..], K_PAGECACHE),
+            (&b"ffs2stat"[..], K_FFS2STAT),
             (&b"partitions"[..], K_PARTITIONS),
             (&b"softirqs"[..], K_SOFTIRQS),
             (&b"stat"[..], K_PROC_STAT),

@@ -1073,8 +1073,15 @@ Known gaps:
   `COLLAPSE_RANGE` remain content operations (zero/shift through the write path), and `INSERT_RANGE`/
   `UNSHARE_RANGE` are `EOPNOTSUPP`.  FAT, exFAT and ext4 mounts return `EOPNOTSUPP` for `fallocate`; there
   is no kernel reflink.
-* **One transaction per mutation.**  No write-back cache, write coalescing or journal batching.  Every written
-  block has a checksum entry and every mutation rebuilds the derived checksum/free/refcount/root trees.
+* **One transaction per mutation, unless the caller groups.**  A single `write`/`create`/`unlink` still costs
+  one durable generation.  No write-back cache or journal: every written block has a checksum entry and every
+  mutation rebuilds the derived checksum/free/refcount/root trees.  A caller that needs a burst (a package
+  install, a browser profile flush) can open the grouped transaction (`SYS_FS_TXN` 110, both ABIs, process
+  leader only): mutations stay in the in-memory dirty overlay and one final publish path-copies each changed
+  tree once.  That is explicit batching, not a write-back cache; there is still no background coalescing and
+  no journal.  `tests/linux/fs_txn_probe.c` measures the grouping (24 files: one or two publications, not
+  24), and `/proc/ffs2stat` reports the live per-mount `generation`/`sequence` a caller samples before and
+  after.
 * **FAT32 is not crash-safe.**  Duplicate FATs are written sequentially, FSInfo is a hint, and there is no
   journal.  FAT32 cannot persist mode/uid/gid, xattrs, ACLs, links or separate timestamps; non-ASCII LFN names
   decode as `?`.
