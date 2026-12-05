@@ -336,7 +336,8 @@ The user's explicit steering for this repository:
   pre-page-cache page command still timed out in FFS2 commit/refcount work; a
   180 s run never reached userspace. No network-page or render-parity claim.
   See `docs/COMPAT.md`,
-  `tests/firefox/README.md` and `tests/firefox/evidence-2026-11-24/`.
+  `tests/firefox/README.md`, `tests/firefox/evidence-2026-11-24/` and
+  `tests/firefox/evidence-2026-11-30-audio-nss/`.
 - QuickJS 2024-01-13 (static glibc, 2.17 MiB) runs **ES2020** through the
   Linux ABI at `linux /disk/bin/qjs`; `tests/javascript/qjs_test.py` proves
   classes, BigInt, generators, typed arrays, promise microtasks and a 16 MiB
