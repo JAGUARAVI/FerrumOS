@@ -33,6 +33,7 @@
 static GMainLoop *loop;
 static GDBusConnection *conn;
 static int failures;
+static char version[64] = "1.0";
 
 static const char introspection_xml[] =
     "<node>"
@@ -45,6 +46,9 @@ static const char introspection_xml[] =
     "      <arg type='s' direction='in'/>"
     "    </method>"
     "    <method name='Quit'/>"
+    "    <method name='Bump'>"
+    "      <arg type='s' direction='in'/>"
+    "    </method>"
     "    <signal name='Emitted'>"
     "      <arg type='s'/>"
     "    </signal>"
@@ -96,6 +100,32 @@ static void on_method_call(GDBusConnection *connection, const char *sender,
         g_dbus_method_invocation_return_value(invocation, NULL);
         return;
     }
+    if (strcmp(method_name, "Bump") == 0) {
+        // Change the Version property and emit a real PropertiesChanged with
+        // an arg0-filterable interface name.
+        const char *v = NULL;
+        g_variant_get(parameters, "(&s)", &v);
+        snprintf(version, sizeof(version), "%s", v ? v : "1.0");
+        GError *perr = NULL;
+        GVariantBuilder changed;
+        g_variant_builder_init(&changed, G_VARIANT_TYPE("a{sv}"));
+        g_variant_builder_add(&changed, "{sv}", "Version",
+                              g_variant_new_string(version));
+        GVariant *pc = g_variant_new("(sa{sv}as)", SERVICE_IFACE,
+                                     &changed, NULL);
+        if (!g_dbus_connection_emit_signal(conn, NULL, SERVICE_PATH,
+                                           "org.freedesktop.DBus.Properties",
+                                           "PropertiesChanged", pc, &perr)) {
+            fail("properties-changed", perr ? perr->message : "?");
+            if (perr)
+                g_error_free(perr);
+        } else {
+            printf("GLIB-SERVICE-PROPCHANGED version=%s\n", version);
+            fflush(stdout);
+        }
+        g_dbus_method_invocation_return_value(invocation, NULL);
+        return;
+    }
     if (strcmp(method_name, "Quit") == 0) {
         printf("GLIB-SERVICE-QUIT\n");
         fflush(stdout);
@@ -120,7 +150,7 @@ static GVariant *on_get_property(GDBusConnection *connection, const char *sender
     (void)interface_name;
     (void)user_data;
     if (strcmp(property_name, "Version") == 0)
-        return g_variant_new_string("1.0");
+        return g_variant_new_string(version);
     if (strcmp(property_name, "Healthy") == 0)
         return g_variant_new_boolean(TRUE);
     g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED, "unknown property %s",

@@ -341,8 +341,21 @@ SCRIPTS = {
     "gdbus-arg-filter.sh": (
         GDBUS_ENV
         + f"/bin/gdbus call --system --dest {SERVICE_NAME} "
-        f"--object-path {SERVICE_PATH} --method {SERVICE_IFACE}.Emit "\
+        f"--object-path {SERVICE_PATH} --method {SERVICE_IFACE}.Emit "
         "'alpha'\n"
+    ),
+    "gdbus-bump.sh": (
+        GDBUS_ENV
+        + f"/bin/gdbus call --system --dest {SERVICE_NAME} "
+        f"--object-path {SERVICE_PATH} --method {SERVICE_IFACE}.Bump "
+        "'2.0'\n"
+    ),
+    "gdbus-props-after.sh": (
+        GDBUS_ENV
+        + f"/bin/gdbus call --system --dest {SERVICE_NAME} "
+        f"--object-path {SERVICE_PATH} --method "
+        "org.freedesktop.DBus.Properties.Get "
+        f"{SERVICE_IFACE} Version\n"
     ),
     "gdbus-monitor.sh": (
         GDBUS_ENV
@@ -353,6 +366,11 @@ SCRIPTS = {
         GDBUS_ENV
         + f"/bin/gdbus call --system --dest {SERVICE_NAME} "
         f"--object-path {SERVICE_PATH} --method {SERVICE_IFACE}.Quit\n"
+    ),
+    "become-monitor.sh": (
+        "/disk/bin/dbus --address /run/dbus/system_bus_socket "
+        "monitor --become-monitor --count 1 --timeout 180 "
+        "--interface org.ferrum.GlibService --member Emitted\n"
     ),
     "gdbus-shutdown.sh": (
         GDBUS_ENV
@@ -427,6 +445,38 @@ def run(disk: str, timeout: int, keep: bool) -> None:
         need(sig, b"org.ferrum.GlibService.Emitted", "gdbus monitor signal")
         need(sig, b"('alpha',)", "signal arg0 body")
         print("  PASS gdbus monitor receives a signal (arg0 body)")
+
+        # A real PropertiesChanged with arg0 = the interface name, observed by
+        # the same gdbus monitor connection.
+        out = run_cmd(s, "run /bin/sh /disk/scripts/gdbus-bump.sh",
+                      b"ferrum:/# ", timeout)
+        need(out, b"GLIB-SERVICE-PROPCHANGED version=2.0",
+             "service emitted PropertiesChanged")
+        pc = s.serial.read_until(b"PropertiesChanged", 180)
+        if b"PropertiesChanged" not in pc:
+            pc += s.serial.read_until(b"PropertiesChanged", 120)
+        need(pc, b"PropertiesChanged", "gdbus monitor PropertiesChanged")
+        need(pc, b"org.ferrum.GlibService", "PropertiesChanged interface arg0")
+        need(pc, b"'Version': <'2.0'>", "PropertiesChanged new value")
+        out = run_cmd(s, "run /bin/sh /disk/scripts/gdbus-props-after.sh",
+                      b"ferrum:/# ", timeout)
+        need(out, b"<'2.0'>", "Properties.Get after change")
+        print("  PASS PropertiesChanged delivered with arg0 filter")
+
+        # BecomeMonitor through the native CLI (a read-only eavesdrop view) while
+        # gdbus emits a signal from another connection.
+        s.serial.send("spawn /bin/sh /disk/scripts/become-monitor.sh")
+        bm = s.serial.read_until(b"DBUS-MONITOR-READY", 120)
+        if b"DBUS-MONITOR-READY" not in bm:
+            bm += s.serial.read_until(b"DBUS-MONITOR-READY", 120)
+        need(bm, b"DBUS-MONITOR-READY mode=monitor", "BecomeMonitor CLI ready")
+        out = run_cmd(s, "run /bin/sh /disk/scripts/gdbus-arg-filter.sh",
+                      b"ferrum:/# ", timeout)
+        bmsig = s.serial.read_until(b"DBUS-MONITOR-DONE", 200)
+        if b"DBUS-MONITOR-DONE" not in bmsig:
+            bmsig += s.serial.read_until(b"DBUS-MONITOR-DONE", 120)
+        need(bmsig, b"member=Emitted", "BecomeMonitor saw a routed signal")
+        print("  PASS BecomeMonitor CLI relays a routed signal")
 
         # Clean quit through the service, then a clean broker shutdown.
         out = run_cmd(s, "run /bin/sh /disk/scripts/gdbus-quit-service.sh",
