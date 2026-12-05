@@ -972,6 +972,10 @@ def main() -> int:
         if len(before_order) < 2:
             fail("master/stack layout needs two tiled clients, got "
                  f"{before_order}")
+        # `layoutmsg swapwithmaster` acts on the focused *tiled* window and
+        # returns early for the floating GTK shell, so focus a terminal first.
+        click(s, width * 3 // 4, height // 2, width, height)
+        time.sleep(1.0)
         aw_before = probe(s, "activewindow")
         m = re.search(rb"HYPRPROBE-ACTIVEWINDOW[^\n]*?address=(?:0x)?([0-9a-f]+)", aw_before)
         if not m:

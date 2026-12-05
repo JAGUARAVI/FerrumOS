@@ -1097,6 +1097,36 @@ Aquamarine's timerfd, fall back to a surfaceless EGL platform, and read the
 output FBO back into the wl_shm buffer.  Hyprland is built with
 `-Dxwayland=disabled -Dsystemd=disabled`.
 
+The session is materially more than a nested compositor demo.  The package
+ships one real client per class:
+
+* `/disk/bin/de-term` is an in-tree Wayland **terminal emulator**: an
+  `xdg_toplevel` with a `wl_shm` XRGB8888 cell grid rendered from the shipped
+  Spleen 8x16 console font, a kernel PTY (`posix_openpt`), and a US keyboard
+  translator.  Two instances are started by `hypr-session` and are tiled by
+  `layout = master`.  It is deliberately not foot/weston-terminal: both of
+  those need the host fontconfig/XCursor/XKB stacks, and on the shipped image
+  they never reached a mapped surface (weston-terminal exits in its cursor
+  theme load; foot blocks in `fcft_init` before `wl_display_connect`).  foot
+  and weston-terminal remain packaged; the gate asserts the terminal class it
+  actually gets.
+* `/disk/bin/de-layer-bar` is a real `zwlr_layer_shell_v1` top bar (Hyprland
+  advertises v5): a top-anchored, full-width surface with an exclusive zone,
+  a two-band palette and a clock strip.  It is a documented substitute for
+  waybar, whose GTKmm/ICU/PipeWire closure is ~51 MiB.
+* `/disk/bin/de-session-client` is the GTK3 proof client (pixels, pointer and
+  keyboard).
+
+`/disk/bin/hyprprobe` (native ABI) speaks Hyprland's own IPC protocol and
+answers `clients`, `activeworkspace`, `activewindow` and `layers`; the gate
+uses it to prove the session is scriptable, that a terminal appears in
+Hyprland's client list, that the layer surface is in its layer list, and that
+the workspace and master/stack bindings act on real windows (tiled window
+addresses at 2,34 436x564 and 442,34 356x564).  Hyprland's IPC socket path is
+`$XDG_RUNTIME_DIR/hypr/<signature>/.socket.sock`; a nested per-login
+directory overflows `sun_path`, so the nested compositor gets `/run/hypr`
+while clients keep the freedesktop `/run/user/<uid>`.
+
 When the host passes the virgl probe, the gate boots `virtio-gpu-gl-pci` +
 `egl-headless`, `ferrum-session` opens `/dev/dri/renderD128` and selects Mesa's
 `virtio_gpu`/virgl driver, and Hyprland's own log records
@@ -1143,9 +1173,11 @@ uses that greeter's Power off control, not a serial-side logind call.
 
 Non-claims: this is a nested `wl_shm` presentation session; the GPU path is
 Mesa virgl on the virtio-gpu render node with an explicit CPU FBO readback,
-not dmabuf import/presentation or DRM scanout.  There is no Xwayland,
-layer-shell desktop, portal, D-Bus session, IME/accessibility, multi-output
-or physical-hardware validation.  Mesa's `libgallium` is 42 MiB and the v1
+not dmabuf import/presentation or DRM scanout.  The bar is a real
+layer-shell client but it is a 32 px bar, not a panel ecosystem; the terminal
+is a bounded ASCII/UTF-8 cell grid with no escape sequences, scrollback,
+selection or IME.  There is no Xwayland, portal, D-Bus session service
+policy, IME/accessibility, multi-output or physical-hardware validation.  Mesa's `libgallium` is 42 MiB and the v1
 package format caps one entry at 8 MiB and a payload at 32 MiB, so the Mesa
 runtime (virgl + softpipe fallback) is staged into the test image (as in the
 EGL gate) rather than installed from a `.fpkg`; the Hyprland packages
