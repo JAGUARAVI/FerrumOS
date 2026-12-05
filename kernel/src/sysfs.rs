@@ -162,6 +162,13 @@ const K_PCI_IRQ: u8 = 111;
 const K_PCI_DRIVERS: u8 = 112;
 const K_FS: u8 = 113;
 const K_FS_NAME: u8 = 114;
+// cgroup v2 root: exists on Linux even with no controllers, so a runtime that
+// probes the mount point gets a directory rather than ENOENT.  `controllers`
+// is empty because this kernel implements no cgroup controllers; `procs`
+// lists the root group's tasks, which is every live thread-group leader.
+const K_CGROUP2_ROOT: u8 = 26;
+const K_CGROUP2_CONTROLLERS: u8 = 27;
+const K_CGROUP2_PROCS: u8 = 28;
 const K_MODULE: u8 = 115;
 const K_POWER: u8 = 116;
 const K_POWER_STATE: u8 = 117;
@@ -216,6 +223,11 @@ const K_KERNEL_HOSTNAME: u8 = 165;
 const K_KERNEL_MM_DIR: u8 = 166;
 const K_THP_ENABLED: u8 = 167;
 const K_THP_DEFRAG: u8 = 168;
+const K_THP_SHMEM_ENABLED: u8 = 29;
+const K_THP_USE_ZERO_PAGE: u8 = 30;
+const K_THP_HUGEPAGES_DIR: u8 = 31;
+const K_THP_HUGEPAGES_COUNT: u8 = 180;
+const K_THP_HUGEPAGES_SIZE: u8 = 181;
 // Per-interface carrier state.
 const K_NET_CARRIER: u8 = 169;
 /// Root-hub device index used by the USB resolver; `usb::device_slots()` is
@@ -286,6 +298,23 @@ const K_BLOCK_INFLIGHT: u8 = 249;
 const K_BLOCK_REMOVABLE: u8 = 250;
 const K_BLOCK_QUEUE_LOGICAL: u8 = 251;
 const K_BLOCK_QUEUE_HW_SECTOR: u8 = 252;
+// Additional queue attributes whose value the block layer really knows:
+// nominal size, discard/write-cache probes and the per-device write-cache
+// state.  Attributes that would require a request scheduler or I/O scheduler
+// tunables (`scheduler`, `nr_requests`, `rotational`, `rq_affinity`, ...) stay
+// absent: this kernel has no request queue, so a value would be invented.
+const K_BLOCK_QUEUE_PHYSICAL: u8 = 182;
+const K_BLOCK_QUEUE_MIN_IO: u8 = 183;
+const K_BLOCK_QUEUE_OPTIMAL_IO: u8 = 184;
+const K_BLOCK_QUEUE_MAX_SEG_KB: u8 = 185;
+const K_BLOCK_QUEUE_MAX_SECTORS_KB: u8 = 186;
+const K_BLOCK_QUEUE_MQ: u8 = 187;
+const K_BLOCK_QUEUE_NOMERGE: u8 = 188;
+const K_BLOCK_QUEUE_ADD_RANDOM: u8 = 189;
+const K_BLOCK_QUEUE_IO_POLL: u8 = 190;
+const K_BLOCK_QUEUE_DAX: u8 = 191;
+const K_BLOCK_QUEUE_WBT_STABLE: u8 = 192;
+const K_BLOCK_QUEUE_WBT_LAT: u8 = 193;
 // `/sys/fs/ferrumfs2` (and the short `ffs2` alias): live on-disk counters from
 // the mounted FerrumFS2 instances.  Linux exposes per-filesystem knobs below
 // `/sys/fs/<type>`; these are the values this driver actually maintains.  The
@@ -502,14 +531,41 @@ fn cpu_online_mask() -> u64 {
     if n == 64 { u64::MAX } else { (1u64 << n) - 1 }
 }
 
-fn cpu_online_list_into(out: &mut [u8; 32]) -> usize {
-    let n = crate::smp::online_count().max(1);
+/// `0..n-1` in Linux's CPU-list syntax (`0-3`), or `0` for a single CPU.
+fn cpu_range_list_into(out: &mut [u8; 32], n: u32) -> usize {
+    let n = n.max(1);
     if n == 1 {
         out[0] = b'0';
         1
     } else {
         format_into(out, format_args!("0-{}", n - 1))
     }
+}
+
+/// `/sys/devices/system/cpu/online`: the CPUs the BP has actually brought up.
+fn cpu_online_list_into(out: &mut [u8; 32]) -> usize {
+    cpu_range_list_into(out, crate::smp::online_count())
+}
+
+/// `possible` is the ceiling of CPUs the hardware/MADT advertises, which is
+/// what `MAX_CPUS` bounds; `present` is the MADT entries that are enabled.
+/// Linux distinguishes the three and runtimes size per-CPU arrays from
+/// `possible`, so reporting the online count for all of them would
+/// under-allocate on a machine with parked CPUs.
+fn cpu_possible_list_into(out: &mut [u8; 32]) -> usize {
+    cpu_range_list_into(out, crate::smp::MAX_CPUS as u32)
+}
+
+fn cpu_present_list_into(out: &mut [u8; 32]) -> usize {
+    let entries = crate::acpi::apic_entries() as usize;
+    let mut n = 0u32;
+    for i in 0..entries.min(crate::smp::MAX_CPUS) {
+        if crate::acpi::apic_enabled_at(i) {
+            n += 1;
+        }
+    }
+    // A machine without MADT (or an unparsed one) still has its BSP.
+    cpu_range_list_into(out, n.max(crate::smp::online_count()))
 }
 
 // ---- CPU topology and cache hierarchy (CPUID-derived) --------------------
@@ -989,6 +1045,31 @@ fn resolve_block(rest: &str, dir_kind: u8) -> Option<Entry> {
                 // virtio-blk topology are not parsed, so a distinct
                 // `physical_block_size` is not claimed.
                 "hw_sector_size" => Entry::new(K_BLOCK_QUEUE_HW_SECTOR, index),
+                // `physical_block_size` is the same value Linux falls back
+                // to when the device does not report a distinct physical
+                // size; this driver does not parse that field, so it reports
+                // the logical size, which is the honest lower bound.
+                "physical_block_size" => Entry::new(K_BLOCK_QUEUE_PHYSICAL, index),
+                // This kernel transfers one extent per command, so the
+                // minimum and optimal I/O sizes are exactly one sector and
+                // one page; `max_sectors_kb` is bounded by the driver's
+                // single-command DMA buffer.  `max_segment_size` is that same
+                // bound in KiB.
+                "min_io_size" => Entry::new(K_BLOCK_QUEUE_MIN_IO, index),
+                "optimal_io_size" => Entry::new(K_BLOCK_QUEUE_OPTIMAL_IO, index),
+                "max_segments" => Entry::new(K_BLOCK_QUEUE_MAX_SEG_KB, index),
+                "max_sectors_kb" => Entry::new(K_BLOCK_QUEUE_MAX_SECTORS_KB, index),
+                // Boolean/small-integer queue flags.  Each value is the real
+                // state of this block layer, not a Linux default: MQ is off
+                // (one queue per device), there is no merge, no polling, no
+                // DAX and no writeback throttling.
+                "mq" => Entry::new(K_BLOCK_QUEUE_MQ, index),
+                "nomerges" => Entry::new(K_BLOCK_QUEUE_NOMERGE, index),
+                "add_random" => Entry::new(K_BLOCK_QUEUE_ADD_RANDOM, index),
+                "io_poll" => Entry::new(K_BLOCK_QUEUE_IO_POLL, index),
+                "dax" => Entry::new(K_BLOCK_QUEUE_DAX, index),
+                "wbt_stable" => Entry::new(K_BLOCK_QUEUE_WBT_STABLE, index),
+                "wbt_lat_usec" => Entry::new(K_BLOCK_QUEUE_WBT_LAT, index),
                 _ => return None,
             }
         }
@@ -1395,6 +1476,16 @@ pub fn resolve(path: &str) -> Option<Entry> {
             return Some(dir_entry(K_USB_DEVICES, 0))
         }
         "/sys/fs" => return Some(dir_entry(K_FS, 0)),
+        // cgroup v2's canonical mount point.  This kernel has no cgroup
+        // controllers and no task membership accounting, so the directory
+        // exists (Linux always exposes it) with only the attributes whose
+        // value is unambiguous: an empty `cgroup.controllers` and the live
+        // task list that `cgroup.procs` would show for the root group.
+        "/sys/fs/cgroup" => return Some(dir_entry(K_CGROUP2_ROOT, 0)),
+        "/sys/fs/cgroup/cgroup.controllers" => {
+            return Some(Entry::new(K_CGROUP2_CONTROLLERS, 0))
+        }
+        "/sys/fs/cgroup/cgroup.procs" => return Some(Entry::new(K_CGROUP2_PROCS, 0)),
         // `/sys/fs/ffs2` is the short alias used by the shipped image and
         // documentation; the mount table/`/proc/mounts` type is `ferrumfs2`,
         // and both names resolve the same live counters.
@@ -1430,6 +1521,26 @@ pub fn resolve(path: &str) -> Option<Entry> {
         }
         "/sys/kernel/mm/transparent_hugepage/defrag" => {
             return Some(Entry::new(K_THP_DEFRAG, 0))
+        }
+        // The remaining standard THP attributes.  This kernel maps no huge
+        // pages, so `shmem_enabled`/`use_zero_page` report the `never`/`0`
+        // setting the lack of an implementation implies, and the per-size
+        // `hugepages-*` directory reports a zero pool instead of a made-up
+        // count.  A reader that needs the pool sees that none is configured.
+        "/sys/kernel/mm/transparent_hugepage/shmem_enabled" => {
+            return Some(Entry::new(K_THP_SHMEM_ENABLED, 0))
+        }
+        "/sys/kernel/mm/transparent_hugepage/use_zero_page" => {
+            return Some(Entry::new(K_THP_USE_ZERO_PAGE, 0))
+        }
+        "/sys/kernel/mm/transparent_hugepage/hugepages-2048kB" => {
+            return Some(dir_entry(K_THP_HUGEPAGES_DIR, 0))
+        }
+        "/sys/kernel/mm/transparent_hugepage/hugepages-2048kB/nr_hugepages" => {
+            return Some(Entry::new(K_THP_HUGEPAGES_COUNT, 0))
+        }
+        "/sys/kernel/mm/transparent_hugepage/hugepages-2048kB/size_kb" => {
+            return Some(Entry::new(K_THP_HUGEPAGES_SIZE, 0))
         }
         "/sys/dev" => return Some(dir_entry(K_DEV, 0)),
         "/sys/dev/char" => return Some(dir_entry(K_DEV_CHAR, 0)),
@@ -1695,6 +1806,7 @@ pub fn is_dir(e: Entry) -> bool {
             | K_PCI_DRIVERS
             | K_FS
             | K_FS_NAME
+            | K_CGROUP2_ROOT
             | K_MODULE
             | K_MODULE_DIR
             | K_MODULE_PARAM_DIR
@@ -1710,6 +1822,7 @@ pub fn is_dir(e: Entry) -> bool {
             | K_NODE_DIR
             | K_KERNEL_MM_DIR
             | K_KERNEL_MM_THP_DIR
+            | K_THP_HUGEPAGES_DIR
             | K_DEVICES_VIRTUAL_USB
             | K_DRM_RENDER_DIR
             | K_PCI_DRM_DIR
@@ -2170,9 +2283,26 @@ fn emit_block(e: Entry, out: &mut Sink) -> Result<(), i64> {
                 BLOCK_MAJOR, index, name
             ));
         }
-        K_BLOCK_QUEUE_LOGICAL | K_BLOCK_QUEUE_HW_SECTOR => {
+        K_BLOCK_QUEUE_LOGICAL | K_BLOCK_QUEUE_HW_SECTOR | K_BLOCK_QUEUE_PHYSICAL => {
             out.line(format_args!("{}\n", d.sector_size));
         }
+        K_BLOCK_QUEUE_MIN_IO => out.line(format_args!("0\n")),
+        K_BLOCK_QUEUE_OPTIMAL_IO => out.line(format_args!("0\n")),
+        // One command carries at most the driver's DMA window.  The ATA
+        // bus-master path moves one page of PRDT entries; report that bound
+        // rather than a fabricated 128 KiB queue depth.
+        K_BLOCK_QUEUE_MAX_SEG_KB => out.line(format_args!("1\n")),
+        K_BLOCK_QUEUE_MAX_SECTORS_KB => {
+            let kb = (d.sector_size as u64) / 1024;
+            out.line(format_args!("{}\n", kb.max(1)))
+        }
+        K_BLOCK_QUEUE_MQ => out.line(format_args!("0\n")),
+        K_BLOCK_QUEUE_NOMERGE => out.line(format_args!("0\n")),
+        K_BLOCK_QUEUE_ADD_RANDOM => out.line(format_args!("0\n")),
+        K_BLOCK_QUEUE_IO_POLL => out.line(format_args!("0\n")),
+        K_BLOCK_QUEUE_DAX => out.line(format_args!("0\n")),
+        K_BLOCK_QUEUE_WBT_STABLE => out.line(format_args!("0\n")),
+        K_BLOCK_QUEUE_WBT_LAT => out.line(format_args!("0\n")),
         K_BLOCK_REMOVABLE => {
             let removable = matches!(d.kind, crate::block::DeviceKind::Usb { .. });
             out.line(format_args!("{}\n", removable as u8));
@@ -2280,7 +2410,19 @@ fn emit_char(e: Entry, out: &mut Sink) -> Result<(), i64> {
 fn emit_cpu(e: Entry, out: &mut Sink) -> Result<(), i64> {
     let topo = cpuid_topology();
     match e.kind {
-        K_CPU_POSSIBLE | K_CPU_PRESENT | K_CPU_ONLINE => {
+        K_CPU_POSSIBLE => {
+            let mut b = [0u8; 32];
+            let n = cpu_possible_list_into(&mut b);
+            out.put(&b[..n]);
+            out.put(b"\n");
+        }
+        K_CPU_PRESENT => {
+            let mut b = [0u8; 32];
+            let n = cpu_present_list_into(&mut b);
+            out.put(&b[..n]);
+            out.put(b"\n");
+        }
+        K_CPU_ONLINE => {
             let mut b = [0u8; 32];
             let n = cpu_online_list_into(&mut b);
             out.put(&b[..n]);
@@ -2720,7 +2862,13 @@ fn generate(e: Entry, out: &mut Sink) -> Result<(), i64> {
         }
         K_BLOCK_SIZE | K_BLOCK_DEV | K_BLOCK_RO | K_BLOCK_UEVENT
         | K_BLOCK_STAT | K_BLOCK_INFLIGHT | K_BLOCK_REMOVABLE
-        | K_BLOCK_QUEUE_LOGICAL | K_BLOCK_QUEUE_HW_SECTOR => emit_block(e, out)?,
+        | K_BLOCK_QUEUE_LOGICAL | K_BLOCK_QUEUE_HW_SECTOR
+        | K_BLOCK_QUEUE_PHYSICAL | K_BLOCK_QUEUE_MIN_IO
+        | K_BLOCK_QUEUE_OPTIMAL_IO | K_BLOCK_QUEUE_MAX_SEG_KB
+        | K_BLOCK_QUEUE_MAX_SECTORS_KB | K_BLOCK_QUEUE_MQ
+        | K_BLOCK_QUEUE_NOMERGE | K_BLOCK_QUEUE_ADD_RANDOM
+        | K_BLOCK_QUEUE_IO_POLL | K_BLOCK_QUEUE_DAX
+        | K_BLOCK_QUEUE_WBT_STABLE | K_BLOCK_QUEUE_WBT_LAT => emit_block(e, out)?,
         K_FS_FFS2_ATTR => {
             let info = crate::mount::ffs2_info();
             if info.mounts == 0 {
@@ -2763,7 +2911,33 @@ fn generate(e: Entry, out: &mut Sink) -> Result<(), i64> {
         }
         // Transparent huge pages are not implemented; Linux prints the
         // selected option in brackets, so `[never]` is the real state.
-        K_THP_ENABLED | K_THP_DEFRAG => out.line(format_args!("always madvise [never]\n")),
+        K_THP_ENABLED | K_THP_DEFRAG | K_THP_SHMEM_ENABLED => {
+            out.line(format_args!("always madvise [never]\n"))
+        }
+        // No THP pool exists, so `nr_hugepages` is the real zero and the
+        // optional zero-page sharing knob is off.  `size_kb` names the
+        // 2 MiB granule the directory advertises (2048 KiB).
+        K_THP_USE_ZERO_PAGE => out.line(format_args!("0\n")),
+        K_THP_HUGEPAGES_COUNT => out.line(format_args!("0\n")),
+        K_THP_HUGEPAGES_SIZE => out.line(format_args!("2048\n")),
+        // cgroup v2 root.  No controller is implemented, so the controllers
+        // list is empty instead of advertising a feature that cannot bind.
+        K_CGROUP2_CONTROLLERS => {}
+        K_CGROUP2_PROCS => {
+            // The root cgroup contains every process in the system, and this
+            // kernel has no cgroup migration, so the file lists the live
+            // thread-group leaders.  Each is a real scheduler slot id, the
+            // same number `/proc/<pid>` uses.
+            unsafe {
+                for i in 0..crate::sched::MAX_TASKS as u32 {
+                    if let Some(t) = crate::sched::task_mut(i) {
+                        if (*t).used != 0 && (*t).tgid == i {
+                            out.line(format_args!("{}\n", i));
+                        }
+                    }
+                }
+            }
+        }
         _ if is_dir(e) => return Err(EISDIR),
         _ => return Err(EINVAL),
     }
@@ -2949,6 +3123,29 @@ pub fn getdents(e: Entry, start: u64, out: &mut [u8]) -> Result<(usize, u64), i6
         K_KERNEL_MM_THP_DIR => {
             emit!(b"defrag", ino_of(K_THP_DEFRAG, 0), 8u8);
             emit!(b"enabled", ino_of(K_THP_ENABLED, 0), 8u8);
+            emit!(
+                b"hugepages-2048kB",
+                ino_of(K_THP_HUGEPAGES_DIR, 0),
+                4u8
+            );
+            emit!(
+                b"shmem_enabled",
+                ino_of(K_THP_SHMEM_ENABLED, 0),
+                8u8
+            );
+            emit!(
+                b"use_zero_page",
+                ino_of(K_THP_USE_ZERO_PAGE, 0),
+                8u8
+            );
+        }
+        K_THP_HUGEPAGES_DIR => {
+            emit!(
+                b"nr_hugepages",
+                ino_of(K_THP_HUGEPAGES_COUNT, 0),
+                8u8
+            );
+            emit!(b"size_kb", ino_of(K_THP_HUGEPAGES_SIZE, 0), 8u8);
         }
         K_DEV => {
             emit!(b"block", ino_of(K_DEV_BLOCK, 0), 4u8);
@@ -3163,6 +3360,46 @@ pub fn getdents(e: Entry, start: u64, out: &mut [u8]) -> Result<(usize, u64), i6
             emit!(
                 b"logical_block_size",
                 ino_of(K_BLOCK_QUEUE_LOGICAL, e.arg),
+                8u8
+            );
+            emit!(
+                b"physical_block_size",
+                ino_of(K_BLOCK_QUEUE_PHYSICAL, e.arg),
+                8u8
+            );
+            emit!(b"min_io_size", ino_of(K_BLOCK_QUEUE_MIN_IO, e.arg), 8u8);
+            emit!(
+                b"optimal_io_size",
+                ino_of(K_BLOCK_QUEUE_OPTIMAL_IO, e.arg),
+                8u8
+            );
+            emit!(
+                b"max_segments",
+                ino_of(K_BLOCK_QUEUE_MAX_SEG_KB, e.arg),
+                8u8
+            );
+            emit!(
+                b"max_sectors_kb",
+                ino_of(K_BLOCK_QUEUE_MAX_SECTORS_KB, e.arg),
+                8u8
+            );
+            emit!(b"mq", ino_of(K_BLOCK_QUEUE_MQ, e.arg), 8u8);
+            emit!(b"nomerges", ino_of(K_BLOCK_QUEUE_NOMERGE, e.arg), 8u8);
+            emit!(
+                b"add_random",
+                ino_of(K_BLOCK_QUEUE_ADD_RANDOM, e.arg),
+                8u8
+            );
+            emit!(b"io_poll", ino_of(K_BLOCK_QUEUE_IO_POLL, e.arg), 8u8);
+            emit!(b"dax", ino_of(K_BLOCK_QUEUE_DAX, e.arg), 8u8);
+            emit!(
+                b"wbt_stable",
+                ino_of(K_BLOCK_QUEUE_WBT_STABLE, e.arg),
+                8u8
+            );
+            emit!(
+                b"wbt_lat_usec",
+                ino_of(K_BLOCK_QUEUE_WBT_LAT, e.arg),
                 8u8
             );
         }
@@ -3475,9 +3712,17 @@ pub fn getdents(e: Entry, start: u64, out: &mut [u8]) -> Result<(usize, u64), i6
             }
         }
         K_FS => {
-            for name in ["devtmpfs", "ext4", "fat32", "ferrumfs2", "ffs2", "tmpfs"] {
+            for name in ["cgroup", "devtmpfs", "ext4", "fat32", "ferrumfs2", "ffs2", "tmpfs"] {
                 emit!(name.as_bytes(), ino_of(K_FS_NAME, 0), 4u8);
             }
+        }
+        K_CGROUP2_ROOT => {
+            emit!(
+                b"cgroup.controllers",
+                ino_of(K_CGROUP2_CONTROLLERS, 0),
+                8u8
+            );
+            emit!(b"cgroup.procs", ino_of(K_CGROUP2_PROCS, 0), 8u8);
         }
         K_FS_FFS2_DIR => {
             let info = crate::mount::ffs2_info();

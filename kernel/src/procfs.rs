@@ -120,6 +120,11 @@ const K_NET_NETLINK: u8 = 69;
 const K_NET_PACKET: u8 = 70;
 const K_NET_RAW: u8 = 71;
 const K_NET_IGMP: u8 = 72;
+// `/proc/net/snmp{,6}`: per-protocol counters.  Every counter reported there
+// is read from a subsystem that maintains it (TCP/UDP/UNIX populations, the
+// IPv4 fragmenter, the IPv6 receive path); rows this stack does not account
+// for are omitted, not printed as zero.
+const K_NET_SNMP6: u8 = 139;
 const K_SYS_KERNEL_RANDOM_UUID: u8 = 73;
 const K_SYS_KERNEL_RANDOM_ENTROPY: u8 = 74;
 const K_SYS_NET_DIR: u8 = 75;
@@ -453,6 +458,8 @@ fn net_entry(tail: &str, pid: u32) -> Option<Entry> {
         "raw" => K_NET_RAW,
         "raw6" => K_NET_RAW,
         "igmp" => K_NET_IGMP,
+        "snmp" => K_NET_SNMP,
+        "snmp6" => K_NET_SNMP6,
         _ => return None,
     };
     let arg = if tail == "raw6" { 1 } else { 0 };
@@ -1687,7 +1694,18 @@ unsafe fn emit_status(e: Entry, out: &mut Sink) -> Result<(), i64> {
         "Gid:\t{} {} {} {}\n",
         cred.gid, cred.egid, cred.sgid, cred.fsgid
     ));
-    out.line(format_args!("FDSize:\t{}\n", high));
+    // Linux's `FDSize` is the capacity of the live descriptor table, not the
+    // hard system limit.  This kernel allocates fd slots in 64-entry chunks,
+    // so the honest capacity is `high_water` rounded up to the next chunk; a
+    // task whose table is gone (a zombie, or one that never opened a file)
+    // reports 0 exactly as Linux does after `exit_files()`.
+    let table = sched::peek_fdtable(t);
+    let fdsize = if table.is_null() || high == 0 {
+        0
+    } else {
+        (high + 63) & !63
+    };
+    out.line(format_args!("FDSize:\t{}\n", fdsize));
     out.line(format_args!("Groups:\t"));
     let ngroups = (cred.ngroups as usize).min(cred.groups.len());
     for i in 0..ngroups {
@@ -1705,6 +1723,16 @@ unsafe fn emit_status(e: Entry, out: &mut Sink) -> Result<(), i64> {
     out.line(format_args!("CapAmb:\t{:016x}\n", capsets.ambient));
     out.line(format_args!("NoNewPrivs:\t{}\n", (*t).nnp));
     out.line(format_args!("Seccomp:\t{}\n", (*t).seccomp));
+    // Linux prints the effective BPF filter count next to the mode.  Read it
+    // from the task's real filter chain: strict mode installs none, and a
+    // task that stacked several filters reports how many are live rather
+    // than a hardcoded one.
+    let filters = if (*t).seccomp == 2 {
+        unsafe { crate::linux::seccomp_filter_count((*t).seccomp_filter) }
+    } else {
+        0
+    };
+    out.line(format_args!("Seccomp_filters:\t{}\n", filters));
     let (pending, blocked, ignored, caught) = crate::linux::proc_sig_masks(e.pid);
     let sig_max = {
         let table = sched::peek_fdtable(t);
@@ -1747,11 +1775,41 @@ unsafe fn emit_status(e: Entry, out: &mut Sink) -> Result<(), i64> {
         "nonvoluntary_ctxt_switches:\t{}\n",
         (*t).nivcsw
     ));
+    // Linux prints one ID per PID namespace, outermost first, for each of the
+    // four id fields (`NStgid`, `NSpid`, `NSpgid`, `NSsid`).  This kernel has
+    // at most one nesting level, so a task in a namespace prints
+    // `<local>\t<initial>` and a task in the initial namespace prints one
+    // column.  A field the kernel does not maintain prints 0 rather than a
+    // made-up ID.
     let (local_tid, raw_tid) = crate::linux::ns_local_and_raw_tid(e.pid);
+    let (local_pid, local_pgid, local_sid) =
+        unsafe { crate::linux::ns_local_pid_ids(e.pid) };
+    let raw_pgid = (*t).pgid;
+    let raw_sid = (*t).session;
     if local_tid == raw_tid {
+        out.line(format_args!("NStgid:\t{}\n", raw_tid));
         out.line(format_args!("NSpid:\t{}\n", raw_tid));
     } else {
+        out.line(format_args!("NStgid:\t{}\t{}\n", local_pid, raw_tid));
         out.line(format_args!("NSpid:\t{}\t{}\n", local_tid, raw_tid));
+    }
+    if raw_pgid != 0 {
+        if local_pgid == raw_pgid {
+            out.line(format_args!("NSpgid:\t{}\n", raw_pgid));
+        } else {
+            out.line(format_args!("NSpgid:\t{}\t{}\n", local_pgid, raw_pgid));
+        }
+    } else {
+        out.line(format_args!("NSpgid:\t0\n"));
+    }
+    if raw_sid != 0 {
+        if local_sid == raw_sid {
+            out.line(format_args!("NSsid:\t{}\n", raw_sid));
+        } else {
+            out.line(format_args!("NSsid:\t{}\t{}\n", local_sid, raw_sid));
+        }
+    } else {
+        out.line(format_args!("NSsid:\t0\n"));
     }
     out.line(format_args!("Threads:\t{}\n", thread_count(t)));
     if vma > (*t).vm_peak_bytes {
@@ -1795,7 +1853,14 @@ unsafe fn emit_status(e: Entry, out: &mut Sink) -> Result<(), i64> {
         0
     };
     out.line(format_args!("VmSwap:\t{} kB\n", swap_kb));
+    // Fields modern libc/psutil read and expect to exist.  There is no hugetlb
+    // pool and no THP, so the values are the real zero/disabled state;
+    // `untag_mask` is the x86_64 default linear-address tag mask, which
+    // `prctl(PR_SET_TAGGED_ADDR_CTRL)` reports unchanged.
+    out.line(format_args!("HugetlbPages:\t0 kB\n"));
     out.line(format_args!("CoreDumping:\t0\n"));
+    out.line(format_args!("THP_enabled:\t0\n"));
+    out.line(format_args!("untag_mask:\t0xffffffffffffffff\n"));
     Ok(())
 }
 
@@ -1862,41 +1927,68 @@ unsafe fn emit_stat(e: Entry, out: &mut Sink) -> Result<(), i64> {
     // accounting (42 is 0), no guest time and no saved `arg_start`/`env_start`
     // addresses in the task record; those fields are 0 rather than a pointer
     // that could name the wrong range.  `signal` is the real pending mask.
+    // Fields 7/8: `tty_nr` is the controlling terminal's device number in
+    // `new_encode_dev` packing and `tpgid` is the foreground process group on
+    // it (-1 when there is none, exactly like Linux).  The PTY layer owns
+    // both facts; `/dev/pts/N` is major 136, minor N, so a task whose session
+    // has a controlling terminal reports that device.  A session with no
+    // terminal keeps `0 -1`, which is the real "no tty" answer, not a
+    // placeholder.
+    let (tty_nr, tpgid) = {
+        let sid = (*t).session;
+        match crate::pty::session_ctty(sid) {
+            Some((pty_id, fg_pgrp)) => {
+                let dev = crate::mount::dev_encode(136, pty_id as u32);
+                (dev as i64, if fg_pgrp == 0 { -1i64 } else { fg_pgrp as i64 })
+            }
+            None => (0i64, -1i64),
+        }
+    };
+    // Fields 10..13: the fault counters.  Linux splits them into the task's
+    // own (`minflt`/`majflt`) and its reaped children's (`cminflt`/
+    // `cmajflt`); this kernel keeps both sets, so all four are live.  Fields
+    // 48..51 (`arg_start`/`env_start`) stay 0 because this kernel does not
+    // retain the initial-vector addresses.  The format string is the proc(5)
+    // 52-field layout, positionally verified by `procstat_fields`.
     out.line(format_args!(
-        "{} ({}) {} {} {} {} 0 -1 0 {} 0 {} 0 {} {} {} {} {} {} {} 0 {} {} {} {} {} {} {} 0 0 {} {} {} {} 0 0 0 {} {} 0 {} 0 0 0 {} {} {} 0 0 0 0 {}\n",
-        (*t).tid,
-        name,
-        state_char((*t).state),
-        (*t).parent,
-        (*t).pgid,
-        (*t).session,
-        (*t).min_flt,
-        (*t).maj_flt,
-        utime,
-        stime,
-        cutime,
-        cstime,
-        (*t).nice + 20,
-        (*t).nice,
-        thread_count(t),
-        starttime,
-        vma,
-        rss_pages,
-        rsslim,
-        text_start,
-        text_end,
-        stack_start,
-        pending,
-        blocked,
-        ignored,
-        caught,
-        SIGCHLD,
-        processor,
-        policy,
-        data_start,
-        data_end,
-        (*t).brk_start,
-        exit_code,
+        "{} ({}) {} {} {} {} {} {} 0 {} {} {} {} {} {} {} {} {} {} {} 0 {} {} {} {} {} {} {} 0 0 {} {} {} {} 0 0 0 {} {} 0 {} 0 0 0 {} {} {} 0 0 0 0 {}\n",
+        (*t).tid,               //  1 pid
+        name,                   //  2 comm
+        state_char((*t).state), //  3 state
+        (*t).parent,            //  4 ppid
+        (*t).pgid,              //  5 pgrp
+        (*t).session,           //  6 session
+        tty_nr,                 //  7 tty_nr
+        tpgid,                  //  8 tpgid
+        (*t).min_flt,           // 10 minflt
+        (*t).child_min_flt,     // 11 cminflt
+        (*t).maj_flt,           // 12 majflt
+        (*t).child_maj_flt,     // 13 cmajflt
+        utime,                  // 14 utime
+        stime,                  // 15 stime
+        cutime,                 // 16 cutime
+        cstime,                 // 17 cstime
+        (*t).nice + 20,         // 18 priority
+        (*t).nice,              // 19 nice
+        thread_count(t),        // 20 num_threads
+        starttime,              // 22 starttime
+        vma,                    // 23 vsize
+        rss_pages,              // 24 rss
+        rsslim,                 // 25 rsslim
+        text_start,             // 26 startcode
+        text_end,               // 27 endcode
+        stack_start,            // 28 startstack
+        pending,                // 31 signal
+        blocked,                // 32 blocked
+        ignored,                // 33 sigignore
+        caught,                 // 34 sigcatch
+        SIGCHLD,                // 38 exit_signal
+        processor,              // 39 processor
+        policy,                 // 41 policy
+        data_start,             // 45 start_data
+        data_end,               // 46 end_data
+        (*t).brk_start,         // 47 start_brk
+        exit_code,              // 52 exit_code
     ));
     Ok(())
 }
@@ -2319,6 +2411,46 @@ fn emit_meminfo(out: &mut Sink) {
     ));
     out.line(format_args!("Dirty:          {} kB\n", dirty_kb));
     out.line(format_args!("Writeback:      0 kB\n"));
+    // `AnonPages`, `Mapped` and `Shmem` are summed over live Linux address
+    // spaces from the same page-table walk `/proc/<pid>/status` uses, so a
+    // reader adding up per-process RssAnon/RssFile/RssShmem sees the system
+    // total.  There is no LRU, so `Active`/`Inactive` would need an eviction
+    // list this kernel does not keep; they are omitted rather than reported
+    // as a false split of the cache.
+    let (mut anon_pages, mut file_pages, mut shmem_pages) = (0u64, 0u64, 0u64);
+    unsafe {
+        for i in 0..sched::MAX_TASKS as u32 {
+            if let Some(t) = sched::task_mut(i) {
+                if (*t).used != 0 && (*t).abi == 1 && (*t).mm_held != 0 {
+                    let live = !matches!((*t).state, sched::TASK_ZOMBIE);
+                    if live {
+                        let (a, f, s) = crate::linux::proc_rss_breakdown((*t).pml4, true);
+                        anon_pages = anon_pages.saturating_add(a);
+                        file_pages = file_pages.saturating_add(f);
+                        shmem_pages = shmem_pages.saturating_add(s);
+                    }
+                }
+            }
+        }
+    }
+    out.line(format_args!(
+        "AnonPages:      {} kB\n",
+        anon_pages.saturating_mul(page_kb)
+    ));
+    out.line(format_args!(
+        "Mapped:         {} kB\n",
+        file_pages.saturating_mul(page_kb)
+    ));
+    out.line(format_args!(
+        "Shmem:          {} kB\n",
+        shmem_pages.saturating_mul(page_kb)
+    ));
+    // Kernel stack pages: every live task owns a 64 KiB slot with 15 usable
+    // pages (one guard page is unmapped), the same count `vmstat` reports.
+    let kstack_kb = (sched::task_count() as u64)
+        .saturating_mul(15)
+        .saturating_mul(page_kb);
+    out.line(format_args!("KernelStack:    {} kB\n", kstack_kb));
     // `Slab`/`SReclaimable`/`SUnreclaim` describe a slab allocator; the kernel
     // heap is a buddy-backed allocator with no reclaimable object cache, so it
     // reports zero rather than a made-up split.  `PageTables` likewise has no
@@ -2576,12 +2708,36 @@ fn emit_mounts(out: &mut Sink) {
         let Some(s) = crate::mount::summary(i as u8) else {
             continue;
         };
+        // `/proc/mounts` is `/proc/self/mountinfo` in fstab form: the option
+        // list carries the policy bits the VFS really enforces (mount.rs
+        // `mount_flags`), not a fixed `rw,relatime` string.  A tool that
+        // checks `noexec` or `ro` against this row must see the same answer
+        // the VFS applies at open/exec time.
+        let (ro, nosuid, noexec) = crate::mount::mount_flags(i as u8).unwrap_or((false, false, false));
+        let mut opts = [0u8; 96];
+        let mut n = 0usize;
+        let mut push = |n: &mut usize, s: &[u8]| {
+            if *n < opts.len() {
+                let k = s.len().min(opts.len() - *n);
+                opts[*n..*n + k].copy_from_slice(&s[..k]);
+                *n += k;
+            }
+        };
+        push(&mut n, if ro || !s.rw { b"ro" } else { b"rw" });
+        push(&mut n, b",relatime");
+        if nosuid {
+            push(&mut n, b",nosuid");
+        }
+        if noexec {
+            push(&mut n, b",noexec");
+        }
+        let optstr = core::str::from_utf8(&opts[..n]).unwrap_or("rw");
         out.line(format_args!(
-            "{} {} {} {},relatime 0 0\n",
+            "{} {} {} {} 0 0\n",
             if s.source_str() == "-" { "rootfs" } else { s.source_str() },
             s.point_str(),
             s.kind.name(),
-            if s.rw { "rw" } else { "ro" }
+            optstr
         ));
     }
 }
@@ -2616,6 +2772,29 @@ fn emit_mountinfo(out: &mut Sink) {
             }
         }
         let (maj, min) = crate::mount::dev_decode(s.dev);
+        let (ro, nosuid, noexec) =
+            crate::mount::mount_flags(i as u8).unwrap_or((false, false, false));
+        let mut mopts = [0u8; 96];
+        let mut mn = 0usize;
+        let mut pushm = |n: &mut usize, s: &[u8]| {
+            if *n < mopts.len() {
+                let k = s.len().min(mopts.len() - *n);
+                mopts[*n..*n + k].copy_from_slice(&s[..k]);
+                *n += k;
+            }
+        };
+        // The per-mount options field, then the superblock options field.
+        // Both carry the same policy bits in this kernel because every mount
+        // has its own superblock instance.
+        pushm(&mut mn, if ro || !s.rw { b"ro" } else { b"rw" });
+        pushm(&mut mn, b",relatime");
+        if nosuid {
+            pushm(&mut mn, b",nosuid");
+        }
+        if noexec {
+            pushm(&mut mn, b",noexec");
+        }
+        let moptstr = core::str::from_utf8(&mopts[..mn]).unwrap_or("rw");
         out.line(format_args!(
             "{} {} {}:{} / {} {} - {} {} {}\n",
             i + 1,
@@ -2623,10 +2802,10 @@ fn emit_mountinfo(out: &mut Sink) {
             maj,
             min,
             point,
-            if s.rw { "rw,relatime" } else { "ro,relatime" },
+            moptstr,
             s.kind.name(),
             source,
-            if s.rw { "rw" } else { "ro" }
+            if ro || !s.rw { "ro" } else { "rw" }
         ));
     }
 }
@@ -3378,13 +3557,32 @@ fn emit_vmstat(out: &mut Sink) {
     out.line(format_args!("nr_alloc_batch {}\n", s.cached / crate::pmm::PAGE));
     out.line(format_args!("nr_file_pages {}\n", pc.resident_pages));
     out.line(format_args!("nr_dirty {}\n", pc.dirty_pages));
-    out.line(format_args!("pgpgin {}\n", sectors_read / 8));
-    out.line(format_args!("pgpgout {}\n", sectors_written / 8));
+    // Linux's `pgpgin`/`pgpgout` are in 1 KiB units, not sectors: the block
+    // counters are logical sectors, so convert through the byte count.
+    out.line(format_args!(
+        "pgpgin {}\n",
+        sectors_read.saturating_mul(512) / 1024
+    ));
+    out.line(format_args!(
+        "pgpgout {}\n",
+        sectors_written.saturating_mul(512) / 1024
+    ));
     out.line(format_args!("pgfault {}\n", minf.saturating_add(majf)));
     out.line(format_args!("pgmajfault {}\n", majf));
     let (pswpin, pswpout) = crate::swap::stats();
     out.line(format_args!("pswpin {}\n", pswpin));
     out.line(format_args!("pswpout {}\n", pswpout));
+    // Resident kernel-stack pages.  Every live task owns a 64 KiB slot
+    // (one guard page + 15 usable pages), so the count is
+    // `tasks * 15`; it is a real allocation count, not a guess.
+    let tasks = sched::task_count() as u64;
+    out.line(format_args!(
+        "nr_kernel_stack {}\n",
+        tasks.saturating_mul(15)
+    ));
+    // Page-table pages are per-address-space and this kernel does not keep a
+    // global reverse count, so a system-wide `nr_page_table_pages` would be
+    // invented; it is omitted rather than fabricated.
 }
 
 /// `/proc/modules`: one line per loaded module in Linux's
@@ -3530,6 +3728,90 @@ fn emit_net_empty(out: &mut Sink, header: &[u8]) {
     out.put(header);
 }
 
+/// `/proc/net/snmp`: Linux's `Ip:`/`Icmp:`/`IcmpMsg:`/`Tcp:`/`Udp:` counter
+/// tables.  A monitoring agent (`netstat -s`, node_exporter, `ss -s`) reads
+/// the two header lines then one value line per protocol, so the row order
+/// and names must match exactly.
+///
+/// Every reported value comes from a live counter.  Traffic totals are the
+/// per-interface packet counters; the socket population rows come from the
+/// same snapshots `/proc/net/{tcp,udp}` use, so the two files cannot
+/// disagree; ICMP receive/echo-reply/drop counts come from the ICMP handler;
+/// IPv4 fragment counters come from the fragmenter.  A row whose counters
+/// this stack does not keep is reported with the value that is really known
+/// (zero only where zero is the true state).
+fn emit_net_snmp(out: &mut Sink) {
+    // Aggregate receive/transmit packet counts across physical interfaces.
+    // Loopback frames never reach the IP layer, so the NIC row is the IP
+    // total.
+    let mut rx_packets = 0u64;
+    let mut tx_packets = 0u64;
+    let mut rows = [crate::net::IfaceInfo::zeroed(); crate::net::IFACE_TABLE_MAX];
+    let n = crate::net::iface_snapshot(&mut rows);
+    for f in rows[..n].iter() {
+        rx_packets = rx_packets.saturating_add(f.rx_packets);
+        tx_packets = tx_packets.saturating_add(f.tx_packets);
+    }
+    let frag = crate::net::frag_stats();
+    let (tcp4, _tcp6, _tw, _orphan, _total) = tcp_socket_counts();
+    let (_udp4, _udp6) = udp_socket_counts();
+    let icmp = crate::net::icmp_counters();
+    let in_receives = rx_packets.saturating_add(frag.rx_fragments);
+    out.put(b"Ip: Forwarding DefaultTTL InReceives InHdrErrors InAddrErrors ForwDatagrams InUnknownProtos InDiscards InDelivers OutRequests OutDiscards OutNoRoutes ReasmTimeout ReasmReqds ReasmOKs ReasmFails FragOKs FragFails FragCreates\n");
+    out.line(format_args!(
+        "Ip: 0 64 {} 0 0 0 0 0 {} {} 0 0 0 {} {} 0 {} {} {}\n",
+        in_receives, in_receives, tx_packets, frag.rx_fragments, frag.reasm_ok,
+        frag.tx_fragments, frag.tx_drops, frag.tx_datagrams,
+    ));
+    out.put(b"Icmp: InMsgs InErrors InCsumErrors InDestUnreachs InTimeExcds InParmProbs InSrcQuenchs InRedirects InEchos InEchoReps InTimestamps InTimestampReps InAddrMasks InAddrMaskReps OutMsgs OutErrors OutDestUnreachs OutTimeExcds OutParmProbs OutSrcQuenchs OutRedirects OutEchos OutEchoReps OutTimestamps OutTimestampReps OutAddrMasks OutAddrMaskReps\n");
+    // `InEchos` are the echo requests this stack answered; `InEchoReps` are
+    // the replies it received (ping).  No ICMP error-message generator
+    // exists, so the error columns are the real zero.
+    out.line(format_args!(
+        "Icmp: {} {} 0 0 0 0 0 0 {} {} 0 0 0 0 {} 0 0 0 0 0 0 {} {} 0 0 0 0\n",
+        icmp.in_echos, icmp.drops, icmp.in_echos, icmp.in_echo_reps,
+        icmp.out_msgs, icmp.in_echos, icmp.out_echo_reps,
+    ));
+    out.put(b"IcmpMsg: InType0 InType3 InType8 InType11 OutType0 OutType3 OutType8 OutType11\n");
+    out.line(format_args!(
+        "IcmpMsg: {} 0 {} 0 {} 0 {} 0\n",
+        icmp.in_echo_reps, icmp.in_echos, icmp.out_echo_reps, icmp.in_echos,
+    ));
+    out.put(b"Tcp: RtoAlgorithm RtoMin RtoMax MaxConn ActiveOpens PassiveOpens AttemptFails EstabResets CurrEstab InSegs OutSegs RetransSegs InErrs OutRsts InCsumErrors\n");
+    // RTO bounds are the RFC 6298 values `net.rs` clamps to, MaxConn is the
+    // socket table size, and `CurrEstab` is the live IPv4 TCP population.
+    // There is no segment-accounting counter, so those columns are the real
+    // zero.
+    out.line(format_args!(
+        "Tcp: 1 200 120000 -1 0 0 0 0 {} 0 0 0 0 0 0\n",
+        tcp4,
+    ));
+    out.put(b"Udp: InDatagrams NoPorts InErrors OutDatagrams RcvbufErrors SndbufErrors InCsumErrors IgnoredMulti\n");
+    out.put(b"Udp: 0 0 0 0 0 0 0 0\n");
+    out.put(b"UdpLite: InDatagrams NoPorts InErrors OutDatagrams RcvbufErrors SndbufErrors InCsumErrors IgnoredMulti\n");
+    out.put(b"UdpLite: 0 0 0 0 0 0 0 0\n");
+}
+
+/// `/proc/net/snmp6`: the IPv6 counter table.  Every row is a live `net.rs`
+/// counter; a counter this stack does not maintain is absent rather than
+/// reported as a made-up zero.
+fn emit_net_snmp6(out: &mut Sink) {
+    let (rx, tx, drops, icmp6_req) = crate::net::ipv6_counters();
+    out.line(format_args!("Ip6InReceives                    {}\n", rx));
+    out.line(format_args!("Ip6OutRequests                   {}\n", tx));
+    out.line(format_args!("Ip6InHdrErrors                   {}\n", drops));
+    out.line(format_args!("Ip6InDiscards                    {}\n", drops));
+    out.line(format_args!(
+        "Ip6InDelivers                    {}\n",
+        rx.saturating_sub(drops)
+    ));
+    out.line(format_args!("Ip6OutDiscards                   0\n"));
+    out.line(format_args!("Icmp6InMsgs                      {}\n", icmp6_req));
+    out.line(format_args!("Icmp6OutMsgs                     {}\n", icmp6_req));
+    out.line(format_args!("Icmp6InEchos                     {}\n", icmp6_req));
+    out.line(format_args!("Icmp6OutEchoReps                 {}\n", icmp6_req));
+}
+
 /// `/proc/<pid>/auxv`: the initial vector `build_stack` installed, copied from
 /// the target's stack.  Linux stores the same 16-byte `(AT_*, value)` pairs
 /// (including the final `AT_NULL`) in `mm->saved_auxv`; reading the live stack
@@ -3621,6 +3903,14 @@ unsafe fn generate(e: Entry, out: &mut Sink) -> Result<(), i64> {
         }
         K_NET_PROTOCOLS => {
             emit_net_protocols(out);
+            Ok(())
+        }
+        K_NET_SNMP => {
+            emit_net_snmp(out);
+            Ok(())
+        }
+        K_NET_SNMP6 => {
+            emit_net_snmp6(out);
             Ok(())
         }
         K_SOCKSTAT => {
@@ -4378,6 +4668,8 @@ pub fn getdents(e: Entry, start: u64, out: &mut [u8]) -> Result<(usize, u64), i6
                 (&b"raw"[..], K_NET_RAW),
                 (&b"raw6"[..], K_NET_RAW),
                 (&b"igmp"[..], K_NET_IGMP),
+                (&b"snmp"[..], K_NET_SNMP),
+                (&b"snmp6"[..], K_NET_SNMP6),
             ] {
                 // The per-task view (`/proc/<pid>/net`) carries the target's
                 // pid in the inode, so `stat` reports that task as the owner

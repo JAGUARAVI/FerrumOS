@@ -10234,37 +10234,90 @@ pub(crate) fn proc_emit_smaps(
 ///     user pages.
 pub(crate) fn proc_smaps_rollup(pml4: u64, linux_mm: bool, out: &mut crate::procfs::Sink) {
     let snapshot = unsafe { vma_snapshot(pml4) };
-    let mut size: u64 = 0;
-    let mut anon: u64 = 0;
+    let page_kb = crate::pmm::PAGE / 1024;
+    // The rollup must be the exact sum of the per-VMA numbers `smaps` prints,
+    // so it repeats the same per-mapping arithmetic instead of keeping a
+    // second estimate.  The header names the address span it covers and
+    // carries Linux's `[rollup]` label; a task with no user mappings has no
+    // range and Linux prints nothing for it.
+    let (mut lo, mut hi) = (u64::MAX, 0u64);
+    let (mut rss, mut pss, mut pss_dirty, mut pss_anon, mut pss_file, mut pss_shmem) =
+        (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+    let (mut shared_clean, mut shared_dirty, mut private_clean, mut private_dirty) =
+        (0u64, 0u64, 0u64, 0u64);
+    let (mut referenced, mut anonymous, mut swap, mut swap_pss) = (0u64, 0u64, 0u64, 0u64);
     for v in snapshot.iter() {
         let v = *v;
-        let len = v.end.saturating_sub(v.start);
-        size = size.saturating_add(len);
-        if v.kind != VMA_FILE {
-            anon = anon.saturating_add(len);
+        if v.start < lo {
+            lo = v.start;
         }
+        if v.end > hi {
+            hi = v.end;
+        }
+        let rss_pages = if linux_mm {
+            unsafe { crate::procfs::count_user_pages_range(pml4, v.start, v.end) }
+        } else {
+            0
+        };
+        let rss_kb = rss_pages * page_kb;
+        // Shared mappings are accounted to `Shared_*` and each such page's
+        // proportional share to `Pss` is 0 here: this kernel maps shared
+        // pages with a single owner in every case it implements (memfd,
+        // anon-shared and file maps are not multiply mapped), so reporting
+        // them as private would overstate per-process cost while claiming a
+        // share denominator that does not exist.
+        let shared = v.shared || v.kind == VMA_ANON_SHARED;
+        let pss_kb = if shared { 0 } else { rss_kb };
+        let pr_dirty = if shared || !v.writable { 0 } else { rss_kb };
+        let pr_clean = if shared || v.writable { 0 } else { rss_kb };
+        let anon_kb = if v.kind == VMA_FILE { 0 } else { rss_kb };
+        let sw_kb = if linux_mm {
+            crate::swap::count_swap_range(pml4, v.start, v.end) * page_kb
+        } else {
+            0
+        };
+        rss = rss.saturating_add(rss_kb);
+        pss = pss.saturating_add(pss_kb);
+        pss_dirty = pss_dirty.saturating_add(pr_dirty);
+        if v.kind == VMA_FILE {
+            pss_file = pss_file.saturating_add(pss_kb);
+        } else if v.kind == VMA_MEMFD || v.kind == VMA_ANON_SHARED {
+            // Shared anonymous memory is tmpfs-backed in Linux terms, so its
+            // share belongs to `Pss_Shmem`; private anon memory to `Pss_Anon`.
+            pss_shmem = pss_shmem.saturating_add(pss_kb);
+        } else {
+            pss_anon = pss_anon.saturating_add(pss_kb);
+        }
+        shared_clean = shared_clean.saturating_add(0u64);
+        shared_dirty = shared_dirty.saturating_add(0u64);
+        private_clean = private_clean.saturating_add(pr_clean);
+        private_dirty = private_dirty.saturating_add(pr_dirty);
+        referenced = referenced.saturating_add(rss_kb);
+        anonymous = anonymous.saturating_add(anon_kb);
+        swap = swap.saturating_add(sw_kb);
+        // Every swapped page owns exactly one PTE in this kernel, so SwapPss
+        // equals Swap rather than inventing a share ratio.
+        swap_pss = swap_pss.saturating_add(sw_kb);
     }
-    let page_kb = crate::pmm::PAGE / 1024;
-    let rss_kb = if linux_mm {
-        unsafe { crate::procfs::count_user_pages(pml4).saturating_mul(page_kb) }
-    } else {
-        0
-    };
-    out.line(format_args!("{:016x}-{:016x} ---p 00000000 00:00 0\n",
-        0u64, size));
-    // The header line above is the format tools expect before the totals; the
-    // "name" is empty because a rollup covers the whole address space.
-    out.line(format_args!("Size:           {:8} kB\n", size / 1024));
-    out.line(format_args!("KernelPageSize: {:8} kB\n", page_kb));
-    out.line(format_args!("MMUPageSize:    {:8} kB\n", page_kb));
-    out.line(format_args!("Rss:            {:8} kB\n", rss_kb));
-    out.line(format_args!("Pss:            {:8} kB\n", 0));
-    out.line(format_args!("Shared_Clean:   {:8} kB\n", 0));
-    out.line(format_args!("Shared_Dirty:   {:8} kB\n", 0));
-    out.line(format_args!("Private_Clean:  {:8} kB\n", 0));
-    out.line(format_args!("Private_Dirty:  {:8} kB\n", 0));
-    out.line(format_args!("Referenced:     {:8} kB\n", rss_kb));
-    out.line(format_args!("Anonymous:      {:8} kB\n", anon / 1024));
+    if hi <= lo {
+        return;
+    }
+    out.line(format_args!(
+        "{:016x}-{:016x} ---p 00000000 00:00 0                          [rollup]\n",
+        lo, hi
+    ));
+    out.line(format_args!("Rss:            {:8} kB\n", rss));
+    out.line(format_args!("Pss:            {:8} kB\n", pss));
+    out.line(format_args!("Pss_Dirty:      {:8} kB\n", pss_dirty));
+    out.line(format_args!("Pss_Anon:       {:8} kB\n", pss_anon));
+    out.line(format_args!("Pss_File:       {:8} kB\n", pss_file));
+    out.line(format_args!("Pss_Shmem:      {:8} kB\n", pss_shmem));
+    out.line(format_args!("Shared_Clean:   {:8} kB\n", shared_clean));
+    out.line(format_args!("Shared_Dirty:   {:8} kB\n", shared_dirty));
+    out.line(format_args!("Private_Clean:  {:8} kB\n", private_clean));
+    out.line(format_args!("Private_Dirty:  {:8} kB\n", private_dirty));
+    out.line(format_args!("Referenced:     {:8} kB\n", referenced));
+    out.line(format_args!("Anonymous:      {:8} kB\n", anonymous));
     out.line(format_args!("KSM:            {:8} kB\n", 0));
     out.line(format_args!("LazyFree:       {:8} kB\n", 0));
     out.line(format_args!("AnonHugePages:  {:8} kB\n", 0));
@@ -10272,16 +10325,9 @@ pub(crate) fn proc_smaps_rollup(pml4: u64, linux_mm: bool, out: &mut crate::proc
     out.line(format_args!("FilePmdMapped:  {:8} kB\n", 0));
     out.line(format_args!("Shared_Hugetlb: {:8} kB\n", 0));
     out.line(format_args!("Private_Hugetlb:{:8} kB\n", 0));
-    let swap_kb = if linux_mm {
-        crate::swap::count_swap_space(pml4) * page_kb
-    } else {
-        0
-    };
-    out.line(format_args!("Swap:           {:8} kB\n", swap_kb));
-    out.line(format_args!("SwapPss:        {:8} kB\n", swap_kb));
+    out.line(format_args!("Swap:           {:8} kB\n", swap));
+    out.line(format_args!("SwapPss:        {:8} kB\n", swap_pss));
     out.line(format_args!("Locked:         {:8} kB\n", 0));
-    out.line(format_args!("THPeligible:    {:8}\n", 0));
-    out.line(format_args!("VmFlags: rd wr mr mw me ac sd\n"));
 }
 
 unsafe fn open_proc_file(_pml4: u64, path: &str, flags: u64) -> Option<i64> {    if !crate::procfs::is_proc_path(path) {
@@ -22216,6 +22262,25 @@ struct SeccompChain {
     head: *mut SeccompNode,
 }
 
+/// Number of BPF programs in a task's seccomp filter chain, for
+/// `/proc/<pid>/status`'s `Seccomp_filters` row.  Strict mode installs no
+/// filter and a task with no chain reports 0, exactly like Linux; filter mode
+/// reports the live chain length so a sandbox inspector can see that more
+/// than one filter was stacked.
+pub(crate) unsafe fn seccomp_filter_count(chain: u64) -> u32 {
+    let mut n = 0u32;
+    let mut node = if chain == 0 {
+        core::ptr::null_mut()
+    } else {
+        (*(chain as *const SeccompChain)).head
+    };
+    while !node.is_null() && n < 64 {
+        n += 1;
+        node = (*node).next;
+    }
+    n
+}
+
 const BPF_LD: u16 = 0x00;
 const BPF_LDX: u16 = 0x01;
 const BPF_ST: u16 = 0x02;
@@ -31846,6 +31911,42 @@ unsafe fn ns_local_tid_of(raw_slot: u32) -> u32 {
         Some(e) => (*e).local_tid,
         None => raw_slot,
     }
+}
+
+/// Local (namespace) view of a task's thread-group id, process-group id and
+/// session id, for the `NStgid`/`NSpgid`/`NSsid` rows of `/proc/<pid>/status`.
+///
+/// A task in a PID namespace gets one column per namespace it belongs to.
+/// This kernel has at most one nesting level, so the caller prints
+/// `<local>\t<raw>`.  A pgid/sid is the raw slot of its leader, so the same
+/// slot-to-local translation applies; a value with no namespace record (the
+/// task is in the initial namespace) stays the raw id, exactly like Linux.
+pub(crate) unsafe fn ns_local_pid_ids(raw_slot: u32) -> (u32, u32, u32) {
+    let (tgid, pgid, sid) = match sched::task_mut(raw_slot) {
+        Some(t) if (*t).used != 0 => ((*t).tgid, (*t).pgid, (*t).session),
+        _ => (raw_slot, 0, 0),
+    };
+    let local_tgid = match ns_lookup_slot(tgid) {
+        Some(e) => (*e).local_tgid,
+        None => tgid,
+    };
+    let local_pgid = if pgid == 0 {
+        0
+    } else {
+        match ns_lookup_slot(pgid) {
+            Some(e) => (*e).local_tgid,
+            None => pgid,
+        }
+    };
+    let local_sid = if sid == 0 {
+        0
+    } else {
+        match ns_lookup_slot(sid) {
+            Some(e) => (*e).local_tgid,
+            None => sid,
+        }
+    };
+    (local_tgid, local_pgid, local_sid)
 }
 
 /// Bounded procfs `NSpid` view: (local tid, raw tid).  A task outside a PID
