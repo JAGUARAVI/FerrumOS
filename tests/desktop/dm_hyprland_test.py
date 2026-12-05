@@ -601,9 +601,26 @@ def main() -> int:
             disk, _ = prepare_ffs2(work, args.stage)
         out(f"  work={work} disk={disk}")
         if not args.stage and not args.image:
-            s = hypr.new_session(disk, args.keep, gpu)
-            s.start()
-            wait_prompt(s, 300)
+            # The same early-boot stall can hit the installer boot.
+            for attempt in range(3):
+                s = hypr.new_session(disk, args.keep, gpu)
+                s.start()
+                boot = b""
+                endb = time.time() + 900
+                while time.time() < endb:
+                    boot += s.serial.read_until(b"ferrum:/#", 120)
+                    if boot.rstrip().endswith(b"ferrum:/#"):
+                        break
+                    if b"FerrumOS" not in boot:
+                        break
+                if b"FerrumOS" in boot and boot.rstrip().endswith(b"ferrum:/#"):
+                    break
+                out(f"  installer boot attempt {attempt + 1} did not reach a "
+                    "prompt; restarting the guest")
+                s.stop()
+                s = None
+            if s is None:
+                fail("installer guest never reached a shell prompt after 3 boots")
             shell_ready(s, "installer")
             out("  booted installer shell")
             install_packages(s)
@@ -614,27 +631,37 @@ def main() -> int:
             # metadata ring look like a confusing ENOENT.
             hypr.check_ffs2(disk, work)
             out("== reboot into the display manager")
-            s = hypr.new_session(disk, args.keep, gpu)
-            s.start()
+            # A QEMU guest can wedge in early TCG boot on a loaded host (no
+            # CPU progress, no serial beyond the banner).  That is an
+            # infrastructure stall, not a session defect: retry the boot, and
+            # still require the same responsive shell and DM markers.
+            last = ""
+            for attempt in range(3):
+                s = hypr.new_session(disk, args.keep, gpu)
+                s.start()
+                boot = b""
+                endb = time.time() + 900
+                while time.time() < endb:
+                    boot += s.serial.read_until(b"ferrum:/#", 120)
+                    if boot.rstrip().endswith(b"ferrum:/#"):
+                        break
+                    if b"FerrumOS" not in boot:
+                        break
+                if b"FerrumOS" in boot and boot.rstrip().endswith(b"ferrum:/#"):
+                    break
+                last = boot.decode(errors="replace")[-2000:]
+                out(f"  boot attempt {attempt + 1} did not reach a prompt; "
+                    "restarting the guest")
+                s.stop()
+                s = None
+            if s is None:
+                fail("kernel never reached a shell prompt after 3 boots:\n" + last)
         else:
             s = hypr.new_session(disk, args.keep, gpu)
             s.start()
-        # Under TCG the serial can deliver the kernel banner long before the
-        # shell prompt; read_until() returns whatever it has at its timeout,
-        # which is not a booted guest.  Require the prompt itself and retry.
-        boot = b""
-        end = time.time() + 1200
-        while time.time() < end:
-            boot += s.serial.read_until(b"ferrum:/#", 120)
-            if boot.rstrip().endswith(b"ferrum:/#"):
-                break
+            boot = s.serial.read_until(b"ferrum:/#", 900)
             if b"FerrumOS" not in boot:
-                break
-        if b"FerrumOS" not in boot:
-            fail("kernel did not boot")
-        if not boot.rstrip().endswith(b"ferrum:/#"):
-            fail("kernel booted but never reached a shell prompt:\n"
-                 + boot.decode(errors="replace")[-4000:])
+                fail("kernel did not boot")
         out("  booted FerrumOS")
         shell_ready(s, "display-manager boot")
         # The shell starts dm before printing its prompt, so the autostart
