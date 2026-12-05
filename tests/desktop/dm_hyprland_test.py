@@ -746,6 +746,31 @@ def main() -> int:
         if not has_marker(s, b"DE-BAR-CLOCK text=", session_start, 300):
             fail("layer-shell bar never produced its clock content")
         out("  PASS layer-shell bar committed buffers and clock markers")
+        # The bar is a real top layer at the top edge of the nested output.
+        # Its two-band palette (dark blue over green) and the white clock
+        # strip must be visible in the QMP frame; that proves Hyprland
+        # composited a layer-surface client, not just accepted the protocol.
+        shot_bar = os.path.join(work, "hypr-bar.ppm")
+        bar_hits = None
+        blue = green_band = white = []
+        for _ in range(30):
+            s.qmp.screendump(shot_bar)
+            bw, bh, bpx = w.read_ppm(shot_bar)
+            blue = find_colour(bpx, bw, bh, (45, 90, 136), tol=10, step=2)
+            green_band = find_colour(bpx, bw, bh, (23, 166, 115), tol=10, step=2)
+            white = find_colour(bpx, bw, bh, (242, 242, 242), tol=10, step=2)
+            if blue and green_band and white:
+                bar_hits = (len(blue), len(green_band), len(white), blue[0])
+                break
+            time.sleep(0.8)
+        if bar_hits is None:
+            fail("QMP never showed the layer-shell bar palette "
+                 f"(blue={len(blue)}, green={len(green_band)}, "
+                 f"white={len(white)})")
+        out(f"  PASS QMP layer-shell bar pixels: blue={bar_hits[0]}, "
+            f"green={bar_hits[1]}, clock={bar_hits[2]}")
+        if w.save_png(shot_bar, os.path.join(BUILD, "dm-hyprland-bar.png")):
+            out("  wrote build/dm-hyprland-bar.png")
 
         # Hyprland's own IPC: the session must be scriptable.  hyprprobe is a
         # native-ABI client installed by the package; it reports Hyprland's
@@ -902,9 +927,9 @@ def main() -> int:
         out("== close a client through Hyprland (Super+Q / killactive)")
         before_close = cmd(s, "run /disk/bin/hyprprobe clients", 180)
         n_before = len(re.findall(rb"HYPRPROBE-CLIENT class=", before_close))
-        # Focus the terminal by clicking inside its tiled area (the tiled
-        # clients sit right of the floating shell: x > 700).
-        click(s, 1000 * 32767 // 1279, 200 * 32767 // 799, 1280, 800)
+        # Focus a tiled terminal by clicking in the right half of the nested
+        # output (the floating GTK shell occupies the left margin).
+        click(s, width * 3 // 4, height // 2, width, height)
         time.sleep(1.0)
         key(s, "meta_l", 0.05)
         key(s, "q", 0.2)

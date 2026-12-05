@@ -374,8 +374,18 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
         }
         i += 1;
     }
-    if rn == 0 {
-        rn = put(&mut rt, "/run/user/1000");
+    // The session launcher gives the nested compositor a short
+    // XDG_RUNTIME_DIR (/run/hypr) because Hyprland's instance signature does
+    // not fit a sun_path under the per-login directory.  This probe runs
+    // from the root shell, which has no XDG_RUNTIME_DIR; try the
+    // compositor-owned directory, then the freedesktop per-user one.
+    if rn == 0 || instance_path(text(&rt[..rn]), &mut [0u8; 160]).is_none() {
+        for candidate in ["/run/hypr", "/run/user/1000", "/tmp/xdg"] {
+            if instance_path(candidate, &mut [0u8; 160]).is_some() {
+                rn = put(&mut rt, candidate);
+                break;
+            }
+        }
     }
     run(text(&rt[..rn]), argv, argc, 1)
 }

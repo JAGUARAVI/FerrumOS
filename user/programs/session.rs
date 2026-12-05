@@ -1244,16 +1244,30 @@ fn start_session(session_in: &Desktop, dry_run: bool, no_parent: bool, no_compos
         // environment keeps the short socket directory; the *client*
         // below keeps the per-user directory.
         let mut cenv = env.clone();
-        if !session.socket_dir.is_empty() {
-            for e in cenv.iter_mut() {
-                if e.starts_with("XDG_RUNTIME_DIR=") {
-                    *e = {
-                        let mut s = String::new();
-                        s.push_str("XDG_RUNTIME_DIR=");
-                        s.push_str(&session.socket_dir);
-                        s
-                    };
-                }
+        // A nested compositor derives its own files from XDG_RUNTIME_DIR
+        // (Hyprland: $XDG_RUNTIME_DIR/hypr/<instance signature>/.socket.sock).
+        // The signature is ~65 bytes and a sun_path is 108, so a per-login
+        // directory like /tmp/ferrum-dm-session/run-11 overflows it.  Give
+        // the compositor a short, compositor-owned directory (the same
+        // /run/hypr the shipped descriptor declares) and keep the
+        // freedesktop per-user directory for the clients.
+        // "<dir>/hypr/<65-byte signature>/.socket.sock" must fit 108 bytes,
+        // so the compositor directory is at most 24 characters.
+        let compositor_runtime = if session.socket_dir.len() <= 24 {
+            session.socket_dir.clone()
+        } else {
+            "/run/hypr".to_string()
+        };
+        let _ = mkdir(compositor_runtime.as_bytes());
+        let _ = chmod(compositor_runtime.as_bytes(), 0o700);
+        for e in cenv.iter_mut() {
+            if e.starts_with("XDG_RUNTIME_DIR=") {
+                *e = {
+                    let mut s = String::new();
+                    s.push_str("XDG_RUNTIME_DIR=");
+                    s.push_str(&compositor_runtime);
+                    s
+                };
             }
         }
         let parent_display = if !parent_display.is_empty() {
