@@ -142,6 +142,8 @@ pub struct HwInfo {
     pub gsp_state: u32,
     /// MSI-X vector programmed for ring completion, 0 when polled.
     pub irq_vector: u8,
+    /// Live hot-plug state, refreshed by [`poll_hotplug`].
+    pub connected: bool,
 }
 
 impl HwInfo {
@@ -167,6 +169,7 @@ impl HwInfo {
             wpr2_size: 0,
             gsp_state: 0,
             irq_vector: 0,
+            connected: false,
         }
     }
 }
@@ -521,6 +524,7 @@ fn bring_up_amd(dev: &PciDevice, id: &gpu_core::pci::AmdId) -> Result<Live, i32>
         wpr2_size: 0,
         gsp_state: 0,
         irq_vector,
+        connected: false,
     };
     Ok(Live {
         info,
@@ -648,6 +652,7 @@ fn bring_up_nvidia(dev: &PciDevice, id: &gpu_core::pci::NvId) -> Result<Live, i3
             gpu_core::nvidia::GspBootState::Ready => 3,
         },
         irq_vector,
+        connected: false,
     };
     Ok(Live {
         info,
@@ -924,6 +929,42 @@ pub fn info() -> HwInfo {
             .map(|l| l.info)
             .unwrap_or(HwInfo::empty())
     }
+}
+
+/// Poll the connector's hot-plug line and refresh the cached state.
+///
+/// Returns `Some(connected)` when the state is readable, so a caller can
+/// compare it with the previous call and decide whether the mode list is
+/// stale.  A driver whose IP block or SOR is absent returns `None`.
+pub fn poll_hotplug() -> Option<bool> {
+    if !present() {
+        return None;
+    }
+    let mut dev = unsafe { (*core::ptr::addr_of_mut!(LIVE)).take() };
+    let Some(mut live) = dev.take() else {
+        return None;
+    };
+    let mem = ContigArenaView::new(live.arena_base, ARENA_BYTES);
+    let bus = unsafe { MmioBus::new(live.mmio_base, live.mmio_size) }.with_mem(Box::new(mem));
+    let connected = if let Some(a) = live.amd.as_ref() {
+        gpu_core::amd::hpd_connected(&bus, &a.ip)
+    } else if live.nvidia.is_some() {
+        gpu_core::nvidia::hpd_connected(&bus, 0)
+    } else {
+        unsafe {
+            *core::ptr::addr_of_mut!(LIVE) = Some(live);
+        }
+        return None;
+    };
+    // An EDID-capable connector that reports no HPD after a successful probe
+    // is still "connected" for this driver: some firmware leaves the line
+    // unasserted.  Keep the EDID truth when HPD says nothing.
+    let effective = connected || live.info.edid_ok;
+    live.info.connected = effective;
+    unsafe {
+        *core::ptr::addr_of_mut!(LIVE) = Some(live);
+    }
+    Some(effective)
 }
 
 /// Submit one fence batch on the live device and wait for it.  This is the
@@ -1324,6 +1365,7 @@ pub struct HwInfoUapi {
     pub submissions: u32,
     pub irq_vector: u32,
     pub irq_count: u32,
+    pub connected: u32,
     pub last_fence: u64,
     pub reserved: u32,
 }
@@ -1638,7 +1680,7 @@ fn ioctl_getconnector(pml4: u64, arg: u64) -> i64 {
         _ => 1,
     };
     c.connector_type_id = 1;
-    c.connection = if info.edid_ok { 1 } else { 2 }; // Connected / Disconnected
+    c.connection = if info.connected || info.edid_ok { 1 } else { 2 };
     c.mm_width = 0;
     c.mm_height = 0;
     c.subpixel = 0;
@@ -2165,6 +2207,7 @@ fn ioctl_hw_info(pml4: u64, arg: u64) -> i64 {
     u.submissions = SUBMISSIONS.load(Ordering::Relaxed);
     u.irq_vector = i.irq_vector as u32;
     u.irq_count = RING_IRQS.load(Ordering::Acquire);
+    u.connected = (i.connected || i.edid_ok) as u32;
     match unsafe { write_user(pml4, arg, &u) } {
         Ok(()) => 0,
         Err(e) => e as i64,

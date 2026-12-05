@@ -87,6 +87,9 @@ correct on silicon.  Specifically, the following are *not* hardware-proven:
    `open-gpu-kernel-modules` headers (`gsp.h`) and implement the RPC client.
 6. VRAM/GTT placement above 4 GiB, IOMMU interaction, resizable BAR, power
    management (DPM/clock/voltage), fan/thermal control and suspend/resume.
+7. An HPD-driven display service: `poll_hotplug`/`hpd_ack` read and clear the
+   line, but nothing yet schedules an EDID re-read or a udev event when it
+   changes.
 
 ## The QEMU enumeration leg
 
@@ -119,7 +122,14 @@ resources.  Everything below reads or programs live state; nothing is stubbed.
 | `MODE_ATOMIC` | `kms::validate` over the property list; `TEST_ONLY` returns the same verdict without programming |
 | `FERRUM_GEM_CREATE/INFO/MAP/DESTROY` | native GEM in VRAM with a CPU map |
 | `PRIME_HANDLE_TO_FD` / `PRIME_FD_TO_HANDLE` | dma-buf export/import; the fd reads/writes/maps the real surface |
-| `FERRUM_HW_INFO` | vendor, PCI address, VRAM/GTT, EDID/mode count, PSP/SMU version, WPR2 and GSP state, MSI-X vector and interrupt count |
+| `FERRUM_HW_INFO` | vendor, PCI address, VRAM/GTT, EDID/mode count, PSP/SMU version, WPR2 and GSP state, MSI-X vector and interrupt count, live hot-plug state |
+
+Hot-plug: `drm_hw::poll_hotplug` reads the DIO `HPD0_STATUS` bit (AMD) or the
+SOR attach/HPD bank (NVIDIA) and refreshes the cached connector state, so
+`GETCONNECTOR` and `HW_INFO` report the line rather than a probe-time
+constant.  `hpd_ack` consumes a latched interrupt.  A periodic display
+service that re-reads EDID on a state change is the next step; the read path
+exists and is tested, the service that calls it on an interrupt does not.
 
 The `FD_DMABUF` id carries a marker bit (`DMABUF_NATIVE`) so the shared
 read/write/mmap/sync/release paths dispatch to this card without colliding

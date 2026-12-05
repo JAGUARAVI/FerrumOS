@@ -41,7 +41,7 @@ CORE = os.path.join(ROOT, "gpu", "core")
 BIOS = os.path.join(ROOT, "build", "ferrum-bios.img")
 LOG = os.path.join(ROOT, "build", "gpu-native-test.log")
 
-HOST_TEST_COUNT = 67
+HOST_TEST_COUNT = 69
 
 
 class Fail(Exception):

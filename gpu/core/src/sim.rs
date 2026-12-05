@@ -212,6 +212,10 @@ impl SimBus {
                 }
                 a::ip::DIO => {
                     self.regs.push((e.base + a::DP0_AUX_CONTROL, a::AUX_REPLY_ACK));
+                    // A modelled panel is plugged in: HPD is asserted and no
+                    // interrupt is latched until the driver reads it.
+                    self.regs.push((e.base + a::HPD0_STATUS, a::HPD_CONNECTED));
+                    self.regs.push((e.base + a::HPD0_INT_STATUS, 0));
                 }
                 _ => {}
             }

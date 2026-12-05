@@ -707,6 +707,33 @@ pub fn dcn_enable_stream(bus: &mut dyn Bus, ip: &IpBlocks, lanes: u8, rate: Link
     }
 }
 
+/// Current hot-plug state of the DP connector.
+///
+/// `HPD0_STATUS` is the DIO block's live connect bit (published register).
+/// Reading it is cheap and side-effect free; the interrupt path is separate.
+pub fn hpd_connected(bus: &dyn Bus, ip: &IpBlocks) -> bool {
+    if ip.dio == 0 {
+        return false;
+    }
+    bus.read32(ip.dio.wrapping_add(HPD0_STATUS)) & HPD_CONNECTED != 0
+}
+
+/// Acknowledge a pending HPD interrupt, if one is latched.  Returns true when
+/// an interrupt was actually pending, so the caller knows to re-read EDID.
+pub fn hpd_ack(bus: &mut dyn Bus, ip: &IpBlocks) -> bool {
+    if ip.dio == 0 {
+        return false;
+    }
+    let pending = bus.read32(ip.dio.wrapping_add(HPD0_INT_STATUS)) != 0;
+    if pending {
+        // Write-1-to-clear the latched bit.
+        let v = bus.read32(ip.dio.wrapping_add(HPD0_INT_STATUS));
+        bus.write32(ip.dio.wrapping_add(HPD0_INT_ACK), v);
+        bus.write32(ip.dio.wrapping_add(HPD0_INT_STATUS), 0);
+    }
+    pending
+}
+
 /// AUX channel over the DIO register block.
 pub struct DioAux<'a> {
     pub bus: &'a mut dyn Bus,

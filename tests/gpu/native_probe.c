@@ -137,7 +137,7 @@ struct ferrum_hw_info {
     uint32_t display_width, display_height, pitch, modes, heads;
     uint32_t psp_version, smu_version, link_rate, link_lanes, edid_ok;
     uint64_t wpr2_base, wpr2_size;
-    uint32_t gsp_state, submissions, irq_vector, irq_count;
+    uint32_t gsp_state, submissions, irq_vector, irq_count, connected;
     uint64_t last_fence;
     uint32_t reserved;
 };
@@ -199,12 +199,13 @@ int main(void)
         return fail("HW_INFO contents", EINVAL);
     }
     printf("HW-INFO-OK vendor=%u pci=%u:%u.%u %ux%u vram=%llu edid=%u modes=%u "
-           "psp=%u smu=%u gsp=%u wpr2=%llu\n",
+           "psp=%u smu=%u gsp=%u wpr2=%llu irq=%u/%u connected=%u\n",
            info.vendor, info.pci_bus, info.pci_dev, info.pci_func,
            info.display_width, info.display_height,
            (unsigned long long)info.vram_bytes, info.edid_ok, info.modes,
            info.psp_version, info.smu_version, info.gsp_state,
-           (unsigned long long)info.wpr2_size);
+           (unsigned long long)info.wpr2_size, info.irq_vector,
+           info.irq_count, info.connected);
 
     struct drm_mode_card_res res;
     memset(&res, 0, sizeof(res));

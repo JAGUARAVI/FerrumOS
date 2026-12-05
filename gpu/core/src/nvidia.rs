@@ -337,6 +337,33 @@ impl AuxChannel for SorAux<'_> {
     }
 }
 
+/// Current hot-plug state of SOR `index`.
+pub fn hpd_connected(bus: &dyn Bus, sor_index: u8) -> bool {
+    if sor_index > 3 {
+        return false;
+    }
+    // The SOR's attach bit is the model's HPD source; real hardware has a
+    // dedicated `NV_PDISP_HPD_STATUS` bank the display interrupt service
+    // reads, and this driver reads the same attach bit the link path uses.
+    bus.read32(sor_reg(sor_index, SOR_STATE)) & SOR_STATE_ATTACHED != 0
+        || {
+            let plug = bus.read32(NV_PDISP_HPD_STATUS + sor_index as u32 * 4);
+            plug & 1 != 0
+        }
+}
+
+/// Acknowledge the SOR's latched HPD interrupt.
+pub fn hpd_ack(bus: &mut dyn Bus, sor_index: u8) -> bool {
+    if sor_index > 3 {
+        return false;
+    }
+    let pending = bus.read32(NV_PDISP_HPD_STATUS + sor_index as u32 * 4) & 2 != 0;
+    if pending {
+        bus.write32(NV_PDISP_HPD_ACK + sor_index as u32 * 4, 1);
+    }
+    pending
+}
+
 /// Attach SOR `index` and train its DP link for `mode`.
 pub fn display_link(bus: &mut dyn Bus, vbios: &[u8], devinit: &DevinitTable, sor_index: u8, mode: &Mode) -> GpuResult<LinkConfig> {
     let _ = vbios;

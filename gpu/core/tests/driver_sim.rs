@@ -466,3 +466,43 @@ fn nvidia_arena_state_precedes_vram() {
     );
     assert_eq!(gpu_core::nvidia::vram_backing_offset(u64::MAX), None);
 }
+
+#[test]
+fn amd_hotplug_reports_the_modelled_panel() {
+    let mut bus = amd_bus();
+    let vbios = amd_vbios();
+    let parts = amd_fw_parts();
+    let refs: Vec<(u32, &[u8])> = parts.iter().map(|(t, b)| (*t, b.as_slice())).collect();
+    let (dev, _) = amd::bring_up(bus.as_mut(), &vbios, &refs, 0x2_0000_0000, 0x4000_0000, None).unwrap();
+    assert!(amd::hpd_connected(bus.as_ref(), &dev.ip));
+    // No interrupt is latched in the model, and acking is a no-op.
+    assert!(!amd::hpd_ack(bus.as_mut(), &dev.ip));
+    // Removing the panel clears the bit.
+    let dio = dev.ip.dio;
+    bus.write32(dio + gpu_core::regs_amd::HPD0_STATUS, 0);
+    assert!(!amd::hpd_connected(bus.as_ref(), &dev.ip));
+}
+
+#[test]
+fn nvidia_hotplug_follows_sor_attach() {
+    use gpu_core::regs_nv::arch;
+    let mut bus = Box::new(SimBus::nvidia(arch::TURING, 1 << 28));
+    let vbios = vbios::build_nv_rom(4);
+    let gsp = fw::build_nvfw(1, &[0u8; 16], &[0x5a; 8192]);
+    let booter = fw::build_nvfw(1, &[0u8; 16], &[0xa5; 128]);
+    nvidia::bring_up(
+        bus.as_mut(),
+        &vbios,
+        NvFamily::Turing,
+        0,
+        1 << 28,
+        1 << 28,
+        Some((&gsp, &booter)),
+        Some((0x8000_0000, 0x20_0000)),
+    )
+    .unwrap();
+    assert!(nvidia::hpd_connected(bus.as_ref(), 0));
+    bus.write32(gpu_core::regs_nv::NV_PDISP_HPD_STATUS, 0);
+    bus.write32(gpu_core::regs_nv::sor_reg(0, gpu_core::regs_nv::SOR_STATE), 0);
+    assert!(!nvidia::hpd_connected(bus.as_ref(), 0));
+}
