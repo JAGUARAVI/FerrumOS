@@ -18,11 +18,11 @@ use core::cmp::Ordering;
 
 pub const MAX_REPOS: usize = 8;
 /// Repository index bound, matching `docs/PACKAGING.md` limit 15.  A single
-/// GNOME v2 package already contributes ~720 KiB of per-file SHA-256 records,
-/// and the v1 index carries every entry's file list, so the original 1 MiB
-/// value rejected a repository that also held the SDDM/GDM greeter packages
-/// ("repository index size out of bounds").  This is still a fixed, checked
-/// ceiling; it grows no dynamic allocation.
+/// GNOME v2 package already contributes ~1 MiB of per-file SHA-256 records
+/// (measured: 3,410 files, 1,029,547 bytes of the 1,095,224-byte repository
+/// index), so the original 1 MiB value rejected a repository that also held
+/// the SDDM/GDM greeter packages ("repository index size out of bounds").
+/// This is still a fixed, checked ceiling; it grows no dynamic allocation.
 const MAX_INDEX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_DB_BYTES: usize = 2 * 1024 * 1024;
 const MAX_DB_PACKAGES: usize = 128;

@@ -73,8 +73,13 @@ These are the missing features this alpha does not pretend to have:
 12. no automatic FFS2 snapshot creation, rollback or crash recovery in `pkg`;
 13. the free-space precheck uses the mount table's `free_bytes` plus a 10% margin; it is an estimate, not an allocation reservation;
 14. installed.db is bounded at 128 packages / 2 MiB; the manifest fallback still uses the 256-entry readdir window;
-15. the repository index may be up to 4 MiB (the 26-package toolchain index
-    is about 1.6 MiB);
+15. the repository index may be up to 4 MiB, matching `repo.rs`'s checked
+    `MAX_INDEX_BYTES` (the 26-package toolchain index is about 1.6 MiB; a
+    repository that also holds the 245 MiB `ferrum-gnome` package reaches
+    1,095,224 bytes because that package alone records 3,410 file SHA-256
+    entries worth 1,029,547 bytes).  `make test-pkg-repo` pins both sides:
+    an index just over the retired 1 MiB cap must load, and one over 4 MiB
+    must still be rejected as out of bounds;
 16. no `fsync` call; a `/disk` install brackets its file operations with
     native `SYS_FS_TXN` (110), so FFS2 defers all COW metadata to one
     in-memory dirty overlay and publishes one superblock per package instead
