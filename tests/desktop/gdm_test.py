@@ -53,6 +53,7 @@ STAGE1 = os.path.join(BUILD, "stage1.bin")
 STAGE2 = os.path.join(BUILD, "stage2.bin")
 HOSTFS = os.path.join(ROOT, "hostfs", "target", "release", "hostfs")
 DISKBIN = os.path.join(BUILD, "diskbin")
+PACKAGES = os.path.join(BUILD, "packages")
 PAM = os.path.join(BUILD, "pam")
 LOG = os.path.join(BUILD, "gdm-test.log")
 REPORT = os.path.join(BUILD, "gdm-evidence.json")
@@ -85,6 +86,30 @@ def make_image(work: str) -> str:
     require(FS_BASE, "run make")
     require(os.path.join(DISKBIN, "gdm"), "run make test-dm-sddm")
     require(os.path.join(DISKBIN, "gdm-greeter"), "run make test-dm-sddm")
+    # The binaries this gate boots must be the ones `ferrum-gdm` installs.
+    arc = os.path.join(PACKAGES, "ferrum-gdm-0.1.1-x86_64.fpkg")
+    require(arc, "run tests/desktop/de_packages.py --gdm")
+    root = os.path.join(tempfile.mkdtemp(prefix="ferrum-gdm-payload-"), "gdm")
+    got = {guest: host for host, guest in sddm_test.extract_fpkg(arc, root)}
+    for name in ("gdm", "gdm-greeter"):
+        guest = "/bin/" + name
+        if guest not in got:
+            raise w.Fail(f"ferrum-gdm does not install {guest}")
+        with open(got[guest], "rb") as f:
+            packed = f.read()
+        with open(os.path.join(DISKBIN, name), "rb") as f:
+            built = f.read()
+        if packed != built:
+            raise w.Fail(f"ferrum-gdm payload {guest} ({len(packed)} bytes) "
+                         f"differs from the tested binary ({len(built)} bytes)")
+    pam = "/etc/pam.d/gdm-password"
+    src = os.path.join(ROOT, "tests", "pam", "pam.d", "gdm-password")
+    if pam not in got:
+        raise w.Fail(f"ferrum-gdm does not install {pam}")
+    with open(got[pam], "rb") as f:
+        if f.read() != open(src, "rb").read():
+            raise w.Fail(f"ferrum-gdm payload {pam} differs from {src}")
+    out("  PASS ferrum-gdm payload matches the tested binaries")
     fs = os.path.join(work, "ffs2.img")
     subprocess.run(["cp", "--sparse=always", FS_BASE, fs], check=True)
     auth = full.two_account_auth_etc(work)
@@ -113,13 +138,12 @@ def make_image(work: str) -> str:
         (os.path.join(ROOT, "system", "gdm", "gdm.conf"), "/etc/gdm/gdm.conf"),
     ]
     files += full.package_files(work)
-    flag = os.path.join(work, "gdm.enabled")
-    with open(flag, "w", encoding="ascii") as f:
-        f.write("1\n")
-    files.append((flag, "/etc/gdm.enabled"))
-    with open(flag, "w", encoding="ascii") as f:
-        f.write("1\n")
-    files.append((flag, "/etc/ferrum/gdm.enabled"))
+    # Derive the autostart flag from the package payload (see the SDDM gate:
+    # a hand-written flag hid a real `/etc/ferrum` vs `/etc` mismatch).
+    if "/etc/gdm.enabled" not in got:
+        raise w.Fail("ferrum-gdm does not install /etc/gdm.enabled: "
+                     + repr(sorted(got)))
+    files.append((got["/etc/gdm.enabled"], "/etc/gdm.enabled"))
 
     list_path = os.path.join(work, "puts.txt")
     with open(list_path, "w", encoding="utf-8") as f:
@@ -157,9 +181,11 @@ def run(image: str, keep: bool) -> tuple[bool, str, bytes]:
             raise w.Fail("kernel did not boot")
         out("  booted")
         start = 0
-        if not full.has_marker(s, b"gdm: autostart enabled", 0, 600):
-            s.serial.send("gdm")
-            start = len(s.serial.all)
+        # Installing `ferrum-gdm` writes /etc/gdm.enabled, so the kernel must
+        # select this greeter on its own.  A manual `gdm` command would hide a
+        # packaging/selector regression (this lane found exactly that class of
+        # bug: the flag used to land in /etc/ferrum/).
+        full.expect(s, b"gdm: autostart enabled by /disk/etc/gdm.enabled", 0, 900)
         full.expect(s, b"GDM-READY", start, 900)
         full.expect(s, b"GDM-LOGIND-READY", start, 900)
         full.expect(s, b"WAYLAND-READY", start, 600)
@@ -258,8 +284,28 @@ def run(image: str, keep: bool) -> tuple[bool, str, bytes]:
         for name, pat in (
             ("power", rb"GDM-GREETER-POWER-BUTTON x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)"),
             ("reboot", rb"GDM-GREETER-REBOOT-BUTTON x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)"),
+            ("lock", rb"GDM-GREETER-LOCK-BUTTON x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)"),
         ):
             geom[name] = full.rect(s, pat, name)
+        # The greeter's Lock tool is a root-dm request, not a greeter-side
+        # no-op: with no live user session logind's LockSessions still
+        # succeeds, so dm must ask ListSessions first and report NONE.
+        lock = geom["lock"]
+        kstart = len(s.serial.all)
+        for attempt in range(6):
+            s.qmp.abs(sw // 2 * 32767 // max(sw - 1, 1),
+                      sh // 2 * 32767 // max(sh - 1, 1))
+            time.sleep(0.3)
+            full.click(s, lock[0] + lock[2] // 2, lock[1] + lock[3] // 2, sw, sh)
+            if b"GDM-LOCK-NONE action=LockSessions sessions=0" in bytes(s.serial.all)[kstart:]:
+                break
+            time.sleep(1.0)
+        full.expect(s, b"GDM-GREETER-LOCK-REQUEST", kstart, 120)
+        full.expect(s, b"GDM-LOCK-NONE action=LockSessions sessions=0", kstart, 180)
+        full.expect(s, b"GDM-GREETER-LOCK-RESULT result=NONE", kstart, 120)
+        transcript += bytes(s.serial.all)[kstart:]
+        out("  PASS GDM greeter Lock button reached logind (no live session -> NONE)")
+
         power = geom["power"]
         pstart = len(s.serial.all)
         # A restarted greeter starts with no pointer focus; move through the

@@ -449,6 +449,21 @@ def package_weston(out: str, stage_root: str) -> str | None:
     return emit(out, stage, "ferrum-weston")
 
 
+def require_boot_flag(stage: str, flag: str) -> None:
+    """Fail the build when the DM selector flag is not where the kernel looks.
+
+    `kernel/src/shell.rs` selects a packaged display manager only when
+    `/disk/etc/<name>.enabled` exists.  The flag used to be staged under
+    `/etc/ferrum/`, so `pkg install ferrum-sddm` produced a package that could
+    never take over the seat.  Check the staged tree so that mismatch cannot
+    be reintroduced silently.
+    """
+    if not os.path.exists(os.path.join(stage, flag)):
+        raise SystemExit(
+            f"display-manager flag /{flag} missing from the staged package; "
+            "kernel/src/shell.rs checks exactly that path")
+
+
 def package_sddm(out: str, stage_root: str) -> str:
     """Package the SDDM display manager and its Breeze-shaped greeter.
 
@@ -472,10 +487,14 @@ def package_sddm(out: str, stage_root: str) -> str:
               "etc/pam.d/ferrum-sddm")
     # The display-manager boot flag.  Installing SDDM selects it; a machine
     # can still boot to the serial recovery console by removing the file.
-    flag_dir = os.path.join(stage, "etc/ferrum")
+    # `shell.rs` checks `/disk/etc/sddm.enabled`, so the flag must be
+    # `/etc/sddm.enabled` (relative to the `/disk` root).  `/etc/ferrum/`
+    # holds dhcp/settings state, not boot selectors.
+    flag_dir = os.path.join(stage, "etc")
     os.makedirs(flag_dir, exist_ok=True)
     with open(os.path.join(flag_dir, "sddm.enabled"), "w", encoding="ascii") as f:
         f.write("1\n")
+    require_boot_flag(stage, "etc/sddm.enabled")
     write_manifest(stage, "ferrum-sddm",
                    "SDDM-compatible display manager with a packaged Breeze-shaped "
                    "greeter on the native Wayland compositor (PAM/logind)",
@@ -501,10 +520,11 @@ def package_gdm(out: str, stage_root: str) -> str:
     copy_into(stage, os.path.join(ROOT, "system/gdm/gdm.conf"), "etc/gdm/gdm.conf")
     copy_into(stage, os.path.join(ROOT, "tests/pam/pam.d/gdm-password"),
               "etc/pam.d/gdm-password")
-    flag_dir = os.path.join(stage, "etc/ferrum")
+    flag_dir = os.path.join(stage, "etc")
     os.makedirs(flag_dir, exist_ok=True)
     with open(os.path.join(flag_dir, "gdm.enabled"), "w", encoding="ascii") as f:
         f.write("1\n")
+    require_boot_flag(stage, "etc/gdm.enabled")
     write_manifest(stage, "ferrum-gdm",
                    "GDM-shaped display manager greeter on the native Wayland "
                    "compositor (PAM/logind)",

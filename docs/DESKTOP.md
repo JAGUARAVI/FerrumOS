@@ -1819,7 +1819,9 @@ wins if present.
 `[General] HaltCommand`), publishes the real account list from
 `/disk/etc/passwd` (never shadow) to the unprivileged greeter, and remembers
 the last successful account+session in `/disk/etc/sddm/state` (tmp+rename,
-root:root 0644).  The `ferrum-sddm` stack is `pam_unix` + `pam_nologin` +
+root:root 0644).  Installing the package writes `/disk/etc/sddm.enabled`
+(the path `shell.rs` checks, not `/etc/ferrum/`), which is what selects this
+greeter at boot.  The `ferrum-sddm` stack is `pam_unix` + `pam_nologin` +
 `pam_systemd kernel=0 type=wayland` + `pam_umask/limits/env` with honest
 `pam_keyinit`/`pam_gnome_keyring` no-ops, and the greeter's session starts
 through `ferrum-session`/`/bin/session` as before, with
@@ -1866,20 +1868,33 @@ code the guest verifies):
 - the greeter Power tool reaches logind (`SDDM-POWER-CAN action=PowerOff
   result=yes`, `SDDM-POWER action=PowerOff`, `LOGIND-POWER
   action=poweroff`), QEMU exits, and the host `fsck`/`hostfs --check` accepts
-  the extracted FFS2 partition.
+  the extracted FFS2 partition;
+- the image is built from the real `ferrum-sddm` payload: the gate fails if
+  `/bin/sddm`, `/bin/sddm-greeter` or `/etc/pam.d/ferrum-sddm` in the
+  `.fpkg` differ byte-for-byte from the binaries it boots, and it requires
+  the kernel's own `sddm: autostart enabled by /disk/etc/sddm.enabled` line
+  from the flag the package installs (no manual `sddm` command).  That check
+  found a real defect: the flag was staged under `/etc/ferrum/`, where
+  `shell.rs` never looks, so the installed package could not have started.
 
 `make test-gdm-full` proves the second package: the GDM greeter paints its
 card/account pane, `ferrum` authenticates through `/etc/pam.d/gdm-password`,
 the selected Sway session starts as a logind session, logout returns to the
-greeter with the account remembered (`GDM-STATE-SAVE ... ok=1`), and the Power
-tool powers off through logind.
+greeter with the account remembered (`GDM-STATE-SAVE ... ok=1`), its Lock tool
+is required to reach logind (`GDM-LOCK-NONE` when no session is live, as in
+the SDDM lane), and the Power tool powers off through logind.  It applies the
+same payload-identity and kernel-autostart checks against `ferrum-gdm`.
 
-The first green SDDM run is recorded in `build/sddm-full-run.log` with
-captures `build/sddm-full-first.png`, `build/sddm-full-return.png` and
-`build/sddm-full-second-return.png`, and `build/sddm-full-evidence.json` with
-`result: PASS`.  Both gates are opt-in while the tree is being merged; they do
-not replace `make test-dm`, `make test-dm-sddm`, `make test-dm-sway` or
-`make test-dm-gnome`, and none of those were weakened.
+The final SDDM and GDM runs are recorded in `build/sddm-full-run.log` (19
+`PASS` lines, `EXIT=0`) and `build/gdm-run.log` (9 `PASS` lines,
+`EXIT=0`), with captures [the Breeze-shaped SDDM greeter](screenshot-sddm-greeter.png),
+[the greeter after two-account logout](screenshot-sddm-return.png) and
+[the GDM-shaped greeter](screenshot-gdm-greeter.png).  Those runs include the
+payload-identity and kernel-autostart checks above, plus the GDM Lock control;
+they finish with a host FFS2 check of the extracted partition.  Both gates are
+opt-in while the tree is being merged; they do not replace `make test-dm`,
+`make test-dm-sddm`, `make test-dm-sway` or `make test-dm-gnome`, and none of
+those were weakened.
 
 Non-claims for this lane: no Qt/QML/`sddm-helper` source compatibility, no
 upside-down SDDM plugin/theme ecosystem, no GDM/gnome-session source
@@ -1889,6 +1904,22 @@ physical-hardware validation.  The nested-session memory pressure seen on a
 loaded TCG host (two consecutive Sway+GTK sessions in a 1536 MiB guest) is why
 the gate uses a 2 GiB guest; the kernel-side `ENOMEM` on the second nested
 session's shm `mmap` is recorded as a real limit, not hidden.
+
+Baseline status: `make test-dm`, `make test-dm-sddm` and the two package
+gates above were rerun green on this tree.  `make test-dm-gnome` did **not**
+complete: on first attempt it failed at `pkg repo add` with the stale 1 MiB
+index bound (fixed above), and on the rerun it reached and passed the
+in-guest install, the post-install FFS2 fsck, the greeter pixel probes and a
+timed `pkg verify` (3,410 files, 249,879,959 bytes), then failed the GUI
+submit because keystrokes were dropped on the starved TCG host — the
+transcript records only four of the six password characters
+(`33 18 19 19 22 50 15 33 18 19 19 108` instead of two full `ferrum` words)
+and no `GREETER-SESSION-SELECT`, the same burst-input loss `make test-gui`
+documents.  The affected chooser lives in `user/dm/greeter.rs`, which this
+lane never modified, and the run's own `user/dm/session.rs` change is on the
+post-login path, so this is not attributed to it — but it is also not
+evidence, so no GNOME baseline claim is made here.  Smallest next step: rerun
+`python3 tests/desktop/dm_gnome_test.py --gpu require` on an idle host.
 
 The stock Ubuntu 24.04 SDDM 0.20/Qt 5.15.13 binaries were also staged and
 probed, and do **not** replace `/bin/dm`.  `sddm --example-config` loads Qt5
@@ -1967,4 +1998,4 @@ suite, but the full X11 apps gate is **not** reported green here; the
 resize and activation steps need a quiet host or a re-run.
 
 ## Captures
-QMP captures: [Ferrum Nocturne shell](screenshot-desktop.png), [typed display-manager greeter](screenshot-dm-greeter.png), [display-manager desktop session](screenshot-dm-desktop.png), [Sway 1.9 + GTK3 session through the SDDM-class gate](screenshot-dm-sddm-sway.png), [rootless Xwayland X11 probe through the display manager](screenshot-dm-x11.png), [greeter after logout](screenshot-dm-return.png), [real PTY terminal](screenshot-terminal.png), [framebuffer desktop](screenshot-gui.png), [GTK4 hello window](screenshot-gtk4.png), and the [browser Wayland toplevel](../tests/screenshots/evidence-2026-11-24-browser/browser-wayland.png).  The dated 2026-11-24 gallery, including launcher, System Monitor, drag/maximize/snap/workspace and Wayland frames, is in [`tests/screenshots/evidence-2026-11-24/`](../tests/screenshots/evidence-2026-11-24/) with a per-gate manifest in [`tests/screenshots/README.md`](../tests/screenshots/README.md).
+QMP captures: [Ferrum Nocturne shell](screenshot-desktop.png), [typed display-manager greeter](screenshot-dm-greeter.png), [display-manager desktop session](screenshot-dm-desktop.png), [Sway 1.9 + GTK3 session through the SDDM-class gate](screenshot-dm-sddm-sway.png), [rootless Xwayland X11 probe through the display manager](screenshot-dm-x11.png), [packaged SDDM Breeze-shaped greeter](screenshot-sddm-greeter.png), [packaged GDM-shaped greeter](screenshot-gdm-greeter.png), [greeter after logout](screenshot-dm-return.png), [real PTY terminal](screenshot-terminal.png), [framebuffer desktop](screenshot-gui.png), [GTK4 hello window](screenshot-gtk4.png), and the [browser Wayland toplevel](../tests/screenshots/evidence-2026-11-24-browser/browser-wayland.png).  The dated 2026-11-24 gallery, including launcher, System Monitor, drag/maximize/snap/workspace and Wayland frames, is in [`tests/screenshots/evidence-2026-11-24/`](../tests/screenshots/evidence-2026-11-24/) with a per-gate manifest in [`tests/screenshots/README.md`](../tests/screenshots/README.md).

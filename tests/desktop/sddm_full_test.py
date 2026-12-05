@@ -240,6 +240,31 @@ def make_shadow_hash(salt: bytes, password: bytes) -> str:
     return r.stdout.strip()
 
 
+def verify_package_payload(name: str, payload: dict[str, str]) -> None:
+    """Prove the tested guest binaries are the ones the `.fpkg` installs.
+
+    `make_image` stages `build/diskbin/*` directly, which is fast but would
+    make the "packaged" claim decorative.  Extract the built package and
+    require byte-identical payloads, so a package that lags the binaries (or
+    vice versa) fails the gate instead of shipping untested bits.
+    """
+    arc = os.path.join(PACKAGES, name + "-0.1.1-x86_64.fpkg")
+    require(arc, f"run tests/desktop/de_packages.py ({name})")
+    root = os.path.join(tempfile.mkdtemp(prefix="ferrum-payload-"), name)
+    got = {guest: host for host, guest in sddm_test.extract_fpkg(arc, root)}
+    for guest, host in payload.items():
+        if guest not in got:
+            raise w.Fail(f"{name} does not install {guest}")
+        with open(got[guest], "rb") as f:
+            packed = f.read()
+        with open(host, "rb") as f:
+            built = f.read()
+        if packed != built:
+            raise w.Fail(f"{name} payload {guest} ({len(packed)} bytes) differs "
+                         f"from the tested binary {host} ({len(built)} bytes)")
+    print(f"  PASS {name} payload matches the tested binaries", flush=True)
+
+
 def make_image(work: str) -> str:
     require(FS_BASE, "run make")
     require(KERNEL)
@@ -248,6 +273,14 @@ def make_image(work: str) -> str:
     require(HOSTFS)
     require(os.path.join(DISKBIN, "sddm"), "run make test-dm-sddm")
     require(os.path.join(DISKBIN, "sddm-greeter"), "run make test-dm-sddm")
+    # The binaries this gate boots must be the ones the package installs, or
+    # "packaged SDDM" would be an unproven label on a hand-staged image.
+    verify_package_payload("ferrum-sddm", {
+        "/bin/sddm": os.path.join(DISKBIN, "sddm"),
+        "/bin/sddm-greeter": os.path.join(DISKBIN, "sddm-greeter"),
+        "/etc/pam.d/ferrum-sddm": os.path.join(ROOT, "tests", "pam", "pam.d",
+                                              "ferrum-sddm"),
+    })
     fs = os.path.join(work, "ffs2.img")
     subprocess.run(["cp", "--sparse=always", FS_BASE, fs], check=True)
 
@@ -281,10 +314,19 @@ def make_image(work: str) -> str:
          "/usr/share/sddm/themes/ferrum-breeze/metadata.desktop"),
     ]
     files += package_files(work)
-    flag = os.path.join(work, "sddm.enabled")
-    with open(flag, "w", encoding="ascii") as f:
-        f.write("1\n")
-    files.append((flag, "/etc/sddm.enabled"))
+    # The autostart flag must come from the package, not a hand-written copy:
+    # a package that installs it somewhere the kernel does not check is a
+    # product bug (this gate found one at `/etc/ferrum/sddm.enabled`).
+    root = os.path.join(work, "sddm-pkg")
+    packed = [guest for _, guest in
+              sddm_test.extract_fpkg(os.path.join(PACKAGES,
+                                                 "ferrum-sddm-0.1.1-x86_64.fpkg"),
+                                     root)]
+    if "/etc/sddm.enabled" not in packed:
+        raise w.Fail("ferrum-sddm does not install /etc/sddm.enabled "
+                     "(kernel/src/shell.rs checks that path): " + repr(packed))
+    files.append((os.path.join(root, "etc", "sddm.enabled"),
+                  "/etc/sddm.enabled"))
 
     list_path = os.path.join(work, "puts.txt")
     with open(list_path, "w", encoding="utf-8") as f:
@@ -508,9 +550,11 @@ def run(work: str, image: str, keep: bool) -> tuple[bool, str, bytes]:
             raise w.Fail("kernel did not boot")
         out("  booted")
         start = 0
-        if not has_marker(s, b"sddm: autostart enabled", 0, 600):
-            s.serial.send("sddm")
-            start = len(s.serial.all)
+        # Installing `ferrum-sddm` writes /etc/sddm.enabled, so the kernel must
+        # select this greeter on its own.  A manual `sddm` command would hide a
+        # packaging/selector regression (this lane found one: the flag used to
+        # land in /etc/ferrum/, which shell.rs never checks).
+        expect(s, b"sddm: autostart enabled by /disk/etc/sddm.enabled", 0, 900)
         expect(s, b"SDDM-READY", start, 900)
         expect(s, b"SDDM-LOGIND-READY", start, 900)
         expect(s, b"WAYLAND-READY", start, 600)
