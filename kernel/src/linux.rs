@@ -13828,6 +13828,32 @@ fn sys_copy_file_range(r: &LinuxRegs) -> i64 {
             }
             _ => false,
         };
+        // Linux 5.19+ requires both files to be on the same filesystem and
+        // reports EXDEV otherwise so callers fall back to read/write (the
+        // before-5.19 cross-fs copy silently used a slow bounce buffer).
+        // memfd objects all live on the internal shmem filesystem, so a
+        // memfd->memfd copy of two *different* objects is allowed, while a
+        // memfd<->file copy is EXDEV (no shared superblock).
+        if !same_object {
+            let in_fs = match in_kind {
+                crate::pipe::FD_FILE => crate::vfs::node_mount((*in_open).node).map(|m| m as u16),
+                _ => None, // memfd: internal shmem
+            };
+            let out_fs = match out_kind {
+                crate::pipe::FD_FILE => crate::vfs::node_mount((*out_open).node).map(|m| m as u16),
+                _ => None,
+            };
+            let same_fs = match (in_kind, out_kind) {
+                (crate::pipe::FD_MEMFD, crate::pipe::FD_MEMFD) => true,
+                (crate::pipe::FD_FILE, crate::pipe::FD_FILE) => {
+                    in_fs.is_some() && in_fs == out_fs
+                }
+                _ => false,
+            };
+            if !same_fs {
+                return EXDEV as i64;
+            }
+        }
         if same_object && len != 0 {
             let in_end = in_off.saturating_add(len as u64);
             let out_end = out_off.saturating_add(len as u64);

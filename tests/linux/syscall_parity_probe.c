@@ -487,6 +487,48 @@ static void test_memfd_seal_exec(void) {
     }
 }
 
+static void test_copy_file_range_xdev(void) {
+    /* Linux 5.19+ requires copy_file_range(2) to be within one filesystem
+     * (EXDEV otherwise) so callers fall back to read/write; a cross-fs
+     * silent copy is the old behaviour.  memfd objects have no mount, so a
+     * memfd<->file copy is EXDEV too, while memfd->memfd stays in one
+     * object class and succeeds. */
+    int a = syscall(SYS_memfd_create, "cfr-a", MFD_ALLOW_SEALING);
+    int b = syscall(SYS_memfd_create, "cfr-b", MFD_ALLOW_SEALING);
+    if (a < 0 || b < 0) {
+        printf("PARITY-SKIP cfr-xdev (memfd errno=%d)\n", errno);
+        return;
+    }
+    CHECK_RET(write(a, "hello", 5), 5, "cfr memfd write");
+    /* With NULL offsets the copy starts at each description's current
+     * offset, which the write above advanced to EOF; Linux returns 0 there.
+     * Use explicit offsets so the assertion is about the copy itself. */
+    off_t in_off = 0, out_off = 0;
+    errno = 0;
+    long r = syscall(SYS_copy_file_range, a, &in_off, b, &out_off, 5, 0);
+    if (r != 5 || in_off != 5 || out_off != 5) {
+        printf("PARITY-FAIL memfd->memfd copy_file_range r=%ld in=%lld out=%lld "
+               "errno=%d\n", r, (long long)in_off, (long long)out_off, errno);
+        failures++;
+    }
+    int f = open("/tmp/parity-cfr", O_CREAT | O_RDWR | O_TRUNC, 0644);
+    if (f >= 0) {
+        errno = 0;
+        r = syscall(SYS_copy_file_range, a, NULL, f, NULL, 5, 0);
+        if (r != -1 || errno != EXDEV) {
+            printf("PARITY-FAIL memfd->file copy_file_range r=%ld errno=%d\n",
+                   r, errno);
+            failures++;
+        } else {
+            printf("PARITY-CFR-XDEV-OK\n");
+        }
+        close(f);
+        unlink("/tmp/parity-cfr");
+    }
+    close(a);
+    close(b);
+}
+
 static void test_sched_util_clamp(void) {
     struct sched_attr_local a;
     memset(&a, 0, sizeof(a));
@@ -546,6 +588,7 @@ int main(void) {
     test_madvise_populate();
     test_linkat_empty_path();
     test_memfd_seal_exec();
+    test_copy_file_range_xdev();
     test_sched_util_clamp();
 
     printf("PARITY-VMA-OK\n");

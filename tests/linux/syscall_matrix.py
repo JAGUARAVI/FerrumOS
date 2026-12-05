@@ -202,7 +202,7 @@ NOTES = {
     "pause": "blocks until a handled/stop/fatal signal; ignored signals do not wake; EINTR",
     "tee": "pipe->pipe only, SPLICE_F_NONBLOCK only (other flags EINVAL); bounded read/write-back preserves source order; no vmsplice",
     "vmsplice": "pipe copy from user; SPLICE_F_MOVE/GIFT hints ignored; no zero-copy",
-    "copy_file_range": "regular files/memfd, explicit or NULL offsets, same-object overlap EINVAL, O_APPEND destination EINVAL, 64 MiB/call; bounded copy, no reflink",
+    "copy_file_range": "regular files/memfd, explicit or NULL offsets; Linux 5.19+ same-filesystem rule: a cross-filesystem or memfd<->file copy is EXDEV (memfd->memfd stays in one object class); same-object overlap EINVAL, O_APPEND destination EINVAL, 64 MiB/call; bounded copy, no reflink",
     "preadv": "positioned vectored read over regular/memfd//proc files; ESPIPE otherwise",
     "pwritev": "positioned vectored write (FFS2 native at-offset path, FFS1/FAT32 RMW fallback)",
     "preadv2": "same as preadv; RWF_* bits accepted as buffered-I/O hints",
