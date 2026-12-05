@@ -1,0 +1,12 @@
+>>> bios toolchain-out
+    1.0s
+>>> bios gcc-static-c-compile
+    1342.2s
+>>> bios gcc-static-c-run
+    17.9s
+>>> bios gcc-static-cxx-compile
+    2854.5s
+>>> bios gcc-static-cxx-run
+    10.3s
+TOOLCHAIN-GUEST: FAIL: command failed: Command '['/home/ubuntu/ferrum-worktrees/toolchain-full/hostfs/target/release/hostfs', '--image', '/tmp/opencode/tc-run/ferrum-guest-pkg-run-_ns2k836/target-fs.img', '--get', '/tc/out/c11-clang', '/tmp/opencode/tc-run/ferrum-guest-pkg-run-_ns2k836/c11-clang']' returned non-zero exit status 1.
+TOOLCHAIN-GUEST: FAIL
