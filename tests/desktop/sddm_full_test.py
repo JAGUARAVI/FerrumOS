@@ -381,8 +381,11 @@ def greeter_pixels(s, stage: str):
     check(px, sw, sh, g["button"][0] + 12, g["button"][1] + 12, ACCENT, "Sign in button")
     # The account list is its own pane: one pixel inside the list body.
     check(px, sw, sh, g["list"][0] + 3, g["list"][1] + 12, BASE, "account list body")
-    # First row avatar tile: inside the circle, left of the centred initial.
-    check(px, sw, sh, g["list"][0] + 15, g["list"][1] + 20, ACCENT,
+    # First row avatar: a 26x26 disc whose top-left is (list.x+12, list.y+11)
+    # with the initial glyph centred in it.  Probe at the disc's horizontal
+    # centre line, left of the glyph and inside the radius (local (4,13),
+    # distance 9 from the centre of 13).
+    check(px, sw, sh, g["list"][0] + 16, g["list"][1] + 24, ACCENT,
           "selected account avatar")
     out(f"  PASS greeter pixels ({stage}): card={card[:4]} users_list={g['list'][:4]}")
     return sw, sh, g
