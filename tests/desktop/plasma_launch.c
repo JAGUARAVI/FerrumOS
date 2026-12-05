@@ -618,6 +618,22 @@ static int run_session(const char *parent_display)
     set_default_env("SHELL", "/bin/sh");
     set_env("XDG_DATA_DIRS", "/disk/usr/share:/disk/share");
     set_env("XDG_CONFIG_DIRS", "/disk/etc/xdg");
+    /* Diagnostic: the account and the writability of the session's home
+     * directories decide whether Plasma can start; print both facts. */
+    {
+        const char *v = getenv("XDG_CONFIG_HOME");
+        struct stat st;
+        int st_ok = (v && *v) ? stat(v, &st) : -1;
+        printf("PLASMA-UID uid=%d euid=%d gid=%d config=%s stat=%d "
+               "mode=%04o own=%d:%d wok=%d\n",
+               (int)getuid(), (int)geteuid(), (int)getgid(),
+               (v && *v) ? v : "(unset)", st_ok,
+               st_ok == 0 ? (unsigned)(st.st_mode & 07777) : 0,
+               st_ok == 0 ? (int)st.st_uid : -1,
+               st_ok == 0 ? (int)st.st_gid : -1,
+               (v && *v) ? access(v, W_OK) : -1);
+        fflush(stdout);
+    }
     /* ferrum-session pre-creates /tmp/{cache,config,share} as root for the
      * generic sessions.  Only use them when the account can write them;
      * otherwise keep the per-login runtime-dir paths prepare_session_dirs()
