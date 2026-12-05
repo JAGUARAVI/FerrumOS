@@ -28,7 +28,7 @@
 #include <sys/wait.h>
 #include <time.h>
 
-#define TERMINAL "/disk/bin/foot"
+#define TERMINAL "/disk/bin/weston-terminal"
 #define TERM_TITLE "FERRUM TERMINAL"
 #define BAR "/disk/bin/de-layer-bar"
 #define BAR_CONFIG "/disk/etc/xdg/waybar/config.jsonc"
@@ -89,32 +89,20 @@ int main(void)
 {
     /* Two terminals tile under `layout = master`: with a single tiled
      * client there is no stack, so the Super+J master/stack swap would be
-     * unobservable.  Both are real foot clients with a Linux-ABI shell. */
-    /* `sh` with a pipe stdin reads EOF and exits, and foot then tears the
-     * window down; give the terminal a long-lived child so the window is a
-     * stable session member the gate can see in Hyprland's client list.
-     * `-H` additionally keeps foot open after that child exits. */
+     * unobservable.  weston-terminal is a real xdg-shell terminal emulator:
+     * it runs $SHELL (set to the packaged Linux-ABI /disk/bin/sh above) in a
+     * PTY and keeps its window while the shell lives. */
     char *term1[] = {
         (char *)TERMINAL,
-        (char *)"-T", (char *)TERM_TITLE,
-        (char *)"-a", (char *)"foot",
-        (char *)"-c", (char *)"/disk/etc/xdg/foot/foot.ini",
-        (char *)"-w", (char *)"600x360",
-        (char *)"-H",
-        (char *)"--",
-        (char *)"/disk/bin/sh", (char *)"-c", (char *)"while :; do :; done",
+        (char *)"--font-size=11",
+        (char *)"--shell=/disk/bin/sh",
         NULL,
     };
     pid_t term1_pid = spawn(term1, "TERMINAL", TERM_SHELL);
     char *term2[] = {
         (char *)TERMINAL,
-        (char *)"-T", (char *)"FERRUM TERMINAL 2",
-        (char *)"-a", (char *)"foot",
-        (char *)"-c", (char *)"/disk/etc/xdg/foot/foot.ini",
-        (char *)"-w", (char *)"600x360",
-        (char *)"-H",
-        (char *)"--",
-        (char *)"/disk/bin/sh", (char *)"-c", (char *)"while :; do :; done",
+        (char *)"--font-size=11",
+        (char *)"--shell=/disk/bin/sh",
         NULL,
     };
     pid_t term2_pid = spawn(term2, "TERMINAL2", TERM_SHELL);
