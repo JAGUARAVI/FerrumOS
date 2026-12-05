@@ -515,25 +515,33 @@ before/after table.
 
 ### Measured before/after (QEMU TCG, e1000, slirp; 2026-12-05)
 
-`tests/net/net_ab_bench.py --runs 3` boots the pre-change artifact tree
+`tests/net/net_ab_bench.py` boots the pre-change artifact tree
 (`build/ab-before/`, copied from a main build) and this kernel against the
-same host server and guest probe.  One boot per measurement; the after row is
-the median of three.  TCG is noisy (single-boot download varied 5,793 to
-10,485 KiB/s), so the median and the raw runs in
-`tests/perf/results/net-ab-net-full-3.json` are both kept.
+same host server and guest probe (`tests/net/netab_probe.c`): 200 sequential
+256-byte request/response round trips, then a 2 MiB download and upload.  One
+boot per measurement; the after row is the median of three.
 
-| Metric | Before | After | Delta |
-|---|---|---|---|
-| small-request mean latency (200 requests) | 13 ms | 8 ms | -5 ms |
-| small-request p95 latency | 26 ms | 13 ms | -13 ms |
-| 2 MiB download | 4,946 KiB/s | 6,721 KiB/s | +35.9% |
-| 2 MiB upload | 1,736 KiB/s | 6,472 KiB/s | +272.8% |
+**These numbers do not support a throughput claim.**  TCG timing on this
+shared host is dominated by load: two full A/B runs an hour apart disagree,
+and within one run the three after boots ranged 5,652-11,848 KiB/s upload and
+5,652-8,774 KiB/s download.  Raw runs are committed in
+`tests/perf/results/net-ab-net-full-3.json` and
+`.../net-ab-net-full-final.json`.
 
-The upload gain is the intended effect of removing the per-segment 1.2 KiB
-stack copy (payload now goes to the NIC from the send ring), plus Nagle no
-longer being forced off by the probe's 16 KiB write pattern.  These are
-**test-bench numbers on TCG with slirp**, not hardware line-rate or Linux
-comparison claims.
+| Metric | Run 1 before | Run 1 after | Run 2 before | Run 2 after |
+|---|---|---|---|---|
+| small mean latency (200 req) | 13 ms | 8 ms | 17 ms | 17 ms |
+| small p95 latency | 26 ms | 13 ms | 53 ms | 48 ms |
+| 2 MiB download | 4,946 KiB/s | 6,721 KiB/s | 6,990 KiB/s | 6,765 KiB/s |
+| 2 MiB upload | 1,736 KiB/s | 6,472 KiB/s | 9,489 KiB/s | 9,404 KiB/s |
+
+What is **proven** by construction and by the gates, independent of these
+numbers: the per-segment 1.2 KiB stack copy was removed (the payload now goes
+to the NIC straight from the send ring), Nagle is no longer forced off, and
+`test-net-maturity` proves a 512 KiB upload survives 20% loss / 5%
+duplication / 15% reordering byte-exact.  What is **not** claimed: a
+measurable throughput or latency win over the previous kernel on this bench.
+A hardware or KVM measurement is the smallest next step to settle it.
 
 ### Gate results on this milestone (2026-12-05, BIOS+UEFI, TCG)
 
