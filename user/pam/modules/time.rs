@@ -109,11 +109,20 @@ unsafe fn user_match(list: &[u8], user: &[u8]) -> bool {
     })
 }
 
-/// Weekday bit for an alphabetic day token, `0b111_1111` for `Al`.
-/// Bit 0 is Monday.
-fn day_bits(tok: &[u8]) -> Option<u8> {
-    let bit = |t: &[u8]| -> Option<u8> {
-        Some(match t {
+/// Build the weekday mask from a **sequence** of two-character day tokens, as
+/// Linux-PAM's time.conf documents: `Mo`, `Tu`, `We`, `Th`, `Fr`, `Sa`, `Su`,
+/// `Wk` (Mon-Fri), `Wd` (Sat+Sun) and `Al` (all).  A token may be prefixed
+/// with `!` to remove its days, so `AlFr` means "all days except Friday" and
+/// a repeated day unsets it (`MoMo` = no days).  Returns `None` when a token
+/// is not one of the accepted pairs.
+fn day_tokens(seq: &[u8], out: &mut u8) -> bool {
+    if seq.is_empty() || seq.len() % 2 != 0 {
+        return false;
+    }
+    let mut i = 0usize;
+    while i + 2 <= seq.len() {
+        let tok = &seq[i..i + 2];
+        let bits: u8 = match tok {
             b"Mo" => 1 << 0,
             b"Tu" => 1 << 1,
             b"We" => 1 << 2,
@@ -121,15 +130,15 @@ fn day_bits(tok: &[u8]) -> Option<u8> {
             b"Fr" => 1 << 4,
             b"Sa" => 1 << 5,
             b"Su" => 1 << 6,
-            _ => return None,
-        })
-    };
-    match tok {
-        b"Al" => Some(0b111_1111),
-        b"Wk" => Some(0b001_1111),
-        b"Wd" => Some(0b110_0000),
-        _ => Some(bit(tok)? | bit(&tok[2..4])?),
+            b"Wk" => 0b001_1111,
+            b"Wd" => 0b110_0000,
+            b"Al" => 0b111_1111,
+            _ => return false,
+        };
+        *out |= bits;
+        i += 2;
     }
+    true
 }
 
 /// `HHMM` or `HH:MM` -> minutes since midnight.
@@ -162,32 +171,54 @@ fn clock_minutes(s: &[u8]) -> Option<u32> {
     Some(hh * 60 + mm)
 }
 
-/// One `times` alternative: `[!]Mo-Fr0830-1730`.
+/// One `times` alternative: `[!]<daytokens><HHMM>-<HHMM>`.
+///
+/// Day tokens are alphabetic pairs; the clock range begins at the first ASCII
+/// digit, so the split needs no backtracking.  A leading `!` negates the whole
+/// alternative.  The day list itself may contain `!`-prefixed tokens, so the
+/// positive mask is built first and negated tokens are removed (that is how
+/// `AlFr` means "all days except Friday").
 fn window_matches(alt: &[u8], day_index: usize, minutes: u32) -> bool {
     let (negate, body) = match alt.first() {
         Some(b'!') => (true, &alt[1..]),
         _ => (false, alt),
     };
-    if body.len() < 9 {
+    let Some(split) = body.iter().position(|c| c.is_ascii_digit()) else {
         return false;
+    };
+    let day_part = &body[..split];
+    let tail = &body[split..];
+    let Some(tdash) = tail.iter().position(|&c| c == b'-') else {
+        return false;
+    };
+    let (Some(from), Some(to)) = (
+        clock_minutes(&tail[..tdash]),
+        clock_minutes(&tail[tdash + 1..]),
+    ) else {
+        return false;
+    };
+    let mut days = 0u8;
+    let mut pos = 0usize;
+    while pos < day_part.len() {
+        let neg = day_part[pos] == b'!';
+        if neg {
+            pos += 1;
+        }
+        if pos + 2 > day_part.len() {
+            return false;
+        }
+        let mut bits = 0u8;
+        if !day_tokens(&day_part[pos..pos + 2], &mut bits) {
+            return false;
+        }
+        if neg {
+            days &= !bits;
+        } else {
+            days |= bits;
+        }
+        pos += 2;
     }
-    let days = match day_bits(&body[..4]) {
-        Some(d) => d,
-        None => return false,
-    };
-    let rest = &body[4..];
-    let Some(dash) = rest.iter().position(|&c| c == b'-') else {
-        return false;
-    };
-    let Some(from) = clock_minutes(&rest[..dash]) else {
-        return false;
-    };
-    let Some(to) = clock_minutes(&rest[dash + 1..]) else {
-        return false;
-    };
     let day_ok = days & (1 << day_index) != 0;
-    // A bounded window is inclusive of `from` and exclusive of `to`; a window
-    // whose `to` is not after `from` wraps midnight (end is in the next day).
     let time_ok = if from <= to {
         minutes >= from && minutes < to
     } else {
