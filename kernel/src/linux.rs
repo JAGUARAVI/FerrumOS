@@ -36190,6 +36190,19 @@ fn sys_sync_file_range(r: &LinuxRegs) -> i64 {
     if kind != crate::pipe::FD_FILE {
         return ESPIPE as i64;
     }
+    // Linux rejects a negative offset and an offset+len that overflows the
+    // signed `loff_t` range; verified against a 7.0 host, both are EINVAL.
+    // The addition must be checked as signed: two `0x7fff_ffff_ffff_ffff`
+    // values fit u64 but not loff_t, which is exactly the case a u64
+    // `checked_add` misses.
+    let off = r.rsi as i64;
+    let len = r.rdx as i64;
+    if off < 0 || len < 0 {
+        return EINVAL as i64;
+    }
+    if off.checked_add(len).is_none() {
+        return EINVAL as i64;
+    }
     if r.r10 & SYNC_FILE_RANGE_WRITE == 0 {
         return 0;
     }

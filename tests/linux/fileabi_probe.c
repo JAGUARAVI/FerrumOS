@@ -495,6 +495,14 @@ static void test_readahead_sync(void) {
               "sync_file_range bad flag EINVAL");
     CHECK_ERR(syscall(SYS_sync_file_range, -1, 0, 4096, 0), EBADF,
               "sync_file_range bad fd EBADF");
+    /* A negative offset and an offset+len overflow are EINVAL (a 7.0 host
+     * answers both that way); a saturating add would silently sync a
+     * nonsense range instead. */
+    CHECK_ERR(syscall(SYS_sync_file_range, fd, -1L, 4096, 2), EINVAL,
+              "sync_file_range negative offset EINVAL");
+    CHECK_ERR(syscall(SYS_sync_file_range, fd, 0x7fffffffffffffffL,
+                      0x7fffffffffffffffL, 2), EINVAL,
+              "sync_file_range overflow EINVAL");
     int dr = open("/tmp", O_RDONLY | O_DIRECTORY);
     CHECK(dr >= 0, "sync_file_range: open dir");
     if (dr >= 0) {
