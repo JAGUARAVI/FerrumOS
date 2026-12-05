@@ -167,16 +167,33 @@ def packages_ready() -> bool:
     }
     if not required_files <= files.keys():
         return False
-    # A package built before a config fix would install the old file and the
-    # session would again paint Hyprland's config-error banner.  Compare the
-    # packaged file hash with the source config before reusing the closure.
-    try:
-        with open(os.path.join(ROOT, "system", "hyprland", "hyprland.conf"),
-                  "rb") as f:
-            config_sha = hashlib.sha256(f.read()).hexdigest()
-    except OSError:
-        return False
-    return files["etc/hypr/hyprland.conf"].get("sha256") == config_sha
+    # A package built before a config or client fix would install the old
+    # file, and the session would then exercise the wrong binary while the
+    # gate reports a protocol failure.  Compare every payload this tree
+    # builds with the packaged hash before reusing the closure.
+    stale = [
+        (os.path.join(BUILD, "hyprprobe"), "bin/hyprprobe"),
+        (os.path.join(BUILD, "hypr-session"), "bin/hypr-session"),
+        (os.path.join(BUILD, "de-layer-bar"), "bin/de-layer-bar"),
+        (os.path.join(ROOT, "system", "hyprland", "hyprland.conf"),
+         "etc/hypr/hyprland.conf"),
+        (os.path.join(ROOT, "system", "sessions", "wayland-sessions",
+                      "hyprland.desktop"),
+         "usr/share/wayland-sessions/hyprland.desktop"),
+        (os.path.join(ROOT, "system", "hyprland", "bar-config.jsonc"),
+         "etc/xdg/waybar/config.jsonc"),
+        (os.path.join(ROOT, "system", "hyprland", "bar-style.css"),
+         "etc/xdg/waybar/style.css"),
+    ]
+    for src, rel in stale:
+        try:
+            with open(src, "rb") as f:
+                sha = hashlib.sha256(f.read()).hexdigest()
+        except OSError:
+            return False
+        if files[rel].get("sha256") != sha:
+            return False
+    return True
 
 
 def build_components(rebuild_packages: bool = False) -> None:
@@ -184,10 +201,18 @@ def build_components(rebuild_packages: bool = False) -> None:
     for name in ("greeter", "dm-auth", "ferrum-session", "dbusd"):
         require(os.path.join(BUILD, "diskbin", name), "run make test-dm")
     require(os.path.join(BUILD, "pam", "libpam.so.0"), "run make test-pam")
-    # Rebuild /bin/session, /bin/pkg and the GTK client; reuse an existing
-    # package closure unless one is missing (CRC over the 60+ MiB closure is
-    # the slow part and does not change between test iterations).
-    hypr.build_components(packages_ready() and not rebuild_packages)
+    # Rebuild /bin/session, /bin/pkg, the GTK client, the native IPC probe,
+    # the layer-shell bar and the session helper first.  Only then can the
+    # closure be judged reusable: `packages_ready()` hashes those artifacts,
+    # so testing it before rebuilding them would silently reuse a package
+    # built from an older probe/helper (observed as a client class reported
+    # as "-" while the probe on disk was already correct).
+    hypr.build_components(True)
+    reuse = packages_ready() and not rebuild_packages
+    if not reuse:
+        out("  rebuilding the .fpkg closure (client/config payload changed)")
+        run([sys.executable, os.path.join(ROOT, "tests/desktop/de_packages.py"),
+             "--hyprland", "--out", PACKAGES])
     require(os.path.join(PACKAGES, "ferrum-hyprland-0.1.1-x86_64.fpkg"),
             "run tests/desktop/de_packages.py --hyprland")
 
