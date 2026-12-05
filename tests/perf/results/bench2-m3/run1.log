@@ -1,0 +1,113 @@
+FerrumOS BIOS loader
+  e820: 0007
+  kernel: loaded
+  vbe: linear framebuffer @ 0xfd000000
+  entering long mode
+
+FerrumOS kernel 0.1 (monolithic Rust)
+handoff @ 0x6000  loader=BIOS  fb=1024x768x32 @ 0xfd000000  rsdp=0x0
+  e820 base=0x0000000000 len=0x000009fc00 type=1
+  e820 base=0x000009fc00 len=0x0000000400 type=2
+  e820 base=0x00000f0000 len=0x0000010000 type=2
+  e820 base=0x0000100000 len=0x003fee0000 type=1
+  e820 base=0x003ffe0000 len=0x0000020000 type=2
+  e820 base=0x00fffc0000 len=0x0000040000 type=2
+  e820 base=0xfd00000000 len=0x0300000000 type=2
+  physical memory: 1023 MiB usable in 7 entries
+  cpu: AuthenticAMD QEMU TCG CPU version 2.5+
+  features: nx=true smep=true smap=true apic=true invtsc=false pcid=false invpcid=false xsave=true avx=true pku=true
+  paging: low identity map 0..8 GiB, pml4=0x1e3f000
+  modules: 16 MiB arena at 0x003e000000 (text RX, data RW+NX)
+secretmem: 8 MiB pool at 0x6000000, removed from the direct map
+frame: dense DB 262112 frames x 16 B = 4096 KiB @ 0x5400000 (no hash cap, no global lock)
+frame: selftest ok
+  paging: identity map up to 64 GiB (1 GiB pages above 8 GiB), bitmap 32 KiB @ 0x5000000
+  pmm: 1023 MiB usable, 918 MiB free (0 MiB above 8 GiB), cap 65536 MiB
+FerrumOS 0.1  monolithic x86_64 Rust kernel
+  boot: BIOS   display: linear framebuffer   cpu: QEMU TCG CPU version 2.5+
+  memory: 1023 MiB usable, 918 MiB free (0 MiB >8 GiB), 78816 KiB reserved, cap 65536 MiB
+  paging: 64 GiB identity map (1 GiB pages above 8 GiB), NX=true SMEP=true
+  heap: bitmap pages + slab caches, stress=true (1607 allocs, 0 KiB live)
+  timer: 1000 Hz PIT, TSC 20.363 GHz
+  usb: no xHCI controller
+pagecache: capacity 32751 pages = 131004 KiB (RAM 1023 MiB / 8, slots 65536)
+  vfs: initrd mounted, 169 nodes, /tmp writable
+  initrd: 12819520 bytes from 4435834 embedded (LZ4, crc32c 0x726513bf)
+  acpi: 1 logical CPUs detected, S5 poweroff 0/0
+smp: 1 CPUs, BSP id 0, LAPIC 0xfee00000
+smp:   madt cpu0 apic id 0 enabled
+smp:   madt ioapic0 id 0 addr 0xfec00000 gsi base 0
+smp:   madt iso0 bus 0 irq 0 -> gsi 2 flags 0x0000 (active-high,edge)
+smp:   madt iso1 bus 0 irq 5 -> gsi 5 flags 0x000d (active-high,level)
+smp:   madt iso2 bus 0 irq 9 -> gsi 9 flags 0x000d (active-high,level)
+smp:   madt iso3 bus 0 irq 10 -> gsi 10 flags 0x000d (active-high,level)
+smp:   madt iso4 bus 0 irq 11 -> gsi 11 flags 0x000d (active-high,level)
+irq: IOAPIC0 id 0 at 0xfec00000 ver 0x170020, 24 entries masked
+irq: IOAPIC0 irq1 -> gsi1 vec 0x21 active-high edge (PIC masked)
+irq: IOAPIC0 irq4 -> gsi4 vec 0x24 active-high edge (PIC masked)
+irq: IOAPIC0 irq12 -> gsi12 vec 0x2c active-high edge (PIC masked)
+  irq: legacy IOAPIC routing on, PIT on PIC/ExtINT (3 IOAPIC route(s), MSI vectors 0x60-0x7f)
+  net: no usable PCI NIC (no supported PCI NIC) - networking disabled
+  nvme: no NVMe controller found - NVMe storage disabled
+  ahci: no AHCI/SATA controller, legacy block path unchanged
+  ata0m: bus-master DMA enabled (BAR 0xc000, 64 KiB bounce, LBA48)
+  ata0m: first DMA read ok (lba=0, 1 sectors)
+  disk: FerrumFS2 mounted at /disk (384 MiB, 92816 blocks free)
+  esp: type 0xEF partition is not a valid FAT32 volume; skipped
+  vfs: persistent FFS2 attached at /disk
+  scheduler: O(1) global bitmap queues, 1 CPU(s) online, preemptive, PCID=off, lazy FPU=on
+boot complete in 807 ms
+
+
+Welcome to the FerrumOS shell.
+Try help, run /bin/hello, bench, or selftest.
+
+ferrum:/# 
+--- step ---
+run /disk/bin/abibench2 all
+run: pid 2 started
+NATIVE2-BENCH start mode=all
+NATIVE vdso_diag magic=14064767558 pid=2 seq=6 tid=2
+NATIVE getpid n=20000 total=4688046 cpo100=23440
+NATIVE gettid n=20000 total=2168646 cpo100=10843
+NATIVE clock_gettime n=20000 total=542445460 cpo100=2712227
+NATIVE clock_vdso n=20000 total=5922948 cpo100=29614
+NATIVE uname n=20000 total=230125236 cpo100=1150626
+NATIVE open_close n=2000 total=959023802 cpo100=47951190
+NATIVE stat_path n=2000 total=452879660 cpo100=22643983
+NATIVE fstat n=2000 total=531419426 cpo100=26570971
+NATIVE read1 n=4000 total=20368560 cpo100=509214
+NATIVE write8 n=4000 total=376219860 cpo100=9405496
+NATIVE dup_close n=2000 total=18235224 cpo100=911761
+NATIVE manyfd_512x4 n=2048 total=237790868 cpo100=11610882
+NATIVE mmap4k n=1000 total=542716328 cpo100=54271632
+NATIVE pipe_pingpong n=200 total=26648484 cpo100=13324242
+NATIVE futex_wake n=10000 total=30328320 cpo100=303283
+NATIVE ring_read_batch16 n=256 total=7032842 cpo100=2747203
+NATIVE2-BENCH done
+run: pid 2 exited (0)
+ferrum:/# 
+--- step ---
+linux /disk/bin/abi2-bench-linux
+linux: build_stack enter argc=1 envc=0 argv0_len=26
+linux: build_stack exit sp=0x7fffcd7dcd30
+linux: pid 2 started (/disk/bin/abi2-bench-linux)
+LINUX2-BENCH start
+LLINUX getpid n=20000 total=1379632678 cpo100=6898163
+LINUX gettid n=20000 total=258637090 cpo100=1293185
+LINUX clock_gettime n=20000 total=972329932 cpo100=4861649
+LINUX uname n=20000 total=2029562228 cpo100=10147811
+LINUX open_close n=2000 total=651072222 cpo100=32553611
+LINUX stat_path n=2000 total=397008184 cpo100=19850409
+LINUX fstat n=2000 total=30009720 cpo100=1500486
+LINUX read1 n=4000 total=40187756 cpo100=1004693
+LINUX write8 n=4000 total=244610194 cpo100=6115254
+LINUX dup_close n=2000 total=365710542 cpo100=18285527
+LINUX manyfd_512x4 n=2048 total=595086230 cpo100=29056944
+LINUX mmap4k n=1000 total=1745830456 cpo100=174583045
+LINUX pipe_pingpong n=200 total=15656052 cpo100=7828026
+LINUX futex_wake n=10000 total=399079176 cpo100=3990791
+LINUX ring_read_batch16 n=256 total=2142370 cpo100=836863
+LINUX2-BENCH done
+/linux: pid 2 exited (0)
+ferrum:/# 

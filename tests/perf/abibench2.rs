@@ -29,17 +29,17 @@ const N_TID: u64 = 20_000;
 const N_CLOCK: u64 = 20_000;
 const N_GETTIMEOFDAY: u64 = 20_000;
 const N_UNAME: u64 = 20_000;
-const N_OPEN_CLOSE: u64 = 2_000;
+const N_OPEN_CLOSE: u64 = 20_000;
 const N_READ1: u64 = 4_000;
 const N_WRITE8: u64 = 4_000;
-const N_STAT: u64 = 2_000;
-const N_DUP: u64 = 2_000;
+const N_STAT: u64 = 20_000;
+const N_DUP: u64 = 20_000;
 const N_CLOSE_USED: u64 = 2_000;
 const N_MMAP4K: u64 = 1_000;
 const N_PIPE: u64 = 200;
 const N_FUTEX: u64 = 10_000;
 const N_MANYFD: u64 = 512;
-const N_RING_IO: u64 = 256;
+const N_RING_IO: u64 = 2_560;
 const N_RING_BATCH: u64 = 16;
 
 const PAGE: usize = 4096;
@@ -376,6 +376,28 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
     let _ = scale;
 
     seed_tmp();
+    // Prime the vDSO page before the identity row: a freshly spawned task's
+    // page is refreshed on the first context switch or native time/identity
+    // syscall, and the shell's prompt may not have switched since `run`.
+    // `SYS_GETPID` is that identity syscall and it also re-anchors the page,
+    // so one call makes the following timed loop measure the steady-state
+    // ring-3 read.  Do not `sleep` here: the extrapolation window is short,
+    // and a sleep would leave the clock cold instead of warm.
+    black(getpid());
+    // Evidence for the identity row: publish what the vDSO page actually
+    // says, so a trap-fallback sample is explained from the transcript
+    // instead of guessed at.
+    unsafe {
+        let p = vdso_ptr();
+        let magic = core::ptr::read_volatile(core::ptr::addr_of!((*p).magic_version));
+        let pid = core::ptr::read_volatile(core::ptr::addr_of!((*p).pid));
+        let seq = core::ptr::read_volatile(core::ptr::addr_of!((*p).seq));
+        let tid = core::ptr::read_volatile(core::ptr::addr_of!((*p)._reserved[3]));
+        println!(
+            "NATIVE vdso_diag magic={} pid={} seq={} tid={}",
+            Dec(magic as i64), Dec(pid as i64), Dec(seq as i64), Dec(tid as i64)
+        );
+    }
     bench_identity();
     bench_clock();
     bench_uname();

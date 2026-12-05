@@ -325,12 +325,13 @@ def summarize(tsc_hz: int, runs, outdir: str, tag: str):
         md.append(f"| {name} | {s['median_cycles_per_op']:.1f} | "
                   f"{s['min_cycles_per_op']:.1f}..{s['max_cycles_per_op']:.1f} |")
     md.append("")
-    md.append("The `/disk` rows include FFS2 + ATA PIO latency (one "
-              "write_file sync costs tens of ms under TCG) and are not "
-              "ABI-dominated; `/tmp` rows are heap-backed.  The native "
-              "write is path-based SYS_WRITE_FILE because the native ABI has "
-              "no fd write for regular files, so write rows compare different "
-              "APIs.  See docs/PERFORMANCE.md for the full caveats.")
+    md.append("The `/disk` rows include FFS2 + ATA latency (one write sync "
+              "costs tens of ms under TCG) and are not ABI-dominated; `/tmp` "
+              "rows are heap-backed.  The `/tmp` write rows are descriptor "
+              "writes on both sides (native SYS_WRITE on an open file vs "
+              "Linux write(2)); the `/disk` write rows use the native "
+              "path-based SYS_WRITE_FILE, so those two are not matched.  See "
+              "docs/PERFORMANCE.md for the full caveats.")
     md.append("")
     text = "\n".join(md) + "\n"
     with open(os.path.join(outdir, "summary.md"), "w") as f:

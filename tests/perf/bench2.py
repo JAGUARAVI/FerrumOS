@@ -100,7 +100,9 @@ ORDER = [
     ("gettid", "gettid"),
     ("clock_gettime", "clock_gettime (raw trap)"),
     ("clock_vdso", "clock_monotonic_ns (native vDSO; Linux traps)"),
-    ("uname", "uname"),
+    # `uname` is deliberately not a ratio row: the native call returns the
+    # 22-byte FerrumOS banner and the Linux call fills a 390-byte `utsname`,
+    # so the two move different amounts of data.
     ("open_close", "open+close /tmp file"),
     ("stat_path", "stat(path)"),
     ("fstat", "fstat(fd)"),

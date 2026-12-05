@@ -406,8 +406,10 @@ pub struct Vdso {
 ///
 /// `_reserved[3]` was zero in every v3 page ever written, so a reader can
 /// treat 0 as "not published on this kernel" and fall back to `SYS_GETTID`.
-/// No magic bump: the page remains version 3 and older readers are unaffected
-/// (they ignore the reserved tail).  A single-task process has tid == pid.
+/// The native tid is `Task.id` (`SYS_GETPID`/`sched::current_pid`), not the
+/// Linux thread id in `Task.tid`.  No magic bump: the page remains version 3
+/// and older readers are unaffected (they ignore the reserved tail).  A
+/// single-threaded native process has tid == pid.
 pub const VDSO_OFF_TID: usize = 18 * 8 + 3 * 8;
 
 #[inline(always)]
@@ -564,9 +566,9 @@ unsafe fn vdso_write(
         ptr::write_volatile(ptr::addr_of_mut!((*v).ppid), ppid);
         ptr::write_volatile(ptr::addr_of_mut!((*v).uid), uid);
         ptr::write_volatile(ptr::addr_of_mut!((*v).gid), gid);
-        // `(v).id` is the scheduler-wide unique task id == gettid().
-        let tid = crate::sched::current_tid() as u64;
-        ptr::write_volatile(ptr::addr_of_mut!((*v)._reserved[3]), tid);
+        // The native tid lives in `_reserved[3]` and is published by
+        // `vdso_fill`, which knows the *target* pid; this writer runs from
+        // the context-switch path where `current()` is the page owner.
         ptr::write_volatile(ptr::addr_of_mut!((*v).ticks), crate::pit::ticks());
         ptr::write_volatile(ptr::addr_of_mut!((*v).tsc_hz), hz);
         ptr::write_volatile(ptr::addr_of_mut!((*v).ns_per_tsc_q32), q32);
@@ -598,6 +600,30 @@ unsafe fn vdso_write(
 
 unsafe fn vdso_fill(pa: u64, pid: u32, ppid: u32, uid: u32, gid: u32) {
     vdso_write(pa, Some((pid, ppid, uid, gid)), 0, true);
+    // The generic writer keeps the seqlock; publish the native tid under the
+    // same discipline, from the *target* task (see `vdso_native_tid`).
+    let v = pa as *mut Vdso;
+    let seq = ptr::read_volatile(ptr::addr_of!((*v).seq));
+    ptr::write_volatile(ptr::addr_of_mut!((*v).seq), seq.wrapping_add(1));
+    core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+    ptr::write_volatile(
+        ptr::addr_of_mut!((*v)._reserved[3]),
+        vdso_native_tid(pid),
+    );
+    core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+    ptr::write_volatile(ptr::addr_of_mut!((*v).seq), seq.wrapping_add(2));
+}
+
+/// Native `gettid` value for a task: `Task.id`, the unique task slot the
+/// native `SYS_GETPID`/`SYS_GETTID` table returns.  `publish_vdso` runs while
+/// the *parent* is still current (spawn builds the child's page before the
+/// first switch), so the value must come from the pid argument, never from
+/// `sched::current_pid()`.
+unsafe fn vdso_native_tid(pid: u32) -> u64 {
+    match sched::task_mut(pid) {
+        Some(t) if (*t).used != 0 => (*t).id as u64,
+        _ => pid as u64,
+    }
 }
 
 /// Physical address of the current native task's vDSO page, from the

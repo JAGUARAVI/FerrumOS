@@ -24,16 +24,16 @@
 #define N_TID   20000
 #define N_CLOCK 20000
 #define N_UNAME 20000
-#define N_OPEN_CLOSE 2000
+#define N_OPEN_CLOSE 20000
 #define N_READ1 4000
 #define N_WRITE8 4000
-#define N_STAT 2000
-#define N_DUP 2000
+#define N_STAT 20000
+#define N_DUP 20000
 #define N_MMAP4K 1000
 #define N_PIPE 200
 #define N_FUTEX 10000
 #define N_MANYFD 512
-#define N_RING_IO 256
+#define N_RING_IO 2560
 #define N_RING_BATCH 16
 
 #define PAGE 4096

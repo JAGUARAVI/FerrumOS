@@ -1,0 +1,209 @@
+{
+  "tag": "bench2-final",
+  "runs": 3,
+  "stats": {
+    "LINUX/clock_gettime": {
+      "median_cycles_per_op": 15162.8994,
+      "min_cycles_per_op": 14501.5601,
+      "max_cycles_per_op": 18807.4625,
+      "runs": 3
+    },
+    "LINUX/dup_close": {
+      "median_cycles_per_op": 34639.247,
+      "min_cycles_per_op": 31382.328,
+      "max_cycles_per_op": 37473.252,
+      "runs": 3
+    },
+    "LINUX/fstat": {
+      "median_cycles_per_op": 41239.503,
+      "min_cycles_per_op": 37956.1,
+      "max_cycles_per_op": 46502.076,
+      "runs": 3
+    },
+    "LINUX/futex_wake": {
+      "median_cycles_per_op": 34532.2352,
+      "min_cycles_per_op": 31445.9584,
+      "max_cycles_per_op": 40230.873,
+      "runs": 3
+    },
+    "LINUX/getpid": {
+      "median_cycles_per_op": 15978.2959,
+      "min_cycles_per_op": 12772.7602,
+      "max_cycles_per_op": 17753.6811,
+      "runs": 3
+    },
+    "LINUX/gettid": {
+      "median_cycles_per_op": 12374.0263,
+      "min_cycles_per_op": 12313.4179,
+      "max_cycles_per_op": 12578.7061,
+      "runs": 3
+    },
+    "LINUX/manyfd_512x4": {
+      "median_cycles_per_op": 261908.7470703125,
+      "min_cycles_per_op": 195229.9130859375,
+      "max_cycles_per_op": 287763.837890625,
+      "runs": 3
+    },
+    "LINUX/mmap4k": {
+      "median_cycles_per_op": 2024956.764,
+      "min_cycles_per_op": 1760958.13,
+      "max_cycles_per_op": 2245135.03,
+      "runs": 3
+    },
+    "LINUX/open_close": {
+      "median_cycles_per_op": 214178.451,
+      "min_cycles_per_op": 199891.104,
+      "max_cycles_per_op": 260703.624,
+      "runs": 3
+    },
+    "LINUX/pipe_pingpong": {
+      "median_cycles_per_op": 507761.63,
+      "min_cycles_per_op": 302259.35,
+      "max_cycles_per_op": 655135.16,
+      "runs": 3
+    },
+    "LINUX/read1": {
+      "median_cycles_per_op": 25385.467,
+      "min_cycles_per_op": 24060.513,
+      "max_cycles_per_op": 29249.0725,
+      "runs": 3
+    },
+    "LINUX/ring_read_batch16": {
+      "median_cycles_per_op": 46818.390625,
+      "min_cycles_per_op": 44638.171875,
+      "max_cycles_per_op": 48334.484375,
+      "runs": 3
+    },
+    "LINUX/stat_path": {
+      "median_cycles_per_op": 234590.667,
+      "min_cycles_per_op": 223350.258,
+      "max_cycles_per_op": 258806.427,
+      "runs": 3
+    },
+    "LINUX/uname": {
+      "median_cycles_per_op": 69397.3214,
+      "min_cycles_per_op": 57811.1009,
+      "max_cycles_per_op": 73517.946,
+      "runs": 3
+    },
+    "LINUX/write8": {
+      "median_cycles_per_op": 76134.0225,
+      "min_cycles_per_op": 60732.547,
+      "max_cycles_per_op": 80644.8365,
+      "runs": 3
+    },
+    "NATIVE/clock_gettime": {
+      "median_cycles_per_op": 20695.4672,
+      "min_cycles_per_op": 19440.9438,
+      "max_cycles_per_op": 30843.5948,
+      "runs": 3
+    },
+    "NATIVE/clock_vdso": {
+      "median_cycles_per_op": 794.6696,
+      "min_cycles_per_op": 419.4884,
+      "max_cycles_per_op": 977.7876,
+      "runs": 3
+    },
+    "NATIVE/dup_close": {
+      "median_cycles_per_op": 27390.471,
+      "min_cycles_per_op": 21677.668,
+      "max_cycles_per_op": 28699.508,
+      "runs": 3
+    },
+    "NATIVE/fstat": {
+      "median_cycles_per_op": 17853.023,
+      "min_cycles_per_op": 12237.2,
+      "max_cycles_per_op": 42187.355,
+      "runs": 3
+    },
+    "NATIVE/futex_wake": {
+      "median_cycles_per_op": 8567.5346,
+      "min_cycles_per_op": 8046.2552,
+      "max_cycles_per_op": 11180.5772,
+      "runs": 3
+    },
+    "NATIVE/getpid": {
+      "median_cycles_per_op": 151.3464,
+      "min_cycles_per_op": 48.4641,
+      "max_cycles_per_op": 1383.5591,
+      "runs": 3
+    },
+    "NATIVE/gettid": {
+      "median_cycles_per_op": 76.3088,
+      "min_cycles_per_op": 75.3821,
+      "max_cycles_per_op": 1126.8631,
+      "runs": 3
+    },
+    "NATIVE/manyfd_512x4": {
+      "median_cycles_per_op": 293306.1689453125,
+      "min_cycles_per_op": 265740.0986328125,
+      "max_cycles_per_op": 303786.119140625,
+      "runs": 3
+    },
+    "NATIVE/mmap4k": {
+      "median_cycles_per_op": 242136.934,
+      "min_cycles_per_op": 213075.326,
+      "max_cycles_per_op": 281343.102,
+      "runs": 3
+    },
+    "NATIVE/open_close": {
+      "median_cycles_per_op": 282975.96,
+      "min_cycles_per_op": 250757.644,
+      "max_cycles_per_op": 298666.666,
+      "runs": 3
+    },
+    "NATIVE/pipe_pingpong": {
+      "median_cycles_per_op": 422862.68,
+      "min_cycles_per_op": 422290.01,
+      "max_cycles_per_op": 496344.09,
+      "runs": 3
+    },
+    "NATIVE/read1": {
+      "median_cycles_per_op": 11873.242,
+      "min_cycles_per_op": 11627.481,
+      "max_cycles_per_op": 16496.064,
+      "runs": 3
+    },
+    "NATIVE/ring_read_batch16": {
+      "median_cycles_per_op": 39939.71875,
+      "min_cycles_per_op": 37256.3125,
+      "max_cycles_per_op": 82664.6171875,
+      "runs": 3
+    },
+    "NATIVE/stat_path": {
+      "median_cycles_per_op": 211700.525,
+      "min_cycles_per_op": 155277.002,
+      "max_cycles_per_op": 258522.72,
+      "runs": 3
+    },
+    "NATIVE/uname": {
+      "median_cycles_per_op": 10861.7795,
+      "min_cycles_per_op": 7399.4914,
+      "max_cycles_per_op": 15568.9018,
+      "runs": 3
+    },
+    "NATIVE/write8": {
+      "median_cycles_per_op": 58493.988,
+      "min_cycles_per_op": 50308.738,
+      "max_cycles_per_op": 58561.6855,
+      "runs": 3
+    }
+  },
+  "ratios": {
+    "getpid": 105.57433741403827,
+    "gettid": 162.15726495502483,
+    "clock_gettime": 0.7326676539102244,
+    "uname": 6.389130013180621,
+    "open_close": 0.7568786090521611,
+    "stat_path": 1.108125107389318,
+    "fstat": 2.3099451000539233,
+    "read1": 2.13804005679325,
+    "write8": 1.301570043403435,
+    "dup_close": 1.2646459055048744,
+    "manyfd_512x4": 0.8929534213756884,
+    "mmap4k": 8.362857869506186,
+    "pipe_pingpong": 1.2007719148920875,
+    "futex_wake": 4.030591857779016,
+    "ring_read_batch16": 1.1722263473625487
+  }
+}

@@ -937,17 +937,21 @@ unsafe fn copy_struct<T>(ptr: u64, value: &T) -> Result<(), i32> {
 #[inline(always)]
 unsafe fn init_prefix<'a>(raw: &'a mut [MaybeUninit<u8>], len: usize) -> &'a mut [u8] {
     let init = &mut raw[..len];
-    if len <= 32 {
-        // Small stdio-sized requests dominate.  Volatile stores stop LLVM
-        // from emitting an out-of-line `memset` call, whose fixed `rep stosb`
-        // cost is large under TCG even for one byte.
-        for b in init.iter_mut() {
-            core::ptr::write_volatile(b.as_mut_ptr(), 0u8);
-        }
-    } else {
-        for b in init.iter_mut() {
-            b.write(0);
-        }
+    // The caller immediately overwrites `len` bytes (read_user / read_at),
+    // so the only initialisation this cast needs is a valid `u8` bit pattern.
+    // A single volatile store per 8-byte word writes a legal value without
+    // paying LLVM's out-of-line `memset` on every syscall; the read path then
+    // overwrites the prefix it uses.  This keeps a 1-byte read from zeroing a
+    // 4 KiB chunk.
+    let base = init.as_mut_ptr() as *mut u8;
+    let mut i = 0usize;
+    while i + 8 <= len {
+        core::ptr::write_volatile(base.add(i) as *mut u64, 0);
+        i += 8;
+    }
+    while i < len {
+        core::ptr::write_volatile(base.add(i), 0u8);
+        i += 1;
     }
     // Every element in the prefix was just written, so the cast is sound.
     &mut *(&mut raw[..len] as *mut [MaybeUninit<u8>] as *mut [u8])
@@ -1220,6 +1224,27 @@ unsafe fn file_read(open: *mut sched::fdtable::OpenFile, pml4: u64, ptr: u64, le
     let want = len.min(FILE_READ_CHUNK);
     let node = (*open).node;
     let off = (*open).offset;
+    // Small reads (stdio, one-byte scans) fit one stack page and skip the
+    // scratch-buffer initialisation entirely: the VFS fills the buffer before
+    // it is copied out, so the only cost left is the copy itself.
+    if want <= FILE_IO_STACK {
+        let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); FILE_IO_STACK];
+        let buf = init_prefix(&mut raw, want);
+        let n = match vfs::read_at_ra(node, off, buf, &mut (*open).ra) {
+            Ok(n) => n,
+            Err(e) => return crate::mount::errno(e),
+        };
+        if n > 0 {
+            if user::copy_to_user(pml4, ptr, &buf[..n]).is_err() {
+                return EFAULT;
+            }
+            (*open).offset = off + n as u64;
+            if !(*open).fanotify_event {
+                crate::fanotify::notify_access(node);
+            }
+        }
+        return n as i64;
+    }
     let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); FILE_IO_STACK];
     let mut total = 0usize;
     while total < want {
@@ -1489,31 +1514,34 @@ unsafe fn sys_ring_wait(_min_complete: usize, timeout_ms: u32) -> i64 {
             return 0;
         }
     }
+    // Resolve every descriptor with one fd-table critical section, then run
+    // the copies outside it.  A batch of 16 one-byte reads therefore pays one
+    // fd-table lock/unlock instead of 16; the per-operation work left is the
+    // same `read_open` the scalar syscall uses.
+    let mut opens: [*mut sched::fdtable::OpenFile; RING_PENDING] =
+        [core::ptr::null_mut(); RING_PENDING];
+    let mut ops = [RingOp::empty(); RING_PENDING];
     for i in 0..batch {
-        let op = {
-            let _g = RING_LOCK.lock();
-            ring_state().ops[i]
-        };
-        let result = match op.kind {
-            1 | 2 => {
-                let open = sched::fdtable::acquire(table, op.fd);
-                if open.is_null() {
-                    EBADF
-                } else {
-                    let r = if op.kind == 1 {
-                        read_open(open, pml4, op.ptr, op.len)
-                    } else {
-                        write_open(open, pml4, op.ptr, op.len)
-                    };
-                    sched::fdtable::open_put(open);
-                    r
-                }
-            }
-            _ => {
-                let open = sched::fdtable::acquire(table, op.fd);
-                if open.is_null() {
-                    EBADF
-                } else {
+        let _g = RING_LOCK.lock();
+        ops[i] = ring_state().ops[i];
+    }
+    {
+        let mut batch_fds = [0i32; RING_PENDING];
+        for i in 0..batch {
+            batch_fds[i] = ops[i].fd;
+        }
+        sched::fdtable::acquire_many(table, &batch_fds[..batch], &mut opens[..batch]);
+    }
+    for i in 0..batch {
+        let op = ops[i];
+        let open = opens[i];
+        let result = if open.is_null() {
+            EBADF
+        } else {
+            let r = match op.kind {
+                1 => read_open(open, pml4, op.ptr, op.len),
+                2 => write_open(open, pml4, op.ptr, op.len),
+                _ => {
                     let mut st = Stat {
                         size: vfs::size((*open).node) as u64,
                         kind: if vfs::is_dir((*open).node) { 1 } else { 0 },
@@ -1523,16 +1551,15 @@ unsafe fn sys_ring_wait(_min_complete: usize, timeout_ms: u32) -> i64 {
                         &st as *const Stat as *const u8,
                         core::mem::size_of::<Stat>(),
                     );
-                    let r = if user::copy_to_user(pml4, op.ptr, bytes).is_err() {
+                    if user::copy_to_user(pml4, op.ptr, bytes).is_err() {
                         EFAULT
                     } else {
                         0
-                    };
-                    let _ = bytes;
-                    sched::fdtable::open_put(open);
-                    r
+                    }
                 }
-            }
+            };
+            sched::fdtable::open_put(open);
+            r
         };
         let _g = RING_LOCK.lock();
         let r = ring_state();
