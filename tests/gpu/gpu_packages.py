@@ -56,6 +56,85 @@ def run(cmd, **kw):
     return r
 
 
+def gtk3_closure() -> dict[str, str]:
+    """{guest path under /disk: host path} for GTK3 + its DSO closure."""
+    import glob
+    import subprocess
+    libdir = "/usr/lib/x86_64-linux-gnu"
+    roots = []
+    for cand in (os.path.join(libdir, "libgtk-3.so.0"),
+                 os.path.join(libdir, "libgdk-3.so.0")):
+        hits = sorted(glob.glob(cand + "*"))
+        if hits:
+            roots.append(hits[0])
+    if not roots:
+        print("gpu-packages: no GTK3 on this host; skipping ferrum-gpu-gtk3")
+        return {}
+    seen: dict[str, str] = {}
+    todo = list(roots)
+    for _ in range(64):
+        if not todo:
+            break
+        env = dict(os.environ)
+        env["LD_LIBRARY_PATH"] = libdir + ":" + env.get("LD_LIBRARY_PATH", "")
+        batch = [p for p in todo if os.path.exists(p)]
+        todo = []
+        for p in batch:
+            r = subprocess.run(["ldd", p], capture_output=True, text=True, env=env)
+            for line in r.stdout.splitlines():
+                line = line.strip()
+                if "=>" not in line:
+                    continue
+                name, rest = line.split("=>", 1)
+                name = name.strip()
+                src = rest.strip().split(" (", 1)[0].strip()
+                if not src or "not found" in rest or name in seen:
+                    continue
+                # The GPU packages already own Mesa/GL/X11/drm/glibc; a
+                # duplicate path would make the installer reject this package.
+                if name in _gpu_runtime_sonames():
+                    continue
+                seen[name] = os.path.realpath(src)
+                todo.append(src)
+    files = {f"lib/{name}": src for name, src in seen.items()}
+    # The two roots themselves: `libgtk-3.so.0` is a symlink in the host tree,
+    # so the closure walk above only ever saw its realpath target
+    # (libgtk-3.so.0.2404.29), which is not the soname the client asks for.
+    for p in roots:
+        soname = os.path.basename(os.path.realpath(p))
+        # realpath(p) is the versioned file; install it under the soname too.
+        files.setdefault(f"lib/{corelib_soname(p)}", os.path.realpath(p))
+        if soname != corelib_soname(p):
+            files.setdefault(f"lib/{soname}", os.path.realpath(p))
+    # GIO modules + gdk-pixbuf loaders are loaded at runtime by path, and the
+    # GTK immodules cache names absolute paths; the client needs none of them
+    # for a plain GtkGLArea window, so this stays a library-only closure.
+    print(f"gpu-packages: ferrum-gpu-gtk3 closure {len(files)} libraries")
+    return files
+
+
+def corelib_soname(path: str) -> str:
+    """libgtk-3.so.0.2404.29 -> libgtk-3.so.0 (drop the patch/ABI digits)."""
+    base = os.path.basename(path)
+    parts = base.split(".so")
+    if len(parts) == 2 and parts[1].startswith("."):
+        nums = parts[1].split(".")
+        # keep the first version component only
+        return parts[0] + ".so" + ("." + nums[1] if len(nums) > 1 else "")
+    return base
+
+
+_gpu_runtime_names: set[str] | None = None
+
+
+def _gpu_runtime_sonames() -> set[str]:
+    global _gpu_runtime_names
+    if _gpu_runtime_names is None:
+        libdir = os.path.join(GPU_ROOT, "lib")
+        _gpu_runtime_names = set(os.listdir(libdir)) if os.path.isdir(libdir) else set()
+    return _gpu_runtime_names
+
+
 def sha256(path: str) -> str:
     import hashlib
     h = hashlib.sha256()
@@ -166,13 +245,17 @@ def main() -> int:
     # is its own package.  That is also honest: a radeonsi/nouveau/llvmpipe
     # user needs LLVM, while a virgl or zink user does not.
     runtime_prefixes = ["lib"]
+    # libvulkan* and share/vulkan belong to ferrum-gpu-vulkan; shipping them
+    # in the base runtime too makes the guest installer reject whichever
+    # package is installed second ("already owned by").
     runtime = select_tree(GPU_ROOT, prefixes=runtime_prefixes,
                           exclude_prefixes=["lib/dri", "lib/gbm",
-                                            "lib/libvulkan"])
+                                            "lib/libvulkan_dri", "lib/libvulkan_virtio"])
     # Keep LLVM out of the base runtime package.
     runtime_llvm = {k: v for k, v in runtime.items()
                     if k.startswith("lib/libLLVM.so.")}
-    runtime = {k: v for k, v in runtime.items() if k not in runtime_llvm}
+    runtime = {k: v for k, v in runtime.items()
+               if k not in runtime_llvm and not k.startswith("lib/libvulkan")}
     # The guest's dynamic loader for /disk Linux binaries.  Without it a
     # package-installed dynamic client cannot start at all (the kernel exec
     # path opens /disk/lib64/ld-linux-x86-64.so.2 and refuses a missing or
@@ -211,6 +294,10 @@ def main() -> int:
 
     # --- Vulkan ------------------------------------------------------------
     vulkan = select_tree(GPU_ROOT, prefixes=["lib/libvulkan", "share/vulkan"])
+    # The ICD libraries themselves (loader + RADV/NVK/lavapipe).
+    for name in sorted(os.listdir(os.path.join(GPU_ROOT, "lib"))):
+        if name.startswith("libvulkan"):
+            vulkan[f"lib/{name}"] = os.path.join(GPU_ROOT, "lib", name)
     # The Vulkan ICDs name /disk/lib/<lib>, so the loader DSO lives here.
     for extra in ("lib/libvulkan.so.1",):
         src = os.path.join(GPU_ROOT, extra)
@@ -219,6 +306,13 @@ def main() -> int:
     # tests/vulkan/vkcompute.c names /disk/vulkan/lvp_icd.json (the path the
     # existing Vulkan gate stages).  Ship the same manifest there so the
     # client works without a wrapper.
+    # vkcompute's SPIR-V modules live beside the ICD manifest in the existing
+    # Vulkan stage; ship them at the same guest paths.
+    vkroot = os.path.join(BUILD, "vulkan-root", "vulkan")
+    for name in ("compute_a.spv", "compute_b.spv"):
+        src = os.path.join(vkroot, name)
+        if os.path.exists(src):
+            vulkan[f"vulkan/{name}"] = src
     lvp = os.path.join(GPU_ROOT, "share/vulkan/icd.d/lvp_icd.x86_64.json")
     if os.path.exists(lvp):
         vulkan["vulkan/lvp_icd.json"] = lvp
@@ -255,6 +349,19 @@ def main() -> int:
             "ferrum-gpu-tools",
             "gpu report CLI and Mesa GL/GLES/GLX diagnostic clients",
             tools, ["ferrum-gpu-runtime"], root, "MIT",
+        )
+
+    # --- GTK3 toolkit GL client closure ------------------------------------
+    # gtk3_gl_probe needs GTK3, which the Mesa runtime does not ship.  Build a
+    # small package from the host's GTK3 closure so the toolkit GL step is a
+    # real GtkGLArea on this image, not a skip.  This is the same library set
+    # tests/desktop/gnome_stage.py stages; here it is a package.
+    gtk = gtk3_closure()
+    if gtk:
+        stage_package(
+            "ferrum-gpu-gtk3",
+            "GTK3 runtime closure for the GtkGLArea GPU client",
+            gtk, ["ferrum-gpu-runtime"], root, "LGPL-2.1-or-later",
         )
 
     # --- firmware ----------------------------------------------------------

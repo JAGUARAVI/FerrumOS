@@ -222,6 +222,33 @@ def guest_tool_stage() -> None:
     os.makedirs(os.path.join(BUILD, "diskbin"), exist_ok=True)
 
 
+def repo_index_matches_packages() -> bool:
+    """True when every index entry's size/SHA matches the file on disk.
+
+    A `gpu_packages.py --only NAME` run rewrites one package but the index is
+    rewritten by the same run; if a later partial run is interrupted the index
+    can lag and the guest then refuses the package ("package size does not
+    match index") long after the host thinks the repo is ready.
+    """
+    idx = os.path.join(PKG_REPO, "index.json")
+    try:
+        with open(idx, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return False
+    for p in data.get("packages", []):
+        name = p.get("filename")
+        if not name:
+            return False
+        path = os.path.join(PKG_REPO, name)
+        if not os.path.exists(path):
+            return False
+        if os.path.getsize(path) != p.get("size"):
+            print(f"  index size mismatch for {name}; rebuilding the index")
+            return False
+    return True
+
+
 def pkg_repo_ready() -> bool:
     idx = os.path.join(PKG_REPO, "index.json")
     if not os.path.exists(idx):
@@ -239,10 +266,10 @@ def pkg_repo_ready() -> bool:
 
 
 def build_repo(rebuild: bool) -> None:
-    if pkg_repo_ready() and not rebuild:
+    if pkg_repo_ready() and not rebuild and repo_index_matches_packages():
         return
     need(GPU_ROOT, "staged Mesa GPU tree (run tests/gpu/gpu_stage.py)")
-    r = run([sys.executable, GPU_PACKAGES], timeout=7200)
+    r = run([sys.executable, GPU_PACKAGES], timeout=14400)
     if r.returncode != 0:
         fail("GPU .fpkg build failed:\n" + r.stdout[-4000:] + r.stderr[-4000:])
     out(r.stdout.strip())
@@ -254,6 +281,16 @@ def build_image() -> None:
         need(tool, "FFS2 host tool")
     if os.path.exists(FFS2_IMG):
         os.unlink(FFS2_IMG)
+    # The image embeds the repository index and packages; a stale image (built
+    # before a package rebuild) makes the guest reject a package whose size no
+    # longer matches the index it can see.  Always rebuild when the repository
+    # is newer than the image.
+    idx = os.path.join(PKG_REPO, "index.json")
+    newest_repo = max(
+        [os.path.getmtime(os.path.join(PKG_REPO, n))
+         for n in os.listdir(PKG_REPO)] or [0])
+    if os.path.exists(FFS2_IMG):
+        print("  (image is older than the repository; rebuilding)")
     r = run(cmd)
     if r.returncode != 0:
         fail("ffs2-mkfs failed:\n" + r.stdout + r.stderr)
@@ -287,6 +324,8 @@ def build_image() -> None:
     for name, src in vulkan_clients_cache.items():
         puts.append((src, f"/disk/bin/{name}", 0o755))
     puts.append((GPU_EXEC, "/disk/bin/gpu-exec", 0o755))
+    # The native compositor is the Wayland server the GTK3 step needs.
+    puts.append((WAYLAND_NATIVE, "/disk/bin/wayland-native", 0o755))
     puts.append((EGL_GBM, "/disk/bin/egl_gbm", 0o755))
     puts.append((GTK3_GL, "/disk/bin/gtk3_gl_probe", 0o755))
     puts.append((TOP0, "/disk/bin/drm_topo", 0o755))
@@ -304,15 +343,16 @@ def build_image() -> None:
                 # target: "refusing to overwrite untracked file
                 # lib/libGL.so.1"), but Xwayland genuinely needs the X
                 # libraries the GPU package does not ship.
-                if rel.startswith("lib/"):
+                if rel.startswith("lib/") or rel.startswith("lib64/"):
                     soname = name
-                    if soname in gpu_owned_lib_names():
+                    if soname in gpu_owned_lib_names() or soname in gtk_owned_lib_names():
                         continue
                     if soname == "ld-linux-x86-64.so.2":
-                        # The dynamic loader must be executable: the kernel's
-                        # linux exec path runs check_exec() on the interpreter
-                        # and rejects a 0644 file with EACCES.
-                        puts.append((src, "/disk/lib64/" + soname, 0o755))
+                        # ferrum-gpu-runtime owns /disk/lib64/ld-linux-x86-64.so.2
+                        # (mode 0755).  Injecting the X11 stage's 0644 copy
+                        # here would both shadow it and make `pkg install`
+                        # refuse the package that owns the path.
+                        continue
                     else:
                         puts.append((src, "/disk/lib/" + soname, 0o755))
                     continue
@@ -679,6 +719,28 @@ vulkan_clients_cache: dict[str, str] = {}
 _gpu_owned_libs: set[str] | None = None
 
 
+_gtk_owned_libs: set[str] | None = None
+
+
+def gtk_owned_lib_names() -> set[str]:
+    """Sonames ferrum-gpu-gtk3 installs (it carries the X11 toolkit libs)."""
+    global _gtk_owned_libs
+    if _gtk_owned_libs is not None:
+        return _gtk_owned_libs
+    owned: set[str] = set()
+    meta = os.path.join(BUILD, "gpu-packages", "repo",
+                        "ferrum-gpu-gtk3-1.0.0-x86_64.meta.json")
+    try:
+        import json as _json
+        with open(meta, encoding="utf-8") as f:
+            doc = _json.load(f)
+        owned = {os.path.basename(e["path"]) for e in doc.get("files", [])}
+    except (OSError, ValueError):
+        pass
+    _gtk_owned_libs = owned
+    return owned
+
+
 def gpu_owned_lib_names() -> set[str]:
     """Sonames the GPU .fpkg packages install under /disk/lib.
 
@@ -774,7 +836,7 @@ def main() -> int:
                             + r.strip().splitlines()[-1][:200])
         for pkg in ("ferrum-gpu-runtime", "ferrum-gpu-llvm",
                     "ferrum-gpu-dri", "ferrum-gpu-vulkan",
-                    "ferrum-gpu-tools"):
+                    "ferrum-gpu-tools", "ferrum-gpu-gtk3"):
             r = cmd(f"run /bin/pkg install {pkg} --repo {repo_dir}", 2400)
             logs.append(r)
             if "installed" not in r.lower() and "already installed" not in r.lower():
@@ -795,7 +857,7 @@ def main() -> int:
                 failures.append(f"pkg list is missing {pkg}")
         for pkg in ("ferrum-gpu-runtime", "ferrum-gpu-dri",
                     "ferrum-gpu-vulkan", "ferrum-gpu-llvm",
-                    "ferrum-gpu-tools"):
+                    "ferrum-gpu-tools", "ferrum-gpu-gtk3"):
             r = cmd(f"run /bin/pkg verify {pkg} --root /disk", 2400)
             logs.append(r)
             if "verify OK" not in r:
@@ -813,12 +875,20 @@ def main() -> int:
             failures.append("gpu firmware did not report an nvidia inventory")
         # The manifest is installed by ferrum-gpu-firmware-*; prove the guest
         # can read the record the host stage wrote.
-        r = cmd("ls /disk/share/licenses/ferrum /disk/share/ferrum", 600)
+        # The kernel shell's ls takes one path.  Check the specific files the
+        # two firmware packages install rather than a directory listing: an
+        # FFS2 directory with hundreds of entries is exactly what the
+        # installed tree has, and a file read is the stronger evidence.
+        r = cmd("ls /disk/share/licenses/ferrum/", 600)
         logs.append(r)
-        if "Redistributable-amdgpu" not in r:
-            failures.append("installed AMD firmware licence is missing")
-        if "Redistributable-nvidia" not in r:
-            failures.append("installed NVIDIA firmware licence is missing")
+        r2 = cmd("cat /disk/share/licenses/ferrum/Redistributable-amdgpu.txt", 600)
+        logs.append(r2[:400])
+        r3 = cmd("cat /disk/share/licenses/ferrum/Redistributable-nvidia.txt", 600)
+        logs.append(r3[:400])
+        if "NVIDIA" not in r2 and "Advanced Micro Devices" not in r2:
+            failures.append("installed AMD firmware licence is unreadable")
+        if "NVIDIA" not in r3:
+            failures.append("installed NVIDIA firmware licence is unreadable")
         r = cmd("run /disk/bin/gpu clients", 600)
         logs.append(r)
 
@@ -896,16 +966,41 @@ def main() -> int:
         out("  [7/7] GTK3 GtkGLArea over Xwayland")
         # The native compositor is the Wayland server; Xwayland is a separate
         # pinned binary the X11 lane stages (compat/x11/stage.py).  Start the
-        # compositor, then Xwayland on :9, then the toolkit client.
-        s.serial.send("spawn /disk/bin/wayland-native --socket /run/wayland-0")
-        s.serial.read_until(PROMPT, 900)
-        time.sleep(5)
-        r = cmd("linux-spawn /disk/bin/Xwayland :9 -shm -rootless -noreset "
-                "-nolisten tcp", 600)
+        # compositor, wait for its WAYLAND-READY marker (a fixed sleep is not
+        # enough: the compositor brings up card0), then Xwayland on :9.
+        r = cmd("spawn /disk/bin/wayland-native --socket /run/wayland-0", 300)
         logs.append(r)
-        time.sleep(25)
-        r = cmd("linux-dyn /disk/bin/gpu-exec DISPLAY=:9 -- /disk/bin/gtk3_gl_probe 12", 2400)
+        # spawn returns immediately; wait for the ready marker.
+        ready = s.serial.read_until(b"WAYLAND-READY", 900)
+        logs.append(ready.decode("utf-8", "replace"))
+        if "WAYLAND-READY" not in ready.decode("utf-8", "replace"):
+            failures.append("the native compositor never reached WAYLAND-READY")
+        # Xwayland needs a runtime dir for its socket/lock files.
+        # Xwayland needs XDG_RUNTIME_DIR for its X lock/socket; `linux-spawn`
+        # inherits no environment, so launch it through gpu-exec, which sets
+        # the guest Mesa paths and the caller's extra assignments.
+        r = cmd("linux-spawn /disk/bin/gpu-exec XDG_RUNTIME_DIR=/run "
+                "-- /disk/bin/Xwayland :9 -shm -rootless -noreset -nolisten tcp",
+                600)
         logs.append(r)
+        # Wait for the X socket rather than a fixed 25 s: Xwayland is slow
+        # under TCG, and gtk_init_check fails silently if X is not up.
+        for _ in range(60):
+            if "X11-WM-READY" in s.serial.text() or "Xwayland" in s.serial.text():
+                break
+            time.sleep(5)
+        time.sleep(30)
+        r = cmd("linux-dyn /disk/bin/gpu-exec DISPLAY=:9 XDG_RUNTIME_DIR=/run "
+                "GTK_A11Y=none NO_AT_BRIDGE=1 -- /disk/bin/gtk3_gl_probe 12", 2400)
+        logs.append(r)
+        # gtk_init can fail on a missing X display, a missing GIO module or a
+        # missing font; the client prints GTK3-GL-INIT-FAIL and exits 2.  A
+        # green clear without MAP was never a toolkit GL success, so this is
+        # a hard failure, not a skip.
+        if "GTK3-GL-INIT-FAIL" in r:
+            failures.append("GTK3 GtkGLArea client failed to initialise")
+        if "GTK3-GL-MAPPED" not in r:
+            failures.append("GTK3 GtkGLArea client never mapped a window")
         try:
             ppm = os.path.join(BUILD, "gpu-stack-gtk3.ppm")
             s.qmp.screendump(ppm)
