@@ -847,16 +847,41 @@ def main() -> int:
             f"{[c.decode() for c in before_order]} -> "
             f"{[c.decode() for c in after_order]}")
 
-        # xdg-decoration: Hyprland's own log records the negotiation.  The
-        # client requests client-side decorations and Hyprland answers
-        # MODE_SERVER_SIDE; a window without that round trip still paints but
-        # is not a decorated desktop window.
-        deco = all_text(s)[session_start:]
-        if b"setMode: MODE_CLIENT_SIDE" not in deco:
-            fail("no xdg-decoration client-side request reached Hyprland "
-                 "(CSD was not negotiated):\n"
-                 + deco.decode(errors="replace")[-6000:])
-        out("  PASS xdg-decoration negotiation reached Hyprland")
+        # Decorations.  Hyprland owns the window frame here: the shipped
+        # config sets `border_size = 2` and `col.active_border = 8aa9ffee`,
+        # and the QMP frame must show that server-side border around the
+        # focused client.  GTK3's Wayland backend does not bind
+        # xdg-decoration at all (it draws its own header and lets the
+        # compositor frame it), so the assertion is the painted border, not
+        # a decoration-protocol log line.
+        deco_text = all_text(s)[session_start:]
+        if b"[XDGDecoration] Registered global" not in deco_text:
+            fail("Hyprland did not register xdg-decoration for the session")
+        shot_deco = os.path.join(work, "hypr-deco.ppm")
+        border = None
+        for _ in range(20):
+            s.qmp.screendump(shot_deco)
+            dw, dh, dpx = w.read_ppm(shot_deco)
+            hits = find_colour(dpx, dw, dh, (131, 161, 242), tol=8, step=1)
+            if len(hits) >= 200:
+                border = hits
+                break
+            time.sleep(0.7)
+        if border is None:
+            fail("QMP shows no 2 px server-side Hyprland window border "
+                 "(col.active_border) around the client")
+        # The border is two pixels on an edge: verify a run of at least
+        # `border_size = 2` on one scan line rather than a single stray pixel.
+        rows = {}
+        for (bx, by) in border:
+            rows.setdefault(by, []).append(bx)
+        run = max((max(v) - min(v) + 1 for v in rows.values()), default=0)
+        if run < 100:
+            fail(f"server-side border is not a contiguous frame (run={run})")
+        out(f"  PASS QMP server-side window border: {len(border)} samples, "
+            f"longest run {run} px")
+        if w.save_png(shot_deco, os.path.join(BUILD, "dm-hyprland-deco.png")):
+            out("  wrote build/dm-hyprland-deco.png")
 
         # Clean close through the compositor, not the client's own key.  The
         # GTK shell is the logout surface and must stay alive, so the close

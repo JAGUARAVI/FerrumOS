@@ -183,24 +183,36 @@ impl<'a> Iterator for Lines<'a> {
 
 fn json_objects(runtime: &str, request: &str, per: &str, keys: &[&str], out: &mut [u8]) -> Result<(), &'static str> {
     let n = ipc(runtime, request, out)?;
+    // Hyprland formats each JSON element as a multi-line object.  Collect a
+    // whole element (until its closing brace) and print one marker per
+    // element with every requested field, instead of one marker per line.
+    let mut fields: [Option<&[u8]>; 8] = [None; 8];
+    let mut any = false;
     for line in (Lines { buf: &out[..n], pos: 0 }) {
-        // The first line of each object carries its opening-brace key; a
-        // per-object summary is printed when any of the requested keys exist.
-        let mut any = false;
-        for k in keys {
-            if field(line, k).is_some() {
-                any = true;
+        let mut saw_key = false;
+        for (i, k) in keys.iter().enumerate().take(fields.len()) {
+            if let Some(v) = field(line, k) {
+                fields[i] = Some(v);
+                saw_key = true;
             }
         }
-        if !any && per != "monitor" {
-            continue;
+        if saw_key {
+            any = true;
         }
-        if any {
+        // The object's closing brace ends the element.  `j/activewindow`
+        // returns "{}" for no window, which is handled by `any` staying
+        // false.
+        let trimmed = line.trim_ascii_end();
+        let closes = trimmed.ends_with(b"},") || trimmed == b"}" ||
+            trimmed.ends_with(b"}");
+        if closes && any {
             emit(per);
-            for k in keys {
-                kv(k, field(line, k));
+            for (i, k) in keys.iter().enumerate().take(fields.len()) {
+                kv(k, fields[i]);
             }
             print_byte(b'\n');
+            any = false;
+            fields = [None; 8];
         }
     }
     Ok(())
@@ -247,20 +259,44 @@ fn run(runtime: &str, argv: *const *const u8, argc: usize, first: usize) -> i32 
         b"layers" => {
             match ipc(runtime, "j/layers", &mut buf) {
                 Ok(n) => {
-                    // layers JSON nests one array per layer level; print one
-                    // line per surface in file order.  `level` is the order
-                    // the surface appears in (0 = background ... 3 = overlay
-                    // for Hyprland's own ordering when all four are present).
+                    // layers JSON is one object per surface spread over
+                    // several lines:
+                    //   "address": ..., "x": N, "y": N, "w": N, "h": N,
+                    //   "namespace": "..."
+                    // so carry the geometry forward until the namespace line
+                    // and print exactly one HYPRPROBE-LAYER per surface.
+                    let mut x: Option<&[u8]> = None;
+                    let mut y: Option<&[u8]> = None;
+                    let mut w: Option<&[u8]> = None;
+                    let mut h: Option<&[u8]> = None;
                     let mut seen = 0usize;
                     for line in (Lines { buf: &buf[..n], pos: 0 }) {
-                        if field(line, "namespace").is_some() {
+                        if let Some(v) = field(line, "x") {
+                            x = Some(v);
+                        }
+                        if let Some(v) = field(line, "y") {
+                            y = Some(v);
+                        }
+                        if let Some(v) = field(line, "w") {
+                            w = Some(v);
+                        }
+                        if let Some(v) = field(line, "h") {
+                            h = Some(v);
+                        }
+                        if let Some(ns) = field(line, "namespace") {
                             emit("LAYER");
                             let level = [b'0' + (seen.min(9) as u8)];
                             kv("level", Some(&level));
-                            for k in ["namespace", "x", "y", "w", "h"] {
-                                kv(k, field(line, k));
-                            }
+                            kv("namespace", Some(ns));
+                            kv("x", x);
+                            kv("y", y);
+                            kv("w", w);
+                            kv("h", h);
                             print_byte(b'\n');
+                            x = None;
+                            y = None;
+                            w = None;
+                            h = None;
                             seen += 1;
                         }
                     }
