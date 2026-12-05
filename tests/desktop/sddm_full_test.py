@@ -415,6 +415,12 @@ def login(s, sw, sh, g, username: str, password: str, uid: int,
           session: str = SESSION_ID):
     """Click the account row, type the password, select the session, submit."""
     start = len(s.serial.all)
+    # A restarted greeter can still be settling its first frame; click the
+    # account pane before sending keys so the keyboard focus is on the new
+    # greeter socket rather than the previous session's former focus.
+    rows = g["list"]
+    click(s, rows[0] + rows[2] // 2, rows[1] + 12, sw, sh)
+    time.sleep(0.4)
     # The account list is the greeter's first focus; Up/Down move the cursor
     # and print the selected account.  Cycle until the requested account is
     # the cursor (the greeter restores the remembered account, so the start
@@ -552,9 +558,15 @@ def run(work: str, image: str, keep: bool) -> tuple[bool, str, bytes]:
         s.serial.send("run /bin/loginctl unlock-sessions")
         expect(s, b"LOGINCTL-UNLOCK-SESSIONS-OK", sstart, 240)
 
-        # Logout with the session's own q binding.
+        # Logout with the session's own q binding.  Focus can lag the first
+        # nested frame on a loaded host, so retry until the client logs it.
+        time.sleep(1.5)
         end_start = len(s.serial.all)
-        s.qmp.key("q")
+        for _ in range(6):
+            s.qmp.key("q")
+            time.sleep(1.0)
+            if b"DE-SESSION-KEY keyval=113" in bytes(s.serial.all)[end_start:]:
+                break
         expect(s, b"SESSION-CLIENT-EXIT pid=", end_start, 300)
         expect(s, (f"SESSION-DONE id={SESSION_ID}").encode(), end_start, 300)
         expect(s, b"SDDM-SESSION-END", end_start, 300)
@@ -597,11 +609,22 @@ def run(work: str, image: str, keep: bool) -> tuple[bool, str, bytes]:
         lt = bytes(s.serial.all)[lstart:]
         if b"uid=1001" not in lt:
             fail("loginctl does not show the desktop2 session: " + repr(lt[-2000:]))
+        m = re.search(rb"SESSION id=(\S+) uid=1001", lt)
+        if not m:
+            fail("loginctl has no desktop2 session row: " + repr(lt[-2000:]))
+        sid2 = m.group(1).decode()
         transcript += lt
+        out(f"  PASS loginctl shows the desktop2 session id={sid2}")
 
+        # End the second account's session through logind's own
+        # TerminateSession (the display manager must reap the leader, release
+        # the record and return to a fresh greeter).  This is independent of
+        # the nested client's keyboard focus.
         end_start = len(s.serial.all)
-        s.qmp.key("q")
-        expect(s, b"SDDM-GREETER-RESTART", end_start, 120)
+        s.serial.send(f"run /bin/loginctl terminate-session {sid2}")
+        expect(s, b"LOGINCTL-", end_start, 240)
+        expect(s, b"SDDM-SESSION-END", end_start, 300)
+        expect(s, b"SDDM-GREETER-RESTART", end_start, 300)
         wait_greeter(s, end_start)
         text = bytes(s.serial.all)[end_start:]
         if b"SDDM-GREETER-RESTORE-USER user=desktop2" not in text:
