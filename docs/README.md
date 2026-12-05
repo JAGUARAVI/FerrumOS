@@ -52,6 +52,7 @@ claim of Linux, Firefox, Wayland-desktop or GPU parity.
 | [MEMORY.md](MEMORY.md) | PMM, frame database, heap, demand paging, page cache, readahead/prefetch | `kernel/src/{pmm,frame,pageref,vmm,heap}.rs`, `tests/pmm/`, `tests/linux/` |
 | [SMP.md](SMP.md) | AP bring-up, per-CPU state, scheduler locking, IPIs/TLB shootdown, limits | `kernel/src/{smp,sched,apic}.rs`, `tests/smp/` |
 | [IRQ.md](IRQ.md) | PIC/APIC/IOAPIC, MSI/MSI-X, routing, polled fallbacks | `kernel/src/{irq,ioapic,msi,apic}.rs`, `tests/irq/` |
+| [PLATFORM.md](PLATFORM.md) | PCIe ECAM/extended config/SR-IOV, VT-d/AMD-Vi identity and translation domains, ACPI objects, VBE/GOP→KMS handoff | `kernel/src/{pcie,iommu,msix,acpi_platform,display}.rs`, `tests/platform/`, `make test-platform` |
 | [NETWORKING.md](NETWORKING.md) | e1000/virtio-net, IPv4/IPv6, TCP/UDP, DHCP/DNS/NTP, server sockets, netlink | `kernel/src/{net,e1000,virtio_net}.rs`, `tests/net/`, `tests/virtio/` |
 | [PACKAGING.md](PACKAGING.md) | `.fpkg` v1 audit, metadata-v2/index design, repository and FFS2 install model, base/optional split, alpha release assets | `tools/mkpkg.py`, `tools/mkpkgindex.py`, `tests/pkg/`, `make test-pkg-host`, `make test-pkg`, `make test-pkg-repo` |
 | [DRIVERS.md](DRIVERS.md) | block (ATA/AHCI/NVMe/virtio), USB (HID/hubs/3.x/storage), HDA audio, input | `kernel/src/{ata,ahci,nvme,virtio*,usb*,hda}.rs`, matching tests |
@@ -88,6 +89,7 @@ Run the matching gate for the area you change:
 |---|---|
 | Core boot, images, fonts | `make test`, `make test-selftest`, `make verify`, `make test-fonts`, `python3 tools/font2rs.py --check` |
 | Memory/SMP/IRQ | `make test-pmm`, `make test-pmm-ab`, `make test-smp`, `make test-irq` |
+| Platform (PCIe/IOMMU/ACPI/display) | `make test-platform` |
 | Filesystems | `make test-fs`, `make test-ffs2`, `make test-ffs2-rw`, `make test-ffs2-snap`, `make test-largefile`, `make test-4kn`, `tests/ffs2/run.sh` |
 | Networking | `make test-net`, `make test-net-e1000e`, `make test-virtio-net`, `make test-ipv6`, `make test-ipv4-frag`, `make test-net-sockets`, `make test-tcp-server`, `make test-tcp-m4` |
 | Linux ABI | `make test-linux`, `make test-threads`, `make test-aslr`, `make test-ptyjob`, `make test-dash-job`, `make test-evdev`, `make test-native-linux` |

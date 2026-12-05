@@ -220,6 +220,27 @@ const K_NODE_DISTANCE: u8 = 163;
 // Kernel identity and memory-policy attributes.
 const K_KERNEL_VERSION: u8 = 164;
 const K_KERNEL_HOSTNAME: u8 = 165;
+// Platform facts the real-hardware bring-up needs to read from userland:
+// firmware handoff, PCIe/ECAM, IOMMU state, and ACPI objects.  These are
+// generated from live kernel state, never placeholders.
+const K_PLATFORM_DIR: u8 = 26;
+const K_PLATFORM_IOMMU: u8 = 27;
+const K_PLATFORM_IOMMU_STATE: u8 = 28;
+const K_PLATFORM_IOMMU_UNITS: u8 = 29;
+const K_PLATFORM_IOMMU_DOMAINS: u8 = 30;
+const K_PLATFORM_PCIE_ECAM: u8 = 31;
+const K_PLATFORM_PCIE_DEVICES: u8 = 58;
+const K_PLATFORM_ACPI_SLEEP: u8 = 59;
+const K_PLATFORM_ACPI_OBJECTS: u8 = 60;
+const K_PLATFORM_DISPLAY: u8 = 61;
+const K_PLATFORM_DISPLAY_EDID: u8 = 62;
+const K_THERMAL_DIR: u8 = 63;
+const K_THERMAL_TEMP: u8 = 64;
+const K_THERMAL_TYPE: u8 = 65;
+const K_BATTERY_DIR: u8 = 66;
+const K_BATTERY_CAPACITY: u8 = 67;
+const K_BATTERY_STATUS: u8 = 68;
+const K_BATTERY_UEVENT: u8 = 69;
 const K_KERNEL_MM_DIR: u8 = 166;
 const K_THP_ENABLED: u8 = 167;
 const K_THP_DEFRAG: u8 = 168;
@@ -1451,7 +1472,50 @@ pub fn resolve(path: &str) -> Option<Entry> {
             return Some(dir_entry(K_CLASS_EMPTY, CLASS_EMPTY_POWER_SUPPLY))
         }
         "/sys/class/thermal" => {
-            return Some(dir_entry(K_CLASS_EMPTY, CLASS_EMPTY_THERMAL))
+            if crate::acpi_platform::thermal_count() == 0 {
+                return Some(dir_entry(K_CLASS_EMPTY, CLASS_EMPTY_THERMAL));
+            }
+            return Some(dir_entry(K_THERMAL_DIR, 0));
+        }
+        _ if path.starts_with("/sys/class/thermal/thermal_zone") => {
+            let rest = &path["/sys/class/thermal/thermal_zone".len()..];
+            let (idx_s, leaf) = match rest.split_once('/') {
+                Some((i, l)) => (i, Some(l)),
+                None => (rest, None),
+            };
+            let idx: u16 = idx_s.parse::<u16>().ok()?;
+            if idx as u32 >= crate::acpi_platform::thermal_count() {
+                return None;
+            }
+            return Some(match leaf {
+                None => dir_entry(K_THERMAL_DIR, idx),
+                Some("temp") => Entry::new(K_THERMAL_TEMP, idx),
+                Some("type") => Entry::new(K_THERMAL_TYPE, idx),
+                Some(_) => return None,
+            });
+        }
+        "/sys/class/power_supply" if crate::acpi_platform::battery_count() > 0 => {
+            return Some(dir_entry(K_BATTERY_DIR, 0))
+        }
+        _ if path.starts_with("/sys/class/power_supply/BAT") => {
+            let rest = path
+                .strip_prefix("/sys/class/power_supply/BAT")
+                .unwrap_or("");
+            let (idx_s, leaf) = match rest.split_once('/') {
+                Some((i, l)) => (i, Some(l)),
+                None => (rest, None),
+            };
+            let idx: u16 = idx_s.parse::<u16>().ok()?;
+            if idx as u32 >= crate::acpi_platform::battery_count() {
+                return None;
+            }
+            return Some(match leaf {
+                None => dir_entry(K_BATTERY_DIR, idx),
+                Some("capacity") => Entry::new(K_BATTERY_CAPACITY, idx),
+                Some("status") => Entry::new(K_BATTERY_STATUS, idx),
+                Some("uevent") => Entry::new(K_BATTERY_UEVENT, idx),
+                Some(_) => return None,
+            });
         }
         "/sys/class/leds" => return Some(dir_entry(K_CLASS_EMPTY, CLASS_EMPTY_LEDS)),
         "/sys/class/hwmon" => return Some(dir_entry(K_CLASS_EMPTY, CLASS_EMPTY_HWMON)),
@@ -1509,6 +1573,35 @@ pub fn resolve(path: &str) -> Option<Entry> {
         "/sys/power/state" => return Some(Entry::new(K_POWER_STATE, 0)),
         "/sys/power/disk" => return Some(Entry::new(K_POWER_DISK, 0)),
         "/sys/kernel" => return Some(dir_entry(K_KERNEL, 0)),
+        "/sys/kernel/platform" => return Some(dir_entry(K_PLATFORM_DIR, 0)),
+        "/sys/kernel/platform/iommu" => return Some(Entry::new(K_PLATFORM_IOMMU, 0)),
+        "/sys/kernel/platform/iommu/state" => {
+            return Some(Entry::new(K_PLATFORM_IOMMU_STATE, 0))
+        }
+        "/sys/kernel/platform/iommu/units" => {
+            return Some(Entry::new(K_PLATFORM_IOMMU_UNITS, 0))
+        }
+        "/sys/kernel/platform/iommu/domains" => {
+            return Some(Entry::new(K_PLATFORM_IOMMU_DOMAINS, 0))
+        }
+        "/sys/kernel/platform/pcie/ecam" => {
+            return Some(Entry::new(K_PLATFORM_PCIE_ECAM, 0))
+        }
+        "/sys/kernel/platform/pcie/devices" => {
+            return Some(Entry::new(K_PLATFORM_PCIE_DEVICES, 0))
+        }
+        "/sys/kernel/platform/acpi/sleep" => {
+            return Some(Entry::new(K_PLATFORM_ACPI_SLEEP, 0))
+        }
+        "/sys/kernel/platform/acpi/objects" => {
+            return Some(Entry::new(K_PLATFORM_ACPI_OBJECTS, 0))
+        }
+        "/sys/kernel/platform/display" => {
+            return Some(Entry::new(K_PLATFORM_DISPLAY, 0))
+        }
+        "/sys/kernel/platform/display/edid" => {
+            return Some(Entry::new(K_PLATFORM_DISPLAY_EDID, 0))
+        }
         "/sys/kernel/osrelease" => return Some(Entry::new(K_OSRELEASE, 0)),
         "/sys/kernel/version" => return Some(Entry::new(K_KERNEL_VERSION, 0)),
         "/sys/kernel/hostname" => return Some(Entry::new(K_KERNEL_HOSTNAME, 0)),
@@ -1804,6 +1897,10 @@ pub fn is_dir(e: Entry) -> bool {
             | K_PCI_DEVICES
             | K_PCI_DEV_DIR
             | K_PCI_DRIVERS
+            | K_PLATFORM_DIR
+            | K_PLATFORM_IOMMU
+            | K_THERMAL_DIR
+            | K_BATTERY_DIR
             | K_FS
             | K_FS_NAME
             | K_CGROUP2_ROOT
@@ -2851,6 +2948,13 @@ fn generate(e: Entry, out: &mut Sink) -> Result<(), i64> {
         | K_PCI_SUBSYS_VENDOR | K_PCI_SUBSYS_DEVICE | K_PCI_IRQ
         | K_PCI_UEVENT => emit_pci(e, out)?,
         K_POWER_STATE | K_POWER_DISK => emit_simple(e, out)?,
+        K_THERMAL_TEMP | K_THERMAL_TYPE | K_BATTERY_CAPACITY
+        | K_BATTERY_STATUS | K_BATTERY_UEVENT => emit_thermal_battery(e, out)?,
+        K_PLATFORM_IOMMU_STATE | K_PLATFORM_IOMMU_UNITS
+        | K_PLATFORM_IOMMU_DOMAINS | K_PLATFORM_PCIE_ECAM
+        | K_PLATFORM_PCIE_DEVICES | K_PLATFORM_ACPI_SLEEP
+        | K_PLATFORM_ACPI_OBJECTS | K_PLATFORM_DISPLAY
+        | K_PLATFORM_DISPLAY_EDID => emit_platform(e, out)?,
         K_NET_ADDRESS | K_NET_OPERSTATE | K_NET_IFINDEX | K_NET_TYPE | K_NET_MTU
         | K_NET_UEVENT | K_NET_CARRIER | K_NET_ADDR_LEN | K_NET_BROADCAST
         | K_NET_FLAGS | K_NET_CARRIER_CHANGES
@@ -3110,6 +3214,7 @@ pub fn getdents(e: Entry, start: u64, out: &mut [u8]) -> Result<(usize, u64), i6
         K_KERNEL => {
             emit!(b"hostname", ino_of(K_KERNEL_HOSTNAME, 0), 8u8);
             emit!(b"mm", ino_of(K_KERNEL_MM_DIR, 0), 4u8);
+            emit!(b"platform", ino_of(K_PLATFORM_DIR, 0), 4u8);
             emit!(b"osrelease", ino_of(K_OSRELEASE, 0), 8u8);
             emit!(b"version", ino_of(K_KERNEL_VERSION, 0), 8u8);
         }
@@ -3750,9 +3855,243 @@ pub fn getdents(e: Entry, start: u64, out: &mut [u8]) -> Result<(usize, u64), i6
             emit!(b"disk", ino_of(K_POWER_DISK, 0), 8u8);
             emit!(b"state", ino_of(K_POWER_STATE, 0), 8u8);
         }
+        K_PLATFORM_DIR => {
+            emit!(b"acpi", ino_of(K_PLATFORM_ACPI_SLEEP, 0), 4u8);
+            emit!(b"display", ino_of(K_PLATFORM_DISPLAY, 0), 4u8);
+            emit!(b"iommu", ino_of(K_PLATFORM_IOMMU, 0), 4u8);
+            emit!(b"pcie", ino_of(K_PLATFORM_PCIE_ECAM, 0), 4u8);
+        }
+        K_THERMAL_DIR => {
+            if e.arg == 0 {
+                for i in 0..crate::acpi_platform::thermal_count() {
+                    let mut b = [0u8; 16];
+                    let n = format_into(&mut b, format_args!("thermal_zone{}", i));
+                    emit!(&b[..n], ino_of(K_THERMAL_DIR, i as u16), 4u8);
+                }
+            } else {
+                emit!(b"temp", ino_of(K_THERMAL_TEMP, e.arg), 8u8);
+                emit!(b"type", ino_of(K_THERMAL_TYPE, e.arg), 8u8);
+            }
+        }
+        K_BATTERY_DIR => {
+            if e.arg == 0 {
+                for i in 0..crate::acpi_platform::battery_count() {
+                    let mut b = [0u8; 16];
+                    let n = format_into(&mut b, format_args!("BAT{}", i));
+                    emit!(&b[..n], ino_of(K_BATTERY_DIR, i as u16), 4u8);
+                }
+            } else {
+                emit!(b"capacity", ino_of(K_BATTERY_CAPACITY, e.arg), 8u8);
+                emit!(b"status", ino_of(K_BATTERY_STATUS, e.arg), 8u8);
+                emit!(b"uevent", ino_of(K_BATTERY_UEVENT, e.arg), 8u8);
+            }
+        }
+        K_PLATFORM_IOMMU => {
+            emit!(b"state", ino_of(K_PLATFORM_IOMMU_STATE, 0), 8u8);
+            emit!(b"units", ino_of(K_PLATFORM_IOMMU_UNITS, 0), 8u8);
+            emit!(b"domains", ino_of(K_PLATFORM_IOMMU_DOMAINS, 0), 8u8);
+        }
         _ => {}
     }
     Ok((used, idx))
+}
+
+/// `/sys/class/thermal` and `/sys/class/power_supply` values from the ACPI
+/// objects the kernel actually parsed.  `temp` is millidegrees Celsius, the
+/// Linux ABI unit; `capacity` is a 0..=100 integer, `status` one of the
+/// kernel's known states.
+fn emit_thermal_battery(e: Entry, out: &mut Sink) -> Result<(), i64> {
+    match e.kind {
+        K_THERMAL_TEMP => {
+            let Some(t) = crate::acpi_platform::thermal_at(e.arg as usize) else {
+                return Err(ENOENT);
+            };
+            if t.kind != crate::acpi_platform::ThermalKind::Fixed {
+                // A method-only _TMP cannot be sampled without an EC; report
+                // no data rather than a fabricated temperature.
+                return Err(EINVAL);
+            }
+            out.line(format_args!("{}\n", t.celsius() * 1000));
+            Ok(())
+        }
+        K_THERMAL_TYPE => {
+            let Some(t) = crate::acpi_platform::thermal_at(e.arg as usize) else {
+                return Err(ENOENT);
+            };
+            let _ = t;
+            out.line(format_args!("acpi\n"));
+            Ok(())
+        }
+        K_BATTERY_CAPACITY => {
+            let Some(b) = crate::acpi_platform::battery_at(e.arg as usize) else {
+                return Err(ENOENT);
+            };
+            out.line(format_args!("{}\n", b.capacity_percent()));
+            Ok(())
+        }
+        K_BATTERY_STATUS => {
+            let Some(b) = crate::acpi_platform::battery_at(e.arg as usize) else {
+                return Err(ENOENT);
+            };
+            let s = if !b.present {
+                "Not present"
+            } else if b.charging {
+                "Charging"
+            } else if b.discharging {
+                "Discharging"
+            } else if b.critical {
+                "Critical"
+            } else {
+                "Full"
+            };
+            out.line(format_args!("{}\n", s));
+            Ok(())
+        }
+        K_BATTERY_UEVENT => {
+            let Some(b) = crate::acpi_platform::battery_at(e.arg as usize) else {
+                return Err(ENOENT);
+            };
+            out.line(format_args!(
+                "POWER_SUPPLY_NAME=BAT{}\nPOWER_SUPPLY_STATUS={}\nPOWER_SUPPLY_CAPACITY={}\nPOWER_SUPPLY_VOLTAGE_MIN_DESIGN={}\n",
+                e.arg,
+                if b.present { "Full" } else { "Not present" },
+                b.capacity_percent(),
+                b.design_voltage_mv * 1000
+            ));
+            Ok(())
+        }
+        _ => Err(EINVAL),
+    }
+}
+
+/// Live platform attribute values.  Each one reads the same state the boot
+/// report prints, so a Linux task sees exactly what the kernel reported.
+fn emit_platform(e: Entry, out: &mut Sink) -> Result<(), i64> {
+    match e.kind {
+        K_PLATFORM_IOMMU_STATE => {
+            out.line(format_args!("{}\n", crate::iommu::state_str()));
+            Ok(())
+        }
+        K_PLATFORM_IOMMU_UNITS => {
+            out.line(format_args!("{}\n", crate::iommu::unit_count()));
+            for i in 0..crate::iommu::unit_count() as usize {
+                if let Some(u) = crate::iommu::unit_at(i) {
+                    out.line(format_args!(
+                        "unit{} kind={} base=0x{:x} cap=0x{:x} ecap=0x{:x}\n",
+                        i,
+                        if u.kind == crate::iommu::Kind::Vtd { "vtd" } else { "amdvi" },
+                        u.base,
+                        u.cap,
+                        u.ecap
+                    ));
+                }
+            }
+            Ok(())
+        }
+        K_PLATFORM_IOMMU_DOMAINS => {
+            out.line(format_args!("{}\n", crate::iommu::domain_count()));
+            for i in 0..crate::iommu::MAX_DOMAINS {
+                if let Some(d) = crate::iommu::domain_at(i) {
+                    out.line(format_args!(
+                        "domain{} did={} identity={} mapped={}\n",
+                        i, d.did, d.identity as u8, d.mapped
+                    ));
+                }
+            }
+            Ok(())
+        }
+        K_PLATFORM_PCIE_ECAM => {
+            out.line(format_args!(
+                "windows={} bytes={} mcfg=0x{:x} ready={}\n",
+                crate::pcie::ecam_windows(),
+                crate::pcie::ecam_bytes(),
+                crate::pcie::mcfg_phys(),
+                crate::pcie::ecam_ready() as u8
+            ));
+            for i in 0..crate::pcie::ecam_windows() as usize {
+                if let Some(w) = crate::pcie::ecam_at(i) {
+                    out.line(format_args!(
+                        "ecam{} segment={} buses={:02x}-{:02x} base=0x{:x}\n",
+                        i, w.segment, w.bus_start, w.bus_end, w.base
+                    ));
+                }
+            }
+            Ok(())
+        }
+        K_PLATFORM_PCIE_DEVICES => {
+            // Use the boot-time cache: the 128-entry array is too large for
+            // a task stack (it would push the Linux read path over the
+            // 48 KiB task-stack budget).
+            let n = crate::pcie::cached_count() as usize;
+            out.line(format_args!("{}\n", n));
+            for i in 0..n {
+                let Some(d) = crate::pcie::cached_at(i) else { break };
+                let d = &d;
+                out.line(format_args!(
+                    "{:04x}:{:04x}@{:02x}:{:02x}.{} pcie={} type={}\n",
+                    d.vendor,
+                    d.device,
+                    d.addr.0,
+                    d.addr.1,
+                    d.addr.2,
+                    d.pcie.present as u8,
+                    d.pcie.type_name()
+                ));
+            }
+            Ok(())
+        }
+        K_PLATFORM_ACPI_SLEEP => {
+            let s = crate::acpi_platform::sleep_states();
+            out.line(format_args!(
+                "s1={} s3={} s4={} s3_typ={} s4_typ={}\n",
+                s.s1 as u8, s.s3 as u8, s.s4 as u8, s.s3_typ, s.s4_typ
+            ));
+            Ok(())
+        }
+        K_PLATFORM_ACPI_OBJECTS => {
+            out.line(format_args!(
+                "prt={} thermal={} batteries={} hotplug={} power_resources={}\n",
+                crate::acpi_platform::prt_count(),
+                crate::acpi_platform::thermal_count(),
+                crate::acpi_platform::battery_count(),
+                crate::acpi_platform::hotplug_count(),
+                crate::acpi_platform::power_resource_count()
+            ));
+            Ok(())
+        }
+        K_PLATFORM_DISPLAY => {
+            let h = crate::display::handoff_summary();
+            out.line(format_args!(
+                "provenance={} addr=0x{:x} {}x{}x{} pitch={} console_same={} kms_first_frame={}\n",
+                h.provenance,
+                h.addr,
+                h.width,
+                h.height,
+                h.bpp,
+                h.pitch,
+                h.console_same as u8,
+                h.kms_first_frame as u8
+            ));
+            Ok(())
+        }
+        K_PLATFORM_DISPLAY_EDID => {
+            let e = crate::display::edid_summary();
+            out.line(format_args!(
+                "present={} source={} bytes={} mfg=0x{:04x} product=0x{:04x} serial={} pclk_khz={} {}x{}\n",
+                e.present as u8,
+                e.source,
+                e.bytes,
+                e.mfg,
+                e.product,
+                e.serial,
+                e.pclk_10khz as u64 * 10,
+                e.hactive,
+                e.vactive
+            ));
+            Ok(())
+        }
+        _ => Err(EINVAL),
+    }
 }
 
 pub fn read_limit() -> usize {

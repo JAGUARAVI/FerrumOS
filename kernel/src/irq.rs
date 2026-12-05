@@ -237,6 +237,12 @@ pub fn disable_irq(irq: u8) {
     crate::ioapic::apply_irq(irq);
 }
 
+/// Rescan an MSI-X/MSI table after QEMU has rewritten it (the `edu` storm
+/// test writes the table through a mapped BAR).
+pub fn rescan_msix() {
+    // No cached table exists in `irq`; the caller re-reads through `msi`.
+}
+
 pub fn msi_vectors() -> u32 {
     let mut n = 0;
     for v in MSI_VECTOR_BASE..=MSI_VECTOR_END {

@@ -70,6 +70,12 @@ mod ntfs;
 mod nvme;
 mod ahci;
 mod pci;
+mod pcie;
+mod iommu;
+mod msix;
+mod platform_cmd;
+mod acpi_platform;
+mod display;
 mod perf;
 mod pic;
 mod pit;
@@ -347,6 +353,14 @@ pub extern "C" fn kernel_main(bi: &BootInfo) -> ! {
     }
 
     unsafe { acpi::init(bi.rsdp) };
+    // Platform layer: MCFG/ECAM before any driver enumerates, then DMAR/IVRS
+    // and the ACPI platform objects.  All are optional; a machine without
+    // the tables keeps CF8 config, untranslated DMA and no invented thermal
+    // or battery devices, and the boot report says so explicitly.
+    unsafe { pcie::init() };
+    unsafe { iommu::init() };
+    unsafe { acpi_platform::init() };
+    display::init(bi);
     let (slpa, slpb) = acpi::slp_types();
     kprintln!(
         "  acpi: {} logical CPUs detected, S5 poweroff {}/{}",
@@ -382,6 +396,23 @@ pub extern "C" fn kernel_main(bi: &BootInfo) -> ! {
     net::init();
     nvme::init();
     ahci::init();
+    // Drivers exist by now; attach an identity domain to every PCI function
+    // the platform enumerated so a live IOMMU never blocks a driver that
+    // predates it.  Devices claimed by an explicit translation domain are
+    // attached by their owner instead.
+    unsafe { iommu::attach_all_known() };
+    iommu::finish();
+    // Report once, after identity domains exist: each line is grep-able and
+    // the BEGIN/END markers bound the block for the harness.
+    iommu::report();
+    acpi_platform::report();
+    // The console owns the firmware framebuffer already (`console_same`);
+    // record that the first KMS frame will be that live surface, not a black
+    // modeset.
+    if bi.fb_present != 0 {
+        display::note_kms_first_frame();
+    }
+    display::report();
     // The block layer enumerates the legacy IDE positions, the AHCI ports and
     // NVMe namespace 1, then auto-mounts the FFS2 data partition at `/disk`
     // and the FAT32 ESP at `/esp`.  `diskfs::init` is the compatibility entry

@@ -43,7 +43,8 @@ MARKERS = (
     b"PROCSYS-MEMINFO-OK", b"PROCSYS-PROCSTAT-OK",
     b"PROCSYS-MISC-OK", b"PROCSYS-BLOCK-OK", b"PROCSYS-BLOCKQUEUE-OK",
     b"PROCSYS-SYSCPU-OK", b"PROCSYS-SYSPCI-OK",
-    b"PROCSYS-SYSFS-OK", b"PROCSYS-TASKEXTRA-OK",
+    b"PROCSYS-SYSFS-OK", b"PROCSYS-PLATFORM-OK",
+    b"PROCSYS-TASKEXTRA-OK",
     b"PROCSYS-IRQ-OK", b"PROCSYS-SYSCTL-OK", b"PROCSYS-SYSCTL-WRITE-OK",
     b"PROCSYS-SYSEXTRA-OK", b"PROCSYS-TASKFILES-OK",
     b"PROCSYS-SCHEDSTAT-OK", b"PROCSYS-CPUSET-OK",
@@ -59,12 +60,13 @@ MARKERS = (
 class Qemu:
     """Minimal serial harness for both firmware modes."""
 
-    def __init__(self, image: str, uefi: bool, extra_drives=()):
+    def __init__(self, image: str, uefi: bool, extra_drives=(), acpitable=None):
         self.dir = tempfile.mkdtemp(prefix="ferrum-procsys-")
         self.sock = os.path.join(self.dir, "serial.sock")
         self.image = image
         self.uefi = uefi
         self.extra_drives = list(extra_drives)
+        self.acpitable = acpitable
         self.proc = None
         self.ser = None
         self.buf = b""
@@ -81,6 +83,8 @@ class Qemu:
             "-no-reboot",
             "-serial", f"unix:{self.sock},server=on,wait=on",
         ]
+        if self.acpitable:
+            cmd += ["-acpitable", f"file={self.acpitable}"]
         if self.uefi:
             ovmf_code = "/usr/share/edk2/x64/OVMF_CODE.4m.fd"
             ovmf_vars = "/usr/share/edk2/x64/OVMF_VARS.4m.fd"
@@ -158,7 +162,7 @@ def make_disk(fs: str, out: str, uefi: bool) -> None:
 
 
 def run_mode(mode: str, probes: dict[str, str], transcript: list[bytes],
-             failures: list[str]) -> None:
+             failures: list[str], acpitable: str | None = None) -> None:
     work = tempfile.mkdtemp(prefix=f"ferrum-procsys-{mode}-",
                             dir=os.environ.get("TEST_TMPDIR") or None)
     try:
@@ -171,7 +175,7 @@ def run_mode(mode: str, probes: dict[str, str], transcript: list[bytes],
         disk = os.path.join(work, "disk.img")
         make_disk(fs, disk, mode == "uefi")
 
-        q = Qemu(disk, uefi=(mode == "uefi"))
+        q = Qemu(disk, uefi=(mode == "uefi"), acpitable=acpitable)
         try:
             q.start()
             boot = q.read_until(rb"ferrum:/# ", 2400)
@@ -191,6 +195,12 @@ def run_mode(mode: str, probes: dict[str, str], transcript: list[bytes],
                 ("linux /disk/bin/enosys-probe", b"ENOSYS-OK",
                  (b"ENOSYS-FAIL", b"ENOSYS-FAILED"), ()),
             )
+            if acpitable:
+                commands = tuple(
+                    (c, o, b, tuple(req) + (b"PROCSYS-THERMAL-OK",
+                                            b"PROCSYS-BATTERY-OK")
+                     if c.endswith("procsysgate") else req)
+                    for (c, o, b, req) in commands)
             for cmd, ok, bad, required in commands:
                 q.send(cmd)
                 out = q.read_until(rb"ferrum:/# ", 1200)
@@ -228,6 +238,9 @@ def run_mode(mode: str, probes: dict[str, str], transcript: list[bytes],
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--mode", choices=("bios", "uefi", "both"), default="both")
+    ap.add_argument("--acpitable", default=None,
+                    help="inject an ACPI table (e.g. the platform thermal/"
+                         "battery SSDT) so the thermal/battery attributes exist")
     args = ap.parse_args()
     for path in (BIOS, FS_BASE, KERNEL, STAGE1, STAGE2):
         if not os.path.exists(path):
@@ -263,7 +276,7 @@ def main() -> int:
         modes = ("bios", "uefi") if args.mode == "both" else (args.mode,)
         # The image build is shared; run each firmware mode on its own copy.
         for mode in modes:
-            run_mode(mode, probes, transcript, failures)
+            run_mode(mode, probes, transcript, failures, args.acpitable)
     finally:
         shutil.rmtree(work, ignore_errors=True)
 

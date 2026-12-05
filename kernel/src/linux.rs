@@ -2631,7 +2631,7 @@ pub unsafe fn build_low_pml4() -> Option<u64> {
         // those supervisor mappings must exist in every Linux address space.
         // The leaf PTEs are supervisor-only; U/S at the upper levels alone does
         // not make the MMIO reachable from ring 3.
-        for i in 384..=394usize {
+        for i in 384..=395usize {
             p4.entries[i] = kp4.entries[i];
         }
         // The per-CPU secret-memory scratch window is shared by every address
