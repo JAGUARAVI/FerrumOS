@@ -768,6 +768,13 @@ test-farm:
 # Networking end-to-end: boots with an emulated e1000 on QEMU user networking,
 # starts a host HTTP server, and checks net/ping/http/resolve over the serial
 # console. TCG is fine; this target never needs KVM.
+# Focused regression for the Linux-ABI grouped FFS2 commit (SYS_FS_TXN) and
+# the /proc/ffs2stat surface.  Boots one BIOS guest, runs the probe (24 files,
+# verifies every byte), a batch left open at exit, and a follow-up batch.
+test-fs-txn: $(BIOS_IMG) ffs2-tools hostfs
+	@echo "== Linux-ABI grouped FFS2 commit + /proc/ffs2stat (BIOS, TCG)"
+	@set -eu; QEMU_SLOTS=1 python3 tests/linux/fs_txn_test.py
+
 test-linux: $(BIOS_IMG) ffs2-tools
 	@echo "== Linux x86_64 ABI test (static ET_EXEC + static glibc)"
 	@set -eu; python3 tests/linux/syscall_matrix.py --check

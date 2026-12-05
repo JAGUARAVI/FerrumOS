@@ -5323,25 +5323,52 @@ unsafe fn sys_ping(req_ptr: u64, resp_ptr: u64) -> i64 {
 /// `op` 0 starts a batch on the writable FerrumFS2 mount and returns 0; `op`
 /// 1 publishes it durably and returns 0.  A caller that sees an error keeps
 /// its old unbatched behavior (for a root on memfs there is no batch to
-/// start).  The transaction is owned by the calling task: an exit or kill
-/// publishes whatever was written so the mount never stays permanently in
-/// group-commit mode.
+/// start).  The transaction is owned by the calling process leader: an exit
+/// or kill publishes whatever was written so the mount never stays
+/// permanently in group-commit mode.
+///
+/// Available to both ABIs.  Only the thread-group leader may own a batch (a
+/// sibling thread cannot start one), and the same task must finish it; a
+/// Linux program that starts a batch and then exits is released by
+/// `task_exit`, exactly like a native one.  This is what lets a Linux-ABI
+/// workload (a package install, a profile write burst) group many file
+/// mutations into one FFS2 generation instead of one commit per `write`.
 unsafe fn sys_fs_txn(op: u64) -> i64 {
+    // Native ABI failure encoding is the table's own small negative code
+    // (`EINVAL` is -1 here, not -22).  Linux ABI failure encoding is the
+    // Linux negative errno (-22), which libc's `syscall()` turns into -1 +
+    // `errno`.  Returning the native value to a Linux task left `errno` at 0
+    // and made a failed begin look like a successful non-zero result.
     let cur = sched::current();
-    if cur.is_null() || (*cur).abi != 0 || (*cur).thread != 0 {
-        return EINVAL;
+    let abi = if cur.is_null() { 0 } else { (*cur).abi };
+    const LINUX_EINVAL: i64 = -22;
+    let err = |_code: i64| -> i64 {
+        if abi == 0 {
+            EINVAL
+        } else {
+            LINUX_EINVAL
+        }
+    };
+    if cur.is_null() || (*cur).thread != 0 {
+        return err(EINVAL);
+    }
+    // A Linux-ABI caller must own the batch it ends.  The mount layer already
+    // checks the owner pid, so use the group leader's scheduler id for both
+    // ABIs (`Task.id` is the pid for a leader).
+    if (*cur).abi != 0 && (*cur).tgid != (*cur).id {
+        return err(EINVAL);
     }
     let pid = (*cur).id;
     match op {
         0 => match crate::mount::ffs2_batch_begin(pid) {
             Ok(()) => 0,
-            Err(_) => EINVAL,
+            Err(_) => err(EINVAL),
         },
         1 => match crate::mount::ffs2_batch_end(pid) {
             Ok(()) => 0,
-            Err(_) => EINVAL,
+            Err(_) => err(EINVAL),
         },
-        _ => EINVAL,
+        _ => err(EINVAL),
     }
 }
 

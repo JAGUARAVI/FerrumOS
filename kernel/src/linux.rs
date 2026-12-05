@@ -35870,6 +35870,33 @@ fn sys_sync_file_range(r: &LinuxRegs) -> i64 {
 /// counters are not exported by the current page cache and stay zero; the
 /// cache field itself is live.  memfd residency is not exposed either, so a
 /// memfd reports zero cached pages.
+/// FerrumOS extension (Linux nr 400): grouped-commit FFS2 transaction.
+///
+/// `a0` is 0 (begin) or 1 (publish).  Returns 0 or a negative errno.  The
+/// operation is the native `SYS_FS_TXN`; the caller must be the process
+/// leader, and a process that exits with a batch open has it published by
+/// the scheduler.  This is the Linux-ABI half of the multi-ABI fix: without
+/// it, every file mutation from a Linux workload paid a separate durable
+/// FFS2 generation.
+unsafe fn sys_linux_fs_txn(r: &LinuxRegs) -> i64 {
+    let einval = EINVAL as i64;
+    let cur = sched::current();
+    if cur.is_null() || (*cur).thread != 0 {
+        return einval;
+    }
+    match r.rdi {
+        0 => match crate::mount::ffs2_batch_begin((*cur).id) {
+            Ok(()) => 0,
+            Err(_) => einval,
+        },
+        1 => match crate::mount::ffs2_batch_end((*cur).id) {
+            Ok(()) => 0,
+            Err(_) => einval,
+        },
+        _ => einval,
+    }
+}
+
 fn sys_cachestat(r: &LinuxRegs) -> i64 {
     let fd = r.rdi as i32;
     let range_ptr = r.rsi;
@@ -37013,6 +37040,14 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         327 => sys_preadv2(regs),
         328 => sys_pwritev2(regs),
         333 => sys_io_pgetevents(regs),
+        // FerrumOS extension: grouped-commit filesystem transaction.  The
+        // Linux table has no such call; 400 is in the unassigned 337..=423
+        // gap and never changes meaning.  This is the same operation as the
+        // native `SYS_FS_TXN` (110): op 0 begins, op 1 publishes.  A real
+        // Linux workload uses it through the fs_txn wrapper in its own
+        // program (glibc has no wrapper), which is what
+        // tests/linux/fs_txn_probe.c does.
+        400 => unsafe { sys_linux_fs_txn(regs) },
         451 => sys_cachestat(regs),
         7 => sys_poll(regs),
         8 => sys_lseek(regs),

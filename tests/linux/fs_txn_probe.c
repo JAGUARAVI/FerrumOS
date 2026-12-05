@@ -150,6 +150,28 @@ int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "--stat") == 0) {
         return print_stat();
     }
+    /* `--exit-open`: begin a batch, write one file and exit without
+     * publishing it.  The kernel must publish the batch at process exit and
+     * leave the mount usable; the parent then runs the normal probe. */
+    if (argc > 1 && strcmp(argv[1], "--exit-open") == 0) {
+        if (mkdir(DIR, 0755) != 0 && errno != EEXIST) {
+            printf("TXN-SKIP mkdir %s: %s\n", DIR, strerror(errno));
+            return 77;
+        }
+        if (fs_txn(FS_TXN_BEGIN) != 0) {
+            printf("TXN-FAIL open begin: errno=%d (%s)\n", errno,
+                   strerror(errno));
+            return 1;
+        }
+        if (write_file(DIR "/open.bin", 0x55, err, sizeof err) != 0) {
+            printf("TXN-FAIL open write: %s\n", err);
+            return 1;
+        }
+        printf("TXN-EXIT-OPEN files=1\n");
+        /* exit(), not _exit(): stdout must be flushed before the process
+         * disappears, or the marker never reaches the console. */
+        exit(0);
+    }
 
     /* The data partition must be the writable FerrumFS2 mount. */
     if (stat("/disk", &st) != 0) {
