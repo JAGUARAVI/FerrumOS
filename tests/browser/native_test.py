@@ -115,7 +115,10 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--image", default=os.path.join(BUILD, "ferrum-bios.img"))
     ap.add_argument("--qemu", default="qemu-system-x86_64")
-    ap.add_argument("--timeout", type=float, default=240.0)
+    ap.add_argument("--timeout", type=float,
+                    default=float(os.environ.get("FERRUM_BOOT_TIMEOUT", "240")),
+                    help="boot/in-guest window; raise it on a contended TCG "
+                         "host via FERRUM_BOOT_TIMEOUT")
     ap.add_argument("--browser-elf", default="",
                     help="optional current browser ELF to inject as /disk/bin/browser")
     ap.add_argument("--keep", action="store_true")
