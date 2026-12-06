@@ -200,11 +200,14 @@ def build_images(pkgs: list[str] | None = None) -> list[str]:
     # 64 KiB; a raw FFS2 volume is then the fastest carrier the kernel has.
     # Size the repository volume from the packages themselves.  The set grew
     # past 1 GiB when the static archives and the Python/Node/native payloads
-    # were added; a fixed 1024 MiB volume silently ran out of space and the
-    # next hostfs put failed with a bare exit 1.
-    repo_bytes = sum(os.path.getsize(os.path.join(REPO, n)) for n in pkgs)
-    repo_mb = (repo_bytes + (1 << 20) - 1) // (1 << 20) + 64
-    mkraw(REPO_IMG, max(1024, repo_mb))
+    # were added, and a short image made `hostfs --put-list` fail part-way
+    # through the batch with a bare exit 1.  FFS2 metadata, directory entries
+    # and COW headroom need a margin on top of the payload bytes (the measured
+    # 21-package closure is ~1.2 GiB), so keep 256 MiB of headroom and never
+    # go below the historical 1 GiB floor.
+    payload = sum(os.path.getsize(os.path.join(REPO, n)) for n in pkgs)
+    repo_mb = max(1024, (payload >> 20) + 256)
+    mkraw(REPO_IMG, repo_mb)
     batch = []
     batch_bytes = 0
     batches = []
