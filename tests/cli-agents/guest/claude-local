@@ -7,7 +7,13 @@ export PATH=/disk/cli/bin:/disk/bin
 export SHELL=/disk/bin/dash
 export TERM=${TERM:-xterm-256color}
 export LD_LIBRARY_PATH=/disk/cli/node/lib:/disk/lib:/disk/lib64:/disk/usr/lib/x86_64-linux-gnu
-export ANTHROPIC_BASE_URL=https://10.0.2.2:18443
+# The gate records the HTTPS port it bound (parallel lanes may override it).
+PORT=18443
+if [ -r /disk/cli/test/https_port ]; then
+    read -r PORT < /disk/cli/test/https_port || true
+fi
+[ -n "$PORT" ] || PORT=18443
+export ANTHROPIC_BASE_URL=https://10.0.2.2:$PORT
 export ANTHROPIC_API_KEY=cli-agents-invalid-test-key
 export NODE_EXTRA_CA_CERTS=/disk/cli/test/ca-bundle.pem
 export NODE_ICU_DATA=/disk/usr/share/node-22/icudata

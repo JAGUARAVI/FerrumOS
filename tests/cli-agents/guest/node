@@ -11,6 +11,20 @@ export OPENSSL_CONF=/dev/null
 export NODE_EXTRA_CA_CERTS=/disk/cli/test/ca-bundle.pem
 export NODE_ICU_DATA=/disk/usr/share/node-22/icudata
 export UV_THREADPOOL_SIZE=1
+# The gate records the ports it bound and the per-request budget it sized for
+# this host; `read` is a dash builtin because the initrd's /bin/cat is native.
+if [ -r /disk/cli/test/http_port ]; then
+    read -r CLI_HTTP_PORT < /disk/cli/test/http_port || true
+fi
+[ -n "$CLI_HTTP_PORT" ] || CLI_HTTP_PORT=18080
+export CLI_HTTP_PORT
+if [ -r /disk/cli/test/https_port ]; then
+    read -r CLI_HTTPS_PORT < /disk/cli/test/https_port || true
+fi
+[ -n "$CLI_HTTPS_PORT" ] || CLI_HTTPS_PORT=18443
+export CLI_HTTPS_PORT
+[ -n "$CLI_PROBE_TIMEOUT_MS" ] || CLI_PROBE_TIMEOUT_MS=120000
+export CLI_PROBE_TIMEOUT_MS
 # QEMU user-net does not answer AAAA reliably and this guest has no global
 # IPv6 route; glibc AF_UNSPEC getaddrinfo then returns EAI_AGAIN even when the
 # A query succeeded.  Suppress AAAA for this test runtime (initrd resolv.conf
