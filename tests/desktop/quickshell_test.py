@@ -450,6 +450,13 @@ def main() -> int:
             out(f"== disposable image in {work}")
             disk = prepare_ffs2(work, args.stage)
 
+        # QEMU's session directory (screendumps, OVMF vars) lives beside the
+        # gate's own work dir.  On a shared build host /tmp is frequently
+        # cleaned by another lane mid-run, which deletes a live screendump
+        # target and turns a green pixel check into a spurious QMP error.
+        os.environ.setdefault(
+            "FERRUM_QEMU_TMP_PREFIX",
+            os.path.join(work, "qemu-") if work else "ferrum-wayland-")
         s = w.Session(disk, virtio=False, keep=args.keep, gpu="2d")
         s.start()
         wait_prompt(s)
