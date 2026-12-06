@@ -772,6 +772,11 @@ def main() -> int:
         print(f"plasma-pkg: reusing {len(outs)} packages (manifest match)")
         return 0
 
+    # Write the stamp before emitting any package: the readiness check in the
+    # gate compares package mtimes to it, and a stamp written after the build
+    # would always look newer.
+    with open(stamp, "w", encoding="utf-8") as f:
+        f.write(digest + "\n")
     nlic = 0
     for name, pkg_files in plan:
         deps = ["ferrum-session", "ferrum-de-runtime-1",
@@ -822,8 +827,6 @@ def main() -> int:
          "--base", "ferrum-0.1.1",
          "--generated", "2026-11-28T00:00:00Z",
          "--strict", "--require-canonical", "--compact"])
-    with open(stamp, "w", encoding="utf-8") as f:
-        f.write(digest + "\n")
     return 0
 
 
