@@ -331,7 +331,9 @@ pub extern "C" fn user_main(_argc: usize, _argv: *const *const u8) -> i32 {
     };
     all &= marker("BUSYBOX-PROFILE-PROMPT", bb_ok);
 
-    // passwd: old check + Argon2id update through the setuid image.
+    // passwd: old check + policy + Argon2id update through the setuid image.
+    // The new token must satisfy /etc/pam.d/passwd (minlen=8 difok=1), so a
+    // short reuse is refused and a compliant token is written.
     from = tlen();
     send_bytes(master, b"passwd\n");
     let p1 = wait_contains(master, from, b"Current password: ", 30000);
@@ -340,16 +342,28 @@ pub extern "C" fn user_main(_argc: usize, _argv: *const *const u8) -> i32 {
     send_bytes(master, b"ferrum2\n");
     let p3 = wait_contains(master, from, b"Retype new password: ", 30000);
     send_bytes(master, b"ferrum2\n");
+    let weak = p1 && p2 && p3
+        && wait_contains(master, from, b"Password quality check failed", 180000);
+    all &= marker("PASSWD-QUALITY", weak);
+    // Retry with a compliant token (the refused attempt left the old one).
+    from = tlen();
+    send_bytes(master, b"passwd\n");
+    let q1 = wait_contains(master, from, b"Current password: ", 30000);
+    send_bytes(master, b"ferrum\n");
+    let q2 = wait_contains(master, from, b"New password: ", 30000);
+    send_bytes(master, b"Ferrum-Pass-77\n");
+    let q3 = wait_contains(master, from, b"Retype new password: ", 30000);
+    send_bytes(master, b"Ferrum-Pass-77\n");
     all &= marker(
         "PASSWD",
-        p1 && p2 && p3 && wait_contains(master, from, b"password updated", 180000),
+        q1 && q2 && q3 && wait_contains(master, from, b"password updated", 180000),
     );
 
     // su uses the new ferrum password to authenticate root (setuid exec).
     from = tlen();
     send_bytes(master, b"su root\n");
     let s1 = wait_contains(master, from, b"Password: ", 30000);
-    send_bytes(master, b"ferrum\n");
+    send_bytes(master, b"Ferrum-Pass-77\n");
     let s2 = wait_contains(master, from, b"ferrum:root@ferrum:", 120000);
     from = tlen();
     send_bytes(master, b"id\n");

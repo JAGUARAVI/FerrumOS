@@ -250,7 +250,22 @@ unsafe extern "C" fn conv(
         let (src, len) = if m.msg_style == PAM_PROMPT_ECHO_ON {
             (d.user, d.user_len)
         } else if m.msg_style == PAM_PROMPT_ECHO_OFF {
-            let is_new = d.changing && d.off_count > 0;
+            // In a password change the prompt text says which token is
+            // wanted: `Current password:` is the old one, `New password:` and
+            // `Retype new password:` are the new one.  Root has no current
+            // token, so the first prompt it sees is already a new one.
+            let is_new = if !d.changing {
+                false
+            } else {
+                let says_current = text
+                    .windows(7)
+                    .any(|w| w.eq_ignore_ascii_case(b"current"));
+                if says_current {
+                    false
+                } else {
+                    true
+                }
+            };
             if is_new {
                 (d.new, d.new_len)
             } else {
@@ -335,6 +350,14 @@ fn main_inner() -> i32 {
         out_line(b"END");
         return 1;
     }
+    // Fixed layout: `op service hex-user hex-old hex-new tty`, where `-`
+    // means "no token in this field".  Fixed arity is what keeps an empty
+    // old password from shifting the new password into the tty slot.
+    if nt < 6 {
+        out_line(b"FAIL 3 bad request");
+        out_line(b"END");
+        return 1;
+    }
     let op = toks[0];
     let mut service = [0u8; 64];
     cstr(&mut service, if toks[1].is_empty() { b"login" } else { toks[1] });
@@ -348,16 +371,16 @@ fn main_inner() -> i32 {
     let mut new = [0u8; 256];
     let mut pn = 0usize;
     let mut nn = 0usize;
-    if op == b"AUTHHEX" || op == b"CHPASS" {
-        let Some(k) = toks.get(3).and_then(|t| hex_decode(t, &mut pass)) else {
+    if toks[3] != b"-" {
+        let Some(k) = hex_decode(toks[3], &mut pass) else {
             out_line(b"FAIL 3 bad password");
             out_line(b"END");
             return 1;
         };
         pn = k;
     }
-    if op == b"CHPASS" {
-        let Some(k) = toks.get(4).and_then(|t| hex_decode(t, &mut new)) else {
+    if toks[4] != b"-" {
+        let Some(k) = hex_decode(toks[4], &mut new) else {
             out_line(b"FAIL 3 bad new password");
             out_line(b"END");
             return 1;
@@ -366,6 +389,11 @@ fn main_inner() -> i32 {
     }
     if un == 0 || pn > 128 || nn > 128 {
         out_line(b"FAIL 3 bad credential length");
+        out_line(b"END");
+        return 1;
+    }
+    if op != b"AUTHHEX" && op != b"ACCT" && op != b"CHPASS" {
+        out_line(b"FAIL 3 unknown operation");
         out_line(b"END");
         return 1;
     }
@@ -407,7 +435,7 @@ fn main_inner() -> i32 {
         return 1;
     }
     unsafe {
-        let tty = toks.get(5).copied().unwrap_or(b"console");
+        let tty: &[u8] = if toks[5].is_empty() { b"console" } else { toks[5] };
         let mut tb = [0u8; 64];
         let tn = cstr(&mut tb, tty);
         let _ = pam_set_item(pamh, PAM_TTY, tb.as_ptr() as *const c_void);

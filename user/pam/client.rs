@@ -92,38 +92,38 @@ pub fn run_pam(
         return r;
     }
     // Build the request line before spawn so a malformed argument cannot leave
-    // a child blocked on a pipe with no data.
+    // a child blocked on a pipe with no data.  The field layout is fixed
+    // (`op service hex-user hex-old hex-new tty`) and an absent token is the
+    // literal `-`, so an empty password cannot shift the remaining fields.
     let mut req = [0u8; 1024];
     let mut n = 0usize;
-    for &c in op {
-        req[n] = c;
-        n += 1;
-    }
-    for &c in b" " {
-        req[n] = c;
-        n += 1;
-    }
+    let mut put = |req: &mut [u8; 1024], n: &mut usize, s: &[u8]| {
+        let k = s.len().min(req.len() - *n);
+        req[*n..*n + k].copy_from_slice(&s[..k]);
+        *n += k;
+    };
+    put(&mut req, &mut n, op);
+    put(&mut req, &mut n, b" ");
     let sv = service.len().min(63);
-    req[n..n + sv].copy_from_slice(&service[..sv]);
-    n += sv;
-    req[n] = b' ';
-    n += 1;
+    put(&mut req, &mut n, &service[..sv]);
+    put(&mut req, &mut n, b" ");
     n += hex_encode(user, &mut req[n..]);
-    req[n] = b' ';
-    n += 1;
-    n += hex_encode(old, &mut req[n..]);
-    if !new.is_empty() {
-        req[n] = b' ';
-        n += 1;
+    put(&mut req, &mut n, b" ");
+    if old.is_empty() {
+        put(&mut req, &mut n, b"-");
+    } else {
+        n += hex_encode(old, &mut req[n..]);
+    }
+    put(&mut req, &mut n, b" ");
+    if new.is_empty() {
+        put(&mut req, &mut n, b"-");
+    } else {
         n += hex_encode(new, &mut req[n..]);
     }
-    req[n] = b' ';
-    n += 1;
+    put(&mut req, &mut n, b" ");
     let tv = tty.len().min(31);
-    req[n..n + tv].copy_from_slice(&tty[..tv]);
-    n += tv;
-    req[n] = b'\n';
-    n += 1;
+    put(&mut req, &mut n, &tty[..tv]);
+    put(&mut req, &mut n, b"\n");
 
     let pid = spawn_ex(PAM_AUTH, &[b"pam-auth".as_ref()], &[], inp[0] as isize, outp[1] as isize, 2);
     let _ = close(inp[0] as usize);

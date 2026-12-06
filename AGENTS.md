@@ -89,7 +89,9 @@ The user's explicit steering for this repository:
   `make test-browser-img`, `make test-auth` (host auth primitives +
   credprobe/shadowprobe/login/su/passwd/prompts on BIOS and UEFI),
   `make test-pam` (native libpam.so.0 + twenty-one module DSOs + a real
-  dynamically linked C client, including a shadow password change),
+  dynamically linked C client, including a shadow password change; the shipped
+  `login`/`su`/`passwd` reach the same `/etc/pam.d` policy through
+  `/bin/pam-auth`),
   `make test-pam-session`
   (the same client against a GNOME-shaped stack plus the real DM and logind on
   BIOS and UEFI), `make test-pam-maturity`

@@ -141,8 +141,12 @@ Implemented and covered by `make test-auth` plus the existing Linux probes:
 - `/disk/etc` is the writable auth seed: `shadow` 0600 root:root with Argon2id
   v19 (m=31 MiB, t=3, p=1 under TCG), `/etc/pam.d`-shaped data, `passwd`,
   `group` and `hostname`.  `login`, `su` and `passwd` (native, static,
-  freestanding) use it.  `/etc` itself is still the read-only initrd; this
-  image does not mount `/disk/etc` over it.
+  freestanding) use it.  Since this milestone they run their authentication,
+  account and password policy through `/bin/pam-auth`, a dynamic native PAM
+  client that reads `/etc/pam.d/{login,su,passwd}`, while keeping their own
+  credential transition; the built-in shadow verifier remains only as the
+  fallback for an image without the PAM stack.  `/etc` itself is still the
+  read-only initrd; this image does not mount `/disk/etc` over it.
 - The authenticated user and configured `/etc/hostname` drive the native
   `\u@\h` prompt; an inherited `USER`/`HOSTNAME` cannot spoof it, and an
   explicit `PS1` still wins.  `/etc/profile` sets a POSIX `\u@\h:\w\$`
@@ -219,7 +223,11 @@ Implemented and covered by `make test-auth` plus the existing Linux probes:
   A real dynamically linked C client (`/bin/pamtest`)
   exercises the API, including a password change, failed-auth lockout,
   expired accounts, root-on-TTY policy, session registration visible through
-  `loginctl`, and motd/mail/umask/keyring-marker effects.
+  `loginctl`, and motd/mail/umask/keyring-marker effects.  The shipped
+  `login`, `su` and `passwd` binaries reach the same `/etc/pam.d` policy
+  through the small `/bin/pam-auth` worker (fixed-arity line protocol,
+  `-` for an absent token), so faillock, securetty, nologin, pwquality and
+  password history are not test-only behaviour.
   `make test-pam-session` runs that client and the real DM on BIOS and UEFI;
   `make test-pam-maturity` covers the module-policy surfaces above.
   There is no `dlopen`: the module set is fixed and loaded by the native

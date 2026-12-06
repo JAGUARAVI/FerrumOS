@@ -47,6 +47,7 @@ REQUIRED = [
     ("CREDPROBE-OK", "credential/authority probe passed"),
     ("SHADOWPROBE-OK", "shadow/Argon2id guest probe passed"),
     ("AUTHPTY-OK PASSWORD-PROMPT", "login printed Password:"),
+    ("AUTHPTY-OK PASSWD-QUALITY", "passwd refused a short token via pam_pwquality"),
     ("AUTHPTY-OK LOGIN-SHELL", "login exec'd the ferrum shell prompt"),
     ("AUTHPTY-OK NATIVE-IDENTITY", "USER/HOSTNAME did not spoof the prompt"),
     ("AUTHPTY-OK PS1-OVERRIDE", "an explicit PS1 still wins"),

@@ -393,11 +393,13 @@ def c_client_phase(s, tag: str, transcript: bytearray) -> None:
     # `passwd` prompts on the console, so drive the two prompts explicitly:
     # as root it asks only for the new token twice.
     start = len(s.serial.all)
-    s.send("run /bin/passwd ferrum")
-    expect(s, b"New password:", start, 120)
-    s.send("abc")
-    expect(s, b"Retype new password:", start, 120)
-    s.send("abc")
+    s.send("run /disk/bin/passwd ferrum")
+    expect(s, b"New password:", start, 600)
+    # The console is in no-echo mode here; a burst can outrun the UART FIFO,
+    # so pace the token and then send the newline separately.
+    s.send("abc", pace=0.05)
+    expect(s, b"Retype new password:", start, 600)
+    s.send("abc", pace=0.05)
     expect(s, b"ferrum:/# ", start, 600)
     out = all_text(s)[start:]
     transcript += out
