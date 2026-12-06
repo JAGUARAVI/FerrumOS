@@ -1,0 +1,171 @@
+FerrumOS BIOS loader
+  e820: 000a
+  kernel: loaded
+  vbe: linear framebuffer @ 0xfd000000
+  entering long mode
+
+FerrumOS kernel 0.1 (monolithic Rust)
+handoff @ 0x6000  loader=BIOS  fb=1024x768x32 @ 0xfd000000  rsdp=0x0
+  e820 base=0x0000000000 len=0x000009fc00 type=1
+  e820 base=0x000009fc00 len=0x0000000400 type=2
+  e820 base=0x00000f0000 len=0x0000010000 type=2
+  e820 base=0x0000100000 len=0x007fede000 type=1
+  e820 base=0x007ffde000 len=0x0000022000 type=2
+  e820 base=0x00b0000000 len=0x0010000000 type=2
+  e820 base=0x00fed1c000 len=0x0000004000 type=2
+  e820 base=0x00fffc0000 len=0x0000040000 type=2
+  e820 base=0x0100000000 len=0x0080000000 type=1
+  e820 base=0xfd00000000 len=0x0300000000 type=2
+  physical memory: 4095 MiB usable in 10 entries
+  cpu: AuthenticAMD QEMU TCG CPU version 2.5+
+  features: nx=true smep=true smap=true apic=true invtsc=false pcid=false invpcid=false xsave=true avx=true pku=true
+  paging: low identity map 0..8 GiB, pml4=0x1e3d000
+  modules: 16 MiB arena at 0x0006000000 (text RX, data RW+NX)
+secretmem: 8 MiB pool at 0x7000000, removed from the direct map
+frame: dense DB 1572864 frames x 16 B = 24576 KiB @ 0x7c000000 (no hash cap, no global lock)
+frame: selftest ok
+  paging: identity map up to 64 GiB (1 GiB pages above 8 GiB), bitmap 192 KiB @ 0x5000000
+  pmm: 4095 MiB usable, 3968 MiB free (0 MiB above 8 GiB), cap 65536 MiB
+FerrumOS 0.1  monolithic x86_64 Rust kernel
+  boot: BIOS   display: linear framebuffer   cpu: QEMU TCG CPU version 2.5+
+  memory: 4095 MiB usable, 3968 MiB free (0 MiB >8 GiB), 80576 KiB reserved, cap 65536 MiB
+  paging: 64 GiB identity map (1 GiB pages above 8 GiB), NX=true SMEP=true
+  heap: bitmap pages + slab caches, stress=true (1607 allocs, 0 KiB live)
+  timer: 1000 Hz PIT, TSC 15.256 GHz
+  usb: no xHCI controller
+pagecache: capacity 49152 pages = 196608 KiB (RAM 4095 MiB / 8, slots 65536)
+  vfs: initrd mounted, 169 nodes, /tmp writable
+  initrd: 12815360 bytes from 4435572 embedded (LZ4, crc32c 0xdd04c438)
+  acpi: 1 logical CPUs detected, S5 poweroff 0/0
+smp: 1 CPUs, BSP id 0, LAPIC 0xfee00000
+smp:   madt cpu0 apic id 0 enabled
+smp:   madt ioapic0 id 0 addr 0xfec00000 gsi base 0
+smp:   madt iso0 bus 0 irq 0 -> gsi 2 flags 0x0000 (active-high,edge)
+smp:   madt iso1 bus 0 irq 5 -> gsi 5 flags 0x000d (active-high,level)
+smp:   madt iso2 bus 0 irq 9 -> gsi 9 flags 0x000d (active-high,level)
+smp:   madt iso3 bus 0 irq 10 -> gsi 10 flags 0x000d (active-high,level)
+smp:   madt iso4 bus 0 irq 11 -> gsi 11 flags 0x000d (active-high,level)
+irq: IOAPIC0 id 0 at 0xfec00000 ver 0x170020, 24 entries masked
+irq: IOAPIC0 irq1 -> gsi1 vec 0x21 active-high edge (PIC masked)
+irq: IOAPIC0 irq4 -> gsi4 vec 0x24 active-high edge (PIC masked)
+irq: IOAPIC0 irq12 -> gsi12 vec 0x2c active-high edge (PIC masked)
+  irq: legacy IOAPIC routing on, PIT on PIC/ExtINT (3 IOAPIC route(s), MSI vectors 0x60-0x7f)
+  net: no usable PCI NIC (no supported PCI NIC) - external networking disabled, loopback 127.0.0.1/8 available
+  nvme: no NVMe controller found - NVMe storage disabled
+  ahci: 8086:2922 at PCI 00:1f.2 ABAR=0xfebf1000 version 1.0 ports=6 PI=0x3f slots=32 64-bit DMA
+  ahci: port 0: QEMU HARDDISK serial=QM00001 524288 sectors x 512 B (256 MiB), LBA48
+  ahci: port 1: QEMU HARDDISK serial=QM00003 4329472 sectors x 512 B (2114 MiB), LBA48
+  ahci: port 2: QEMU HARDDISK serial=QM00005 4198400 sectors x 512 B (2050 MiB), LBA48
+  disk: FerrumFS2 mounted at /disk (2048 MiB, 423386 blocks free)
+  esp: FAT32 mounted read-only at /esp (62 MiB, 51 MiB free)
+  vfs: persistent FFS2 attached at /disk
+  scheduler: O(1) global bitmap queues, 1 CPU(s) online, preemptive, PCID=off, lazy FPU=on
+boot complete in 13307 ms
+
+
+Welcome to the FerrumOS shell.
+Try help, run /bin/hello, bench, or selftest.
+
+ferrum:/# mount
+MOUNT            SOURCE               TYPE       MODE REFS   FREE/TOTAL
+/                -                    memfs      rw   0      -
+/dev             devtmpfs             devtmpfs   rw   0      -
+/disk            ahci1:1              ferrumfs2  rw   0      1653M/2048M
+/esp             ahci0:1              fat32      ro   0      51M/62M
+4 mount(s), 3 block device(s), 3 volume(s)
+ferrum:/# run /bin/mkdir -p /disk
+run: pid 2 started
+run: pid 2 exited (0)
+ferrum:/# mount ffs2 ahci1:1 /disk
+mount: /disk already has a filesystem
+ferrum:/# run /bin/mkdir -p /mnt
+run: pid 2 started
+run: pid 2 exited (0)
+ferrum:/# mount ffs2 ahci2:1 /mnt ro
+mount: ahci2:1 on /mnt (ferrumfs2, ro)
+ferrum:/# run /disk/bin/pkg list
+run: pid 2 started
+ferrum-toolchain-base-01 1.0.0 files=101 deps=0
+ferrum-toolchain-sysroot-01 1.0.0 files=400 deps=1
+ferrum-toolchain-sysroot-02 1.0.0 files=400 deps=1
+ferrum-toolchain-sysroot-03 1.0.0 files=400 deps=1
+ferrum-toolchain-sysroot-04 1.0.0 files=400 deps=1
+ferrum-toolchain-sysroot-05 1.0.0 files=400 deps=1
+ferrum-toolchain-sysroot-06 1.0.0 files=325 deps=1
+ferrum-toolchain-gcc-01 1.0.0 files=189 deps=1
+ferrum-toolchain-clang-01 1.0.0 files=12 deps=1
+ferrum-toolchain-clangrt-01 1.0.0 files=161 deps=1
+ferrum-toolchain-python-02 1.0.0 files=400 deps=1
+ferrum-toolchain-python-03 1.0.0 files=58 deps=1
+ferrum-toolchain-node-01 1.0.0 files=69 deps=1
+run: pid 2 exited (0)
+ferrum:/# run /bin/mkdir -p /usr/share/nodejs
+run: pid 2 started
+run: pid 2 exited (0)
+ferrum:/# run /bin/cp -r /disk/tc/node/share/nodejs/cjs-module-lexer /usr/share/nodejs/cjs-module-lexer
+run: pid 2 started
+run: pid 2 exited (0)
+ferrum:/# run /bin/cp -r /disk/tc/node/share/nodejs/undici /usr/share/nodejs/undici
+run: pid 2 started
+run: pid 2 exited (0)
+ferrum:/# run /bin/cp -r /disk/tc/node/share/nodejs/acorn /usr/share/nodejs/acorn
+run: pid 2 started
+run: pid 2 exited (0)
+ferrum:/# run /bin/cp -r /disk/tc/node/share/nodejs/acorn-walk /usr/share/nodejs/acorn-walk
+run: pid 2 started
+run: pid 2 exited (0)
+ferrum:/# run /bin/ls /usr/share/nodejs/acorn/dist/acorn.js
+run: pid 2 started
+/usr/share/nodejs/acorn/dist/acorn.js
+run: pid 2 exited (0)
+ferrum:/# run /bin/mkdir -p /disk/tc/out
+run: pid 2 started
+run: pid 2 exited (0)
+ferrum:/# linux /disk/bin/dash /disk/tc/wrap/gcc -std=c11 -O2 -pthread -static -no-pie -Wl,-Ttext-segment=0x400000 -o /disk/tc/out/staticc-gcc /disk/tc/src/staticc.c -lm
+linux: build_stack enter argc=12 envc=1 argv0_len=14
+linux: build_stack exit sp=0x7ffff91bec10
+linux: pid 2 started (/disk/bin/dash)
+linux: build_stack enter argc=14 envc=2 argv0_len=47
+linux: build_stack exit sp=0x7fffcc2afb80
+linux: build_stack enter argc=22 envc=5 argv0_len=55
+linux: build_stack exit sp=0x7fffe43db950
+linux: build_stack enter argc=5 envc=5 argv0_len=24
+linux: build_stack exit sp=0x7fffeace7ae0
+linux: build_stack enter argc=27 envc=7 argv0_len=60
+linux: build_stack exit sp=0x7fffe1b7e590
+linux: build_stack enter argc=26 envc=7 argv0_len=28
+linux: build_stack exit sp=0x7fffd72bd5f0
+ffs2: slow commit gen=198 seq=197 +meta=8 -freed=8 free=423386 ms=326 n=1
+ffs2: slow commit gen=205 seq=204 +meta=11 -freed=12 free=423379 ms=289 n=2
+ffs2: slow commit gen=221 seq=220 +meta=11 -freed=11 free=423363 ms=283 n=3
+linux: pid 2 exited (0)
+ferrum:/# linux /disk/tc/out/staticc-gcc
+linux: build_stack enter argc=1 envc=0 argv0_len=24
+linux: build_stack exit sp=0x7fffc11c9d30
+linux: pid 2 started (/disk/tc/out/staticc-gcc)
+STATICC threads=1000 joined=2000 sorted=139 buf=static-7-1.41 sqrt=12.0 OK
+linux: pid 2 exited (0)
+ferrum:/# linux /disk/bin/dash /disk/tc/wrap/g++ -std=c++17 -O2 -pthread -static -no-pie -Wl,-Ttext-segment=0x400000 -o /disk/tc/out/staticprobe-gcc /disk/tc/src/staticprobe.cpp
+linux: build_stack enter argc=11 envc=1 argv0_len=14
+linux: build_stack exit sp=0x7ffff6d9ec10
+linux: pid 3 started (/disk/bin/dash)
+linux: build_stack enter argc=19 envc=2 argv0_len=40
+linux: build_stack exit sp=0x7fffeef05ac0
+linux: build_stack enter argc=29 envc=5 argv0_len=59
+linux: build_stack exit sp=0x7fffe868b7a0
+linux: build_stack enter argc=5 envc=5 argv0_len=24
+linux: build_stack exit sp=0x7fffd0b7fa30
+linux: build_stack enter argc=28 envc=7 argv0_len=60
+linux: build_stack exit sp=0x7fffd8c5f4d0
+linux: build_stack enter argc=27 envc=7 argv0_len=28
+linux: build_stack exit sp=0x7fffe2810520
+ffs2: slow commit gen=4345 seq=4344 +meta=11 -freed=12 free=422770 ms=260 n=64
+linux: pid 3 exited (0)
+ferrum:/# linux /disk/tc/out/staticprobe-gcc
+linux: build_stack enter argc=1 envc=0 argv0_len=28
+linux: build_stack exit sp=0x7fffdeda8d20
+linux: pid 2 started (/disk/tc/out/staticprobe-gcc)
+STATIC counts=3 sorted=13579 doubled=abab twice=42 caught=static-boom rtti=yes balance=4200 thread=5050 total=5050
+STATIC OK
+linux: pid 2 exited (0)
+ferrum:/# 

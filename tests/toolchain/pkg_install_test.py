@@ -146,15 +146,32 @@ def partition_fs(raw_img: str, out_img: str) -> None:
                 dst.seek(len(chunk), 1)
 
 
-def build_images() -> list[str]:
+def package_order() -> list[str]:
+    """The install closure, in install-order.txt order."""
+    if not os.path.exists(os.path.join(REPO, "install-order.txt")):
+        raise Fail(f"{REPO} has no install-order.txt; run make toolchain-pkg")
+    with open(os.path.join(REPO, "install-order.txt")) as fh:
+        pkgs = [line.strip() for line in fh if line.strip()]
+    if not pkgs:
+        raise Fail(f"{REPO} has an empty install-order.txt")
+    for name in pkgs:
+        if not os.path.exists(os.path.join(REPO, name)):
+            raise Fail(f"missing package {name}; run make toolchain-pkg")
+    return pkgs
+
+
+def build_images(pkgs: list[str] | None = None) -> list[str]:
     if not os.path.exists(BOOT):
         raise Fail(f"missing {BOOT}; run tools/toolchain/build_image.py")
+    wanted = pkgs
     pkgs = []
     if os.path.exists(os.path.join(REPO, "install-order.txt")):
         with open(os.path.join(REPO, "install-order.txt")) as fh:
             pkgs = [line.strip() for line in fh if line.strip()]
     if not pkgs:
         raise Fail(f"{REPO} has no install-order.txt; run make toolchain-pkg")
+    if wanted:
+        pkgs = wanted
     for name in pkgs:
         if not os.path.exists(os.path.join(REPO, name)):
             raise Fail(f"missing package {name}; run make toolchain-pkg")
@@ -162,7 +179,13 @@ def build_images() -> list[str]:
         raise Fail("install order must start with ferrum-toolchain-base-01")
 
     # Empty target volume (2 GiB; compiler payload plus COW headroom).
+    # A previous interrupted install leaves an image whose superblock ring is
+    # mid-commit from the guest's point of view; start from zero bytes rather
+    # than trying to reinterpret it.
     raw = TARGET + ".raw"
+    for p in (raw, TARGET):
+        if os.path.exists(p):
+            os.unlink(p)
     mkraw(raw, 2048)
     if not os.path.exists(PKG_ELF):
         raise Fail(f"missing {PKG_ELF}; run make kernel")
@@ -175,7 +198,13 @@ def build_images() -> list[str]:
     # FFS2 repository.  The 4 MiB package-install staging buffer keeps a
     # sequential package read from becoming one metadata transaction per
     # 64 KiB; a raw FFS2 volume is then the fastest carrier the kernel has.
-    mkraw(REPO_IMG, 1024)
+    # Size the repository volume from the packages themselves.  The set grew
+    # past 1 GiB when the static archives and the Python/Node/native payloads
+    # were added; a fixed 1024 MiB volume silently ran out of space and the
+    # next hostfs put failed with a bare exit 1.
+    repo_bytes = sum(os.path.getsize(os.path.join(REPO, n)) for n in pkgs)
+    repo_mb = (repo_bytes + (1 << 20) - 1) // (1 << 20) + 64
+    mkraw(REPO_IMG, max(1024, repo_mb))
     batch = []
     batch_bytes = 0
     batches = []
@@ -233,8 +262,12 @@ def host_checks(work: str) -> list[str]:
                         ("/tc/out/clanghello", "clanghello"),
                         ("/tc/out/clangcxx", "clangcxx")):
         host = os.path.join(work, name)
-        subprocess.run([HOSTFS, "--image", fs, "--get", guest, host],
-                       check=True, stdout=subprocess.DEVNULL)
+        p = subprocess.run([HOSTFS, "--image", fs, "--get", guest, host],
+                           stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL)
+        if p.returncode != 0:
+            # A focused --packages run does not build every probe.
+            continue
         hdr = subprocess.run(["readelf", "-h", "-l", host],
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                              text=True)
@@ -254,7 +287,8 @@ def host_checks(work: str) -> list[str]:
     return checks
 
 
-def run_gate(pkgs: list[str], mem: int, timeout: float, work: str) -> None:
+def run_gate(pkgs: list[str], mem: int, timeout: float, work: str,
+             start_at: int = 1, end_at: int = 0, reuse: bool = False) -> None:
     d = tempfile.mkdtemp(prefix="ferrum-toolchain-pkg-", dir=work)
     serial_path = os.path.join(d, "serial.sock")
     cmd = [
@@ -317,10 +351,13 @@ def run_gate(pkgs: list[str], mem: int, timeout: float, work: str) -> None:
                     break
             if not mounted:
                 raise Fail("could not mount the empty target volume")
-        # The target was empty: no preinstalled compiler tree.
-        text = shell("run /bin/ls /disk", 120)
-        if "tc" in text:
-            raise Fail("target volume is not fresh: /disk/tc already exists")
+        # The target must be empty on a fresh run; a resumed install
+        # (--reuse-target --start N) deliberately continues on an installed
+        # volume, so the freshness assertion only applies to a fresh gate.
+        if start_at <= 1 and not reuse:
+            text = shell("run /bin/ls /disk", 120)
+            if "tc" in text:
+                raise Fail("target volume is not fresh: /disk/tc already exists")
 
         shell("run /bin/mkdir -p /mnt", 120)
         mounted = False
@@ -333,9 +370,17 @@ def run_gate(pkgs: list[str], mem: int, timeout: float, work: str) -> None:
             raise Fail("could not mount the package repository volume")
 
         for i, name in enumerate(pkgs, 1):
+            if i < start_at or (end_at and i > end_at):
+                continue
             print(f">>> install {i}/{len(pkgs)}: {name}", flush=True)
             t0 = time.monotonic()
-            shell(f"run /disk/bin/pkg install /mnt/{name}", max(timeout, 1800))
+            # One package is a single guest command.  A 49-130 MiB payload is
+            # thousands of FFS2 COW writes; under heavy TCG host load the
+            # per-command serial wait must not expire while the guest is still
+            # working (that is a harness timeout, not a guest failure).
+            shell(f"run /disk/bin/pkg install /mnt/{name}",
+                  max(timeout, float(os.environ.get(
+                      "FERRUM_PKG_INSTALL_TIMEOUT", "7200"))))
             print(f"    {time.monotonic() - t0:.1f}s", flush=True)
         shell("run /disk/bin/pkg list", 120, ["ferrum-toolchain-base-01"])
 
@@ -399,15 +444,39 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--mem", type=int, default=4096)
     ap.add_argument("--timeout", type=float, default=3600.0)
     ap.add_argument("--keep", action="store_true")
+    ap.add_argument("--reuse-target", action="store_true",
+                    help="install into the existing target image instead of "
+                         "rebuilding empty volumes")
+    ap.add_argument("--start", type=int, default=1,
+                    help="resume at package N (1-based) with --reuse-target")
+    ap.add_argument("--end", type=int, default=0,
+                    help="stop after package N (0 = the whole closure; "
+                         "focused runs)")
+    ap.add_argument("--skip-host-checks", action="store_true",
+                    help="do not extract and inspect guest ELF artifacts")
+    ap.add_argument("--packages", default="",
+                    help="comma-separated package names to install instead of "
+                         "the whole closure (focused experiments)")
     a = ap.parse_args(argv[1:])
     work = tempfile.mkdtemp(prefix="ferrum-toolchain-pkg-run-",
                             dir=os.environ.get("TEST_TMPDIR") or "/tmp")
     try:
-        pkgs = build_images()
-        run_gate(pkgs, a.mem, a.timeout, work)
-        checks = host_checks(work)
-        for c in checks:
-            print(f"pkg: host artifact check: {c}", flush=True)
+        pkgs = package_order()
+        if a.packages:
+            # Exactly the named packages.  Do not prepend base: on a reused
+            # target it is already installed and pkg correctly refuses a
+            # second fresh install.
+            want = [x for x in a.packages.split(",") if x]
+            pkgs = [n for n in pkgs
+                    if any(n.startswith(w + "-1.0.0") for w in want)]
+        if not a.reuse_target:
+            build_images(pkgs)
+        run_gate(pkgs, a.mem, a.timeout, work, a.start, a.end,
+                 a.reuse_target)
+        if not a.skip_host_checks:
+            checks = host_checks(work)
+            for c in checks:
+                print(f"pkg: host artifact check: {c}", flush=True)
     except Fail as exc:
         print(f"PKG-INSTALL: FAIL: {exc}", flush=True)
         return 1

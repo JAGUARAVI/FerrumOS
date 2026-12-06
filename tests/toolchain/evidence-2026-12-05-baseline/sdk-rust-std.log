@@ -1,0 +1,9 @@
+== full C/C++ runtime (musl + libc++)
+ferrum-musl: /home/ubuntu/ferrum-worktrees/toolchain-full/tools/ferrum-sdk/build/musl/libc.a (2471180 bytes), headers in /home/ubuntu/ferrum-worktrees/toolchain-full/tools/ferrum-sdk/build/musl/include
+ferrum-cxx: /home/ubuntu/ferrum-worktrees/toolchain-full/tools/ferrum-sdk/build/cxx/libunwind.a (116626 bytes), /home/ubuntu/ferrum-worktrees/toolchain-full/tools/ferrum-sdk/build/cxx/libc++abi.a (516970 bytes), /home/ubuntu/ferrum-worktrees/toolchain-full/tools/ferrum-sdk/build/cxx/libc++.a (1803852 bytes)
+== Rust std guest gate (BIOS + UEFI)
+PASS bios: PASS (Rust std: Vec/String/HashMap/thread/fs/println)
+  log: /home/ubuntu/ferrum-worktrees/toolchain-full/build/sdk-std-bios.log  (69.7s)
+PASS uefi: PASS (Rust std: Vec/String/HashMap/thread/fs/println)
+  log: /home/ubuntu/ferrum-worktrees/toolchain-full/build/sdk-std-uefi.log  (145.9s)
+SDK-STD-GUEST: PASS (2 firmware target(s))

@@ -1,0 +1,42 @@
+put: /ferrum-toolchain-base-01-1.0.0-x86_64.fpkg (124080955 bytes, inode 5)
+put: /ferrum-toolchain-sysroot-01-1.0.0-x86_64.fpkg (7670991 bytes, inode 6)
+put: /ferrum-toolchain-sysroot-02-1.0.0-x86_64.fpkg (4230067 bytes, inode 7)
+put: /ferrum-toolchain-sysroot-03-1.0.0-x86_64.fpkg (4330980 bytes, inode 8)
+put: /ferrum-toolchain-sysroot-04-1.0.0-x86_64.fpkg (1881817 bytes, inode 9)
+put: /ferrum-toolchain-sysroot-05-1.0.0-x86_64.fpkg (3112381 bytes, inode 10)
+commit: generation 5 (57 metadata blocks, 7 freed, 291880 free)
+put: /ferrum-toolchain-sysroot-06-1.0.0-x86_64.fpkg (97403092 bytes, inode 11)
+commit: generation 6 (90 metadata blocks, 57 freed, 268066 free)
+put: /ferrum-toolchain-gcc-01-1.0.0-x86_64.fpkg (134706756 bytes, inode 12)
+put: /ferrum-toolchain-clang-01-1.0.0-x86_64.fpkg (8381314 bytes, inode 13)
+put: /ferrum-toolchain-clangrt-01-1.0.0-x86_64.fpkg (3449442 bytes, inode 14)
+commit: generation 7 (141 metadata blocks, 90 freed, 232237 free)
+put: /ferrum-toolchain-python-01-1.0.0-x86_64.fpkg (49643660 bytes, inode 15)
+put: /ferrum-toolchain-python-02-1.0.0-x86_64.fpkg (10218464 bytes, inode 16)
+put: /ferrum-toolchain-python-03-1.0.0-x86_64.fpkg (909214 bytes, inode 17)
+put: /ferrum-toolchain-node-01-1.0.0-x86_64.fpkg (1578098 bytes, inode 18)
+put: /ferrum-toolchain-native-01-1.0.0-x86_64.fpkg (6026848 bytes, inode 19)
+put: /ferrum-toolchain-native-02-1.0.0-x86_64.fpkg (2331999 bytes, inode 20)
+put: /ferrum-toolchain-native-03-1.0.0-x86_64.fpkg (3016849 bytes, inode 21)
+put: /ferrum-toolchain-native-04-1.0.0-x86_64.fpkg (81210941 bytes, inode 22)
+commit: generation 8 (196 metadata blocks, 141 freed, 194352 free)
+put: /ferrum-toolchain-llvm-01-1.0.0-x86_64.fpkg (188011452 bytes, inode 23)
+commit: generation 9 (259 metadata blocks, 195 freed, 148386 free)
+put: /ferrum-toolchain-rust-01-1.0.0-x86_64.fpkg (541246133 bytes, inode 24)
+commit: generation 10 (444 metadata blocks, 259 freed, 16060 free)
+put: /ferrum-toolchain-meta-01-1.0.0-x86_64.fpkg (1393768 bytes, inode 25)
+commit: generation 11 (445 metadata blocks, 444 freed, 15718 free)
+pkg: empty target /home/ubuntu/ferrum-worktrees/toolchain-full/build/toolchain-pkg-target.img + repo /home/ubuntu/ferrum-worktrees/toolchain-full/build/toolchain-pkg-repo.img (21 packages)
+>>> install 1/21: ferrum-toolchain-base-01-1.0.0-x86_64.fpkg
+    307.6s
+>>> install 2/21: ferrum-toolchain-sysroot-01-1.0.0-x86_64.fpkg
+    185.0s
+>>> install 3/21: ferrum-toolchain-sysroot-02-1.0.0-x86_64.fpkg
+    230.2s
+>>> install 4/21: ferrum-toolchain-sysroot-03-1.0.0-x86_64.fpkg
+    527.0s
+>>> install 5/21: ferrum-toolchain-sysroot-04-1.0.0-x86_64.fpkg
+    825.0s
+>>> install 6/21: ferrum-toolchain-sysroot-05-1.0.0-x86_64.fpkg
+    1460.9s
+>>> install 7/21: ferrum-toolchain-sysroot-06-1.0.0-x86_64.fpkg

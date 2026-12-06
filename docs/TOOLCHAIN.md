@@ -851,7 +851,22 @@ needs the five externalized builtin scripts at `/usr/share/nodejs`.
   headers come from the Ubuntu 13.3 sysroot; `libgfortran`, LTO/plugins,
   sanitizers, `-m32` and the GCC testsuite are not built or claimed.
 * Rust targets `x86_64-unknown-linux-gnu`, not `x86_64-ferrum`; Rust `std`
-  for the native ABI is a separate SDK workstream.
+  for the native ABI is a separate SDK workstream.  `rust-src`, `cargo` and
+  `-Z build-std` stay host-only: the image ships the prebuilt
+  `core`/`alloc`/`compiler_builtins` rlibs for `x86_64-ferrum` and the guest
+  `rustc` links programs against them.
+* Fully static deployment needs `-static -no-pie -Wl,--image-base=0x400000`
+  (or GNU ld's `-Wl,-Ttext-segment=0x400000`).  A plain `-static` link is an
+  ET_DYN near `0x200000` and is refused by the kernel's Linux low window
+  with `ENOEXEC`; that is the same refusal Linux would give for an image
+  below its `mmap_min_addr`-style floor, not a FerrumOS-only restriction.
+* Installation of this package closure through the guest `pkg` manager is
+  proven for the C/C++ sets and the static archives (see
+  `tests/toolchain/evidence-2026-12-05-pkg/`).  A complete 21-package
+  install on one target was only partially observed: `ferrum-toolchain-
+  python-01` installs in 318.9 s alone but stalled twice inside a long
+  accumulated run, so the packaged CPython/native/LLVM/Rust closure is not
+  claimed end to end.
 * No sanitizer runtimes, debugger/lldb, `dlopen` toolchain plugins, LTO
   plugins or `clangd` are staged.  The Clang resource directory is pruned to
   x86_64 headers and compiler-rt builtins.

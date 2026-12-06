@@ -1,0 +1,24 @@
+guest-pkg: reusing /home/ubuntu/ferrum-worktrees/toolchain-full/build/toolchain-guest-repo.img
+guest-pkg: 21 packages in the install closure
+== guest package toolchain gate: BIOS (install=reuse) ==
+guest-pkg: bios reuses the installed closure (21 packages)
+>>> bios toolchain-out
+    1.0s
+>>> bios gcc-static-c-compile
+    1342.2s
+>>> bios gcc-static-c-run
+    17.9s
+>>> bios gcc-static-cxx-compile
+    2854.5s
+>>> bios gcc-static-cxx-run
+    10.3s
+guest-pkg: transcript /home/ubuntu/ferrum-worktrees/toolchain-full/build/toolchain-guest-bios.log
+guest-pkg: bios wall-clock (QEMU TCG, serial included):
+  toolchain-out                  1.0 s
+  gcc-static-c-compile        1342.2 s
+  gcc-static-c-run              17.9 s
+  gcc-static-cxx-compile      2854.5 s
+  gcc-static-cxx-run            10.3 s
+hostfs: ENOENT: no such entry
+TOOLCHAIN-GUEST: FAIL: command failed: Command '['/home/ubuntu/ferrum-worktrees/toolchain-full/hostfs/target/release/hostfs', '--image', '/tmp/opencode/tc-run/ferrum-guest-pkg-run-_ns2k836/target-fs.img', '--get', '/tc/out/c11-clang', '/tmp/opencode/tc-run/ferrum-guest-pkg-run-_ns2k836/c11-clang']' returned non-zero exit status 1.
+TOOLCHAIN-GUEST: FAIL
