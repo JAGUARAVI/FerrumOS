@@ -51,8 +51,8 @@ PROMPT = b"ferrum:/# "
 # Hosts running several TCG guests in parallel are much slower than an idle
 # workstation; every guest-side timeout is multiplied by this scale.
 SCALE = float(os.environ.get("CLI_AGENTS_TIMEOUT_SCALE") or 1)
-HTTP_PORT = 18080
-HTTPS_PORT = 18443
+HTTP_PORT = int(os.environ.get("CLI_AGENTS_HTTP_PORT") or 18080)
+HTTPS_PORT = int(os.environ.get("CLI_AGENTS_HTTPS_PORT") or 18443)
 IMAGE_MB = 768
 NATIVE_MB = 1024
 SCRATCH_MB = 64

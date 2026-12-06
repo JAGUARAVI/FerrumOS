@@ -220,6 +220,13 @@ lane took 498.8 s (BIOS) and 558.6 s (UEFI).  Set
 `CLI_AGENTS_TIMEOUT_SCALE=2` or `3` when several gates share the host.  A
 timeout is still a recorded blocker or failure, never a pass.
 
+The gate binds host-side probe servers on `CLI_AGENTS_HTTP_PORT` (default
+`18080`) and `CLI_AGENTS_HTTPS_PORT` (default `18443`) so lanes can share a
+host.  It writes both ports to `/disk/cli/test/http_port` and
+`/disk/cli/test/https_port` on the runtime volume, and the `node`/`claude-local`
+wrappers plus `guest/node_probe.mjs` read them instead of assuming the
+defaults.
+
 Diagnostics committed with the gate: `systrace.c` (a minimal `PTRACE_SYSCALL`
 tracer that works with the current ptrace subset; strace 6.8 requests
 unsupported `PTRACE_O_TRACEFORK`), `ptyrun.c`, `ptycli.c`, `runlimit2.c`,

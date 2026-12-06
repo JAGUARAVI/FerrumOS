@@ -13,6 +13,11 @@ export NODE_ICU_DATA=/disk/usr/share/node-22/icudata
 export UV_THREADPOOL_SIZE=1
 # The gate records the ports it bound and the per-request budget it sized for
 # this host; `read` is a dash builtin because the initrd's /bin/cat is native.
+if [ -r /disk/cli/test/http_port ]; then
+    read -r CLI_HTTP_PORT < /disk/cli/test/http_port || true
+fi
+[ -n "$CLI_HTTP_PORT" ] || CLI_HTTP_PORT=18080
+export CLI_HTTP_PORT
 if [ -r /disk/cli/test/https_port ]; then
     read -r CLI_HTTPS_PORT < /disk/cli/test/https_port || true
 fi
