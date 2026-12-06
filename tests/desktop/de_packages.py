@@ -688,9 +688,10 @@ def main() -> int:
     # The guest pkg reader caps index.json at 1 MiB and skips the per-file
     # 'files' field (it reads every `.fpkg` and its sidecar directly).  A
     # 3500-file GNOME package pushes the per-file index past that bound, so
-    # keep the index metadata-only and inside the reader's limit.
+    # keep the index metadata-only and inside the reader's limit: the current
+    # mkpkgindex.py always emits a metadata-only index (`--no-files` was
+    # removed when the per-file field became opt-in).
     run([sys.executable, os.path.join(ROOT, "tools/mkpkgindex.py"),
-         "--no-files",
          "--dir", args.out,
          "--out", os.path.join(args.out, "index.json"),
          "--repo-name", "ferrum-de", "--channel", "alpha",
