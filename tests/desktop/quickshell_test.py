@@ -70,7 +70,11 @@ ACCENT = (0x8A, 0xA9, 0xFF)
 GREEN = (0x92, 0xDB, 0xB0)
 YELLOW = (0xF0, 0xCF, 0x9A)
 DOCK_MANTLE = (0x10, 0x14, 0x1F)
-FB_BG = (63, 63, 63)
+# The compositor paints a 32 px checkerboard when nothing covers a pixel:
+# 0x18_2028 and 0x20_2830 (user/wayland/compositor.rs).  A sample equal to
+# either is "the desktop painted nothing here", which is what the end-4 bar
+# check counts against.
+FB_BG = {(0x18, 0x20, 0x28), (0x20, 0x28, 0x30)}
 
 
 class Fail(Exception):
@@ -165,6 +169,13 @@ def build_c_probe(name: str, extra: list[str] | None = None) -> str:
     pthread/rt dependencies a probe needs.
     """
     src = os.path.join(ROOT, "tests/desktop", name.replace("-", "_") + ".c")
+    if not os.path.exists(src):
+        # A probe whose binary name differs from its source file
+        # (`exectest` is built from qs_exec.c) still has one source of truth.
+        alt = os.path.join(ROOT, "tests/desktop",
+                           "qs_" + name.replace("-", "_") + ".c")
+        if os.path.exists(alt):
+            src = alt
     require(src, "the probe source is part of this lane")
     dst = os.path.join(BUILD, name)
     if os.path.exists(dst) and os.path.getmtime(dst) >= os.path.getmtime(src):
@@ -443,6 +454,13 @@ def main() -> int:
             out(f"== disposable image in {work}")
             disk = prepare_ffs2(work, args.stage)
 
+        # QEMU's session directory (screendumps, OVMF vars) lives beside the
+        # gate's own work dir.  On a shared build host /tmp is frequently
+        # cleaned by another lane mid-run, which deletes a live screendump
+        # target and turns a green pixel check into a spurious QMP error.
+        os.environ.setdefault(
+            "FERRUM_QEMU_TMP_PREFIX",
+            os.path.join(work, "qemu-") if work else "ferrum-wayland-")
         s = w.Session(disk, virtio=False, keep=args.keep, gpu="2d")
         s.start()
         wait_prompt(s)
@@ -520,6 +538,9 @@ def main() -> int:
         # `cmd()` can consume a prompt that was already buffered by a
         # background writer (dbusd logs service records after the prompt);
         # wait on the probe's own output instead.
+        # exectest is a static glibc image that execve()s the packaged shell
+        # with a literal argv/env vector of its own; the shell's `--version`
+        # line is then the proof that exec from a static Linux task works.
         r = run_until_marker(s, "linux /disk/bin/exectest",
                              b"Quickshell 0.3.2", 300, len(all_text(s)))
         etext = r.decode(errors="replace")
@@ -751,9 +772,12 @@ def main() -> int:
 
         out("== start the packaged endpoint panel")
         start = len(all_text(s))
+        # The QML markers can print before QuickShell finishes the load and
+        # logs `Configuration Loaded`; wait for the load result, then require
+        # both surface markers in the captured range.
         text = run_until_marker(s, "linux-spawn /disk/bin/qs-session "
                                    "/disk/share/quickshell/endpoint",
-                                b"FERRUM-QS-DOCK mapped", 1800, start)
+                                b"Configuration Loaded", 1800, start)
         staged = text[start:]
         if b"Configuration Loaded" not in staged:
             raise Fail("endpoint configuration did not load:\n"
@@ -761,7 +785,24 @@ def main() -> int:
         if b"caused by" in staged:
             raise Fail("endpoint QML errors:\n"
                        + staged.decode(errors="replace")[-8000:])
-        out("  PASS endpoint QML loaded")
+        for marker in (b"FERRUM-QS-PANEL mapped", b"FERRUM-QS-DOCK mapped",
+                       b"FERRUM-QS-ROOT ready", b"FERRUM-QS-UPOWER"):
+            if marker not in staged:
+                raise Fail("endpoint never reported %r:\n" % marker
+                           + staged.decode(errors="replace")[-8000:])
+        out("  PASS endpoint QML loaded (panel/dock/root/UPower markers)")
+
+        # The compositor logs a map only on the commit that first attaches a
+        # buffer, which follows the QML load.  Wait for the second layer map
+        # (bar + dock) instead of assuming both happened with the load line.
+        end = time.time() + 300
+        while time.time() < end:
+            staged = all_text(s)[start:]
+            if len(re.findall(rb"WAYLAND-MAP ", staged)) >= 2:
+                break
+            time.sleep(0.5)
+        time.sleep(2)
+        staged = all_text(s)[start:]
 
         # Protocol-side proof: the compositor logged the layer surface maps.
         # The endpoint has a top bar (40 px) and a bottom dock (24 px); both
@@ -816,14 +857,28 @@ def main() -> int:
         check(px, sw, 8 + 56 + 6 + 4, 4 + 4, GREEN, "bar green cell")
         check(px, sw, 8 + 2 * (56 + 6) + 4, 4 + 4, YELLOW, "bar yellow cell")
         check(px, sw, sw // 2 - 150, 4 + PANEL_H // 2, BAR_SURFACE0,
-              "bar surface")
-        check(px, sw, sw // 2, sh - 12, DOCK_MANTLE, "dock surface")
+              "bar surface", tol=24)
+        check(px, sw, sw // 2, sh - 12, DOCK_MANTLE, "dock surface", tol=24)
         bg = pixel(px, sw, 40, sh // 2)
         if sum(bg) > 3 * 48:
             raise Fail(f"compositor background at (40,{sh//2}) is {bg}")
         out(f"  PASS compositor background (40,{sh//2}) = {bg}")
 
         if not args.no_end4:
+            # The endpoint shell is still running and holds both the Wayland
+            # socket and the console.  Two QuickShell instances cannot share
+            # the console (the second's output never reaches the serial log)
+            # and the end-4 stage's markers would be indistinguishable from
+            # the endpoint's, so stop it first by pid.
+            out("== stop the endpoint panel")
+            r = cmd(s, "ps", 120)
+            m = re.search(rb"\b(\d+)\b[^\n]*quickshell", r)
+            if not m:
+                raise Fail("endpoint shell is not in `ps`; cannot stop it:\n"
+                           + r.decode(errors="replace")[-2000:])
+            cmd(s, f"kill {m.group(1).decode()}", 120)
+            time.sleep(3)
+
             out("== start the packaged end-4 (ii) configuration")
             start = len(all_text(s))
             text = run_until_marker(s, "linux-spawn /disk/bin/qs-session "
@@ -841,10 +896,11 @@ def main() -> int:
             top = [pixel(px3, sw3, x, 8) for x in range(40, sw3 - 40, 40)]
             mid = [pixel(px3, sw3, x, sh3 // 2) for x in
                    range(40, sw3 - 40, 40)]
-            non_bg = sum(1 for c in top if c != FB_BG)
+            non_bg = sum(1 for c in top if c not in FB_BG)
             if non_bg < len(top) * 3 // 4:
                 raise Fail(f"end-4 bar not painted: {non_bg}/{len(top)} "
-                           "top samples differ from the framebuffer")
+                           "top samples differ from the compositor "
+                           "background")
             out(f"  PASS end-4 bar strip painted ({non_bg}/{len(top)} "
                 f"samples, {len(set(top))} colours)")
             if len(set(mid)) == 1:

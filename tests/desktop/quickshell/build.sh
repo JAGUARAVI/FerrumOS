@@ -60,6 +60,17 @@ clone https://github.com/quickshell-mirror/quickshell.git "$QS_TAG" "$QS_SRC"
 if [ "$clean" = 1 ]; then
     rm -rf "$QS_BUILD"
 fi
+# A build dir configured against a different source tree makes cmake refuse to
+# reconfigure ("source ... does not match the source ... used to generate
+# cache").  The usual cause is a relocated checkout or a FERRUM_QUICKSHELL_SRC
+# override, so detect it and rebuild the cache instead of failing.
+if [ -f "$QS_BUILD/CMakeCache.txt" ]; then
+    cached=$(sed -n 's/^CMAKE_HOME_DIRECTORY:INTERNAL=//p' "$QS_BUILD/CMakeCache.txt")
+    if [ -n "$cached" ] && [ "$cached" != "$QS_SRC" ]; then
+        echo "quickshell-build: build cache points at $cached, rebuilding for $QS_SRC"
+        rm -rf "$QS_BUILD"
+    fi
+fi
 mkdir -p "$QS_BUILD"
 
 export PATH="$QT_PREFIX/bin:$PATH"
