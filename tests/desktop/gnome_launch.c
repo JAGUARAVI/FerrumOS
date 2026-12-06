@@ -792,36 +792,46 @@ int main(int argc, char **argv) {
   set_env("FONTCONFIG_PATH", "/disk/etc/fonts");
   set_generic_fallback("LANG", "C", "C.UTF-8");
   set_generic_fallback("LC_ALL", "C", "C.UTF-8");
-  /* The session manager starts the native broker in the per-login
-   * XDG_RUNTIME_DIR and exports DBUS_SESSION_BUS_ADDRESS to the session
+  /* The session manager starts the native broker inside the per-login
+   * runtime directory and exports DBUS_SESSION_BUS_ADDRESS to the session
    * leader; a helper launched by the gate (`gnome-launch /bin/gdbus ...`)
-   * inherits it.  When it is absent, find the broker the DM runs: the
-   * standard path first, then the per-login runtime directory named by the
-   * descriptor. */
+   * inherits it.  When it is absent, find the broker the session launcher
+   * runs.  `ferrum-session` names the relayed socket `bus` under
+   * /tmp/ferrum-dm-session/run-<slot>; the older `session_bus_socket` name is
+   * kept as a fallback so an image with a previous launcher still resolves.
+   * The standard /run/dbus path is last: it is root-owned and only exists
+   * when a display manager published a system-wide session broker. */
   {
     const char *bus = getenv("DBUS_SESSION_BUS_ADDRESS");
     if (!bus || !*bus) {
-      static const char *candidates[] = {
+      static const char *leaf_names[] = { "bus", "session_bus_socket" };
+      static const char *standard[] = {
         "/run/dbus/session_bus_socket",
-        "/tmp/ferrum-dm-session/run-0/session_bus_socket",
+        "/run/dbus/bus",
       };
       char path[256] = "";
-      if (access(candidates[0], F_OK) == 0) {
-        snprintf(path, sizeof(path), "%s", candidates[0]);
-      } else {
+      for (size_t s = 0; s < sizeof(standard) / sizeof(standard[0]); s++) {
+        if (access(standard[s], F_OK) == 0) {
+          snprintf(path, sizeof(path), "%s", standard[s]);
+          break;
+        }
+      }
+      if (!path[0]) {
         DIR *d = opendir("/tmp/ferrum-dm-session");
         if (d) {
           struct dirent *e;
-          while ((e = readdir(d)) != NULL) {
+          while (!path[0] && (e = readdir(d)) != NULL) {
             if (strncmp(e->d_name, "run-", 4) != 0) continue;
-            char cand[256];
-            snprintf(cand, sizeof(cand),
-                     "/tmp/ferrum-dm-session/%.*s/session_bus_socket",
-                     (int)sizeof(cand) - 64,
-                     e->d_name);
-            if (access(cand, F_OK) == 0) {
-              snprintf(path, sizeof(path), "%s", cand);
-              break;
+            for (size_t l = 0;
+                 l < sizeof(leaf_names) / sizeof(leaf_names[0]); l++) {
+              char cand[256];
+              snprintf(cand, sizeof(cand),
+                       "/tmp/ferrum-dm-session/%.*s/%s",
+                       (int)sizeof(cand) - 64, e->d_name, leaf_names[l]);
+              if (access(cand, F_OK) == 0) {
+                snprintf(path, sizeof(path), "%s", cand);
+                break;
+              }
             }
           }
           closedir(d);

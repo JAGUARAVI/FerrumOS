@@ -1523,6 +1523,22 @@ X-Ferrum-Session-Bus-Socket=/run/dbus/session_bus_socket
 `ferrum-session --session gnome --socket ...` reads the descriptor, starts
 the native `dbusd` broker and waits for its AF_UNIX socket, composes the
 XDG/Wayland environment and execs `/disk/bin/gnome-launch --gnome-session`.
+The descriptor still names the well-known `/run/dbus/session_bus_socket`,
+but `/run/dbus` is root-owned for the system bus, so the launcher relays a
+user session's broker into the per-login runtime directory and renames the
+socket `bus`:
+
+```
+SESSION-BUS-READY socket=/tmp/ferrum-dm-session/run-<slot>/bus
+```
+
+A helper started later from the kernel shell (the gate's `gdbus` call) has
+no `DBUS_SESSION_BUS_ADDRESS`, so `gnome-launch` re-discovers the broker:
+the per-login `bus` leaf first, the older `run-<slot>/session_bus_socket`
+for images built by a previous launcher, then `/run/dbus/{session_bus_socket,bus}`.
+It announces the selection as `GNOME-LAUNCH-SESSION-BUS path=...` so a
+mis-resolved bus is visible in the serial log instead of surfacing later as
+a `gdbus` connect error.
 `gnome-launch` waits for the session bus, starts the outer Xwayland, starts
 the X11 redirect WM and polls its log for `X11-WM-READY` (not a fixed
 sleep), runs the EGL probe, then forks the real
