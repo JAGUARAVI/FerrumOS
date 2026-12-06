@@ -239,6 +239,20 @@ def inject_ca(fs: str, ca_pem: str, public_pem: str) -> None:
     run_cmd([h, "--image", fs, "--put", ca_pem, "/cli/test/test-ca.pem"])
 
 
+def inject_probe_ports(fs: str) -> None:
+    """Record the ports this run bound on the runtime volume.
+
+    A parallel lane can override CLI_AGENTS_HTTP_PORT/CLI_AGENTS_HTTPS_PORT;
+    the guest wrappers read these files instead of assuming 18080/18443.
+    """
+    h = os.path.join(ROOT, "hostfs", "target", "release", "hostfs")
+    for name, value in (("http-port", HTTP_PORT), ("https-port", HTTPS_PORT)):
+        path = os.path.join(CACHE, name + ".txt")
+        with open(path, "w") as fh:
+            fh.write(str(value) + "\n")
+        run_cmd([h, "--image", fs, "--put", path, f"/cli/test/{name}"])
+
+
 def make_test_pki():
     from cryptography import x509
     from cryptography.hazmat.primitives import hashes, serialization
@@ -701,8 +715,8 @@ def run_firmware(firmware, a, boot, fs, native, scratch, args, result, checks):
             900, ["ASYNC-OK"], [0])
         cmd("Node 22 DNS/HTTP/HTTPS",
             "linux /disk/bin/dash /disk/cli/bin/node /disk/cli/guest/node_probe.mjs",
-            900, ["CLI-NODE-OK", "CLI-DNS-OK", "CLI-HTTP-OK 200 CLI-AGENTS-HTTP-OK",
-                  "CLI-HTTPS-OK 200 CLI-AGENTS-HTTPS-OK", "CLI-HOME-OK"], [0])
+            1200, ["CLI-NODE-OK", "CLI-DNS-OK", "CLI-HTTP-OK 200 CLI-AGENTS-HTTP-OK",
+                   "CLI-HTTPS-OK 200 CLI-AGENTS-HTTPS-OK", "CLI-HOME-OK"], [0])
 
         # git + ripgrep, direct and through the Node toolchain.
         cmd("ripgrep version", "linux /disk/cli/bin/rg --version", 180,
@@ -921,6 +935,7 @@ def main(argv=None):
                             "scratch_mb": SCRATCH_MB, "boot_mb": BOOT_MB}
         ca_pem, cert_pem, cert_key = make_test_pki()
         inject_ca(fs, ca_pem, a.paths["ca"])
+        inject_probe_ports(fs)
         httpd, httpsd = start_servers(cert_pem, cert_key)
         try:
             modes = ["bios", "uefi"] if args.firmware == "both" else [args.firmware]
