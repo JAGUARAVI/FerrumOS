@@ -1180,6 +1180,18 @@ correct, and a pointer nudge plus a workspace toggle forces the full-output
 repaint the gate then judges.  This is a frame-damage/readback artefact of
 the nested `wl_shm` path, not a claim of correct damage tracking.
 
+One protocol detail matters for raw (non-toolkit) clients: Hyprland 0.42
+records the surfaces it can enter onto a monitor through
+`CWLSurfaceResource::enter()`, which returns early with
+`[ERR] [WLCompositor] Cannot enter surface ... client hasn't bound the
+output` when the client has not bound that monitor's `wl_output`.  A client
+in that state is never sent `xdg_surface.configure` (toplevel) or an
+arrange (layer surface), so it can create windows that never map.  GTK
+clients bind outputs themselves, which is why the packaged session shell
+always mapped while the in-tree `de-term`/`de-layer-bar` intermittently did
+not; both now bind `wl_output` explicitly.  This is the same requirement
+the native compositor documents for its own clients.
+
 Non-claims: this is a nested `wl_shm` presentation session; the GPU path is
 Mesa virgl on the virtio-gpu render node with an explicit CPU FBO readback,
 not dmabuf import/presentation or DRM scanout.  The bar is a real
