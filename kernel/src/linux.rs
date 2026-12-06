@@ -417,6 +417,20 @@ pub(crate) unsafe fn install_kind(
     status: u32,
     cloexec: bool,
 ) -> i64 {
+    // Linux exposes the access mode through F_GETFL.  Pipe, socket and PTY
+    // descriptors are not created by open(2), so their installers pass status
+    // 0; glibc's fdopen() rejects that as a read-only description for "w".
+    // Report the real access mode for those kinds.  A memfd is not in this
+    // list because its owner always names the mode (`memfd_create` is
+    // read/write, `mq_open` follows its `oflag`), and O_RDONLY is 0.
+    let status = match kind {
+        crate::pipe::FD_PIPE_WRITE => status | fdtable::O_WRONLY,
+        crate::pipe::FD_UNIX
+        | crate::net::FD_SOCKET
+        | crate::pipe::FD_PTY_MASTER
+        | crate::pipe::FD_PTY_SLAVE => status | fdtable::O_RDWR,
+        _ => status,
+    };
     let table = fd_table();
     if table.is_null() {
         fdtable::release_kind(kind, id);
@@ -32479,9 +32493,19 @@ pub(crate) fn ipc_namespace() -> u16 {
 }
 
 /// Install a memfd-backed mqueue descriptor.  `install_kind` already drops
-/// the memfd reference if descriptor allocation fails.
-pub(crate) unsafe fn ipc_install_memfd_fd(id: u16, nonblock: bool, cloexec: bool) -> i64 {
-    let status = if nonblock { fdtable::O_NONBLOCK } else { 0 };
+/// the memfd reference if descriptor allocation fails.  `access` is the
+/// `mq_open` access mode: Linux reports it through `fcntl(F_GETFL)`, so a
+/// read-only queue handle must not claim `O_RDWR`.
+pub(crate) unsafe fn ipc_install_memfd_fd(
+    id: u16,
+    nonblock: bool,
+    cloexec: bool,
+    access: u32,
+) -> i64 {
+    let mut status = access & fdtable::O_ACCMODE;
+    if nonblock {
+        status |= fdtable::O_NONBLOCK;
+    }
     install_kind(crate::pipe::FD_MEMFD, id, 0, status, cloexec)
 }
 

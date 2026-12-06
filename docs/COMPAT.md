@@ -33,6 +33,10 @@ claimed.
 | Firefox headless real HTTP page (host fixture) | **stage added 2026-12-05**, `headless-net`: real Firefox renders a page fetched over the guest e1000/slirp TCP path and writes its own PNG; PASS requires the server GET and the page's colour blocks in the PNG.  This path does not use the e10s content-frame handoff | `firefox_test.py --stage headless-net` |
 | GTK3 window | Guest-proven in the recorded BIOS/UEFI run | `make test-gtk` |
 | GTK4 window | Guest-proven in the recorded BIOS/UEFI run | `make test-gtk` |
+| Session launcher / `.desktop` parser | Guest-proven: list, JSON, show, start, TryExec availability | `make test-de` |
+| Sway 1.9 + wlroots 0.17 nested (Linux ABI) | Guest-proven: wayland backend, pixman, output + GTK3 client, QMP input/pixels; `ferrum-sway` is fully package-installed and `make test-dm-sway` proves the DM login lane | `make test-de`, `make test-dm-sway` |
+| Weston 13 nested (Linux ABI) | Bounded: wayland backend + pixman + static kiosk shell; patched source build, not in the package gate | none |
+| GTK3 session shell | Guest-proven: panel, settings dialog, drawing client under Sway | `make test-de` |
 | WebKitGTK / WebKit2 | Not attempted | none |
 | QuickJS 2024-01-13 | Guest-proven through the Linux ABI | `python3 tests/javascript/qjs_test.py` |
 | Boa 0.21.1 Linux binary | Guest-proven through the Linux ABI | `python3 tests/javascript/boa_test.py` |

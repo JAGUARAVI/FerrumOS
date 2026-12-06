@@ -61,6 +61,7 @@ pub const FD_CLOEXEC: u32 = 0x1;
 /// Linux file-status flags we model.  The access mode lives in the low bits.
 pub const O_ACCMODE: u32 = 0o3;
 pub const O_WRONLY: u32 = 0o1;
+pub const O_RDWR: u32 = 0o2;
 pub const O_APPEND: u32 = 0o2000;
 pub const O_NONBLOCK: u32 = 0o4000;
 /// Native `O_DIRECT`: bypass the VFS page cache and read through a bounded

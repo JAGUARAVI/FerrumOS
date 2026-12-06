@@ -342,6 +342,7 @@ pub fn open(
                 mid,
                 oflag & O_NONBLOCK != 0,
                 oflag & O_CLOEXEC != 0,
+                access,
             );
             if fd < 0 {
                 // install_kind already dropped the memfd reference.
@@ -396,6 +397,7 @@ pub fn open(
             mid,
             oflag & O_NONBLOCK != 0,
             oflag & O_CLOEXEC != 0,
+            access,
         );
         if fd < 0 {
             QUEUES[slot] = None;

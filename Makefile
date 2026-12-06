@@ -2783,6 +2783,7 @@ help:
 	@echo "  make test-wayland-desktop desktop protocols, multi-output, layer-shell, frame clock"
 	@echo "  make test-wayland-clipboard Wayland text selection handoff + desktop Notes copy/paste"
 	@echo "  make test-desktop  native desktop toolkit/shell + QMP pixels/input (BIOS)"
+	@echo "  make test-de       .fpkg session/DE install + Sway/GTK3 session (BIOS)"
 	@echo "  make test-gui-shell  boot shipped image, type gui, require desktop pixels (BIOS)"
 	@echo "  make test-console-drm  console text on the virtio-gpu scanout + gui handoff (BIOS)"
 	@echo "  make test-uptime   panel + Settings uptime vs the kernel clock (BIOS)"

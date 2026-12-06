@@ -5741,9 +5741,16 @@ impl Server {
             .i32(info.height)
             .i32(info.refresh_mhz);
         self.emit(ci, &mut m);
-        let mut s = Writer::new(id, 3); // wl_output.scale
-        s.i32(info.buffer_scale());
-        self.emit(ci, &mut s);
+        // `scale` (opcode 3) and `done` (opcode 2) are wl_output v2 events.
+        // A client that bound v1 (Weston's nested backend does) has no
+        // listener slot for them; sending one is a protocol error and
+        // libwayland aborts the client.  Emit only what the bound version
+        // defines.
+        if version >= 2 {
+            let mut s = Writer::new(id, 3); // wl_output.scale
+            s.i32(info.buffer_scale());
+            self.emit(ci, &mut s);
+        }
         if version >= 4 {
             let mut n = Writer::new(id, 4); // wl_output.name
             n.string(info.name);
@@ -5752,8 +5759,10 @@ impl Server {
             d.string(info.description);
             self.emit(ci, &mut d);
         }
-        let mut d = Writer::new(id, 2); // wl_output.done
-        self.emit(ci, &mut d);
+        if version >= 2 {
+            let mut d = Writer::new(id, 2); // wl_output.done
+            self.emit(ci, &mut d);
+        }
         logline!(
             "WAYLAND-OUTPUT client={} object={} index={} name={} mode={}x{} scale={}/120 logical={}x{} at={},{}",
             ci,
