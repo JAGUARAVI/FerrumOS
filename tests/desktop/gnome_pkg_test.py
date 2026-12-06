@@ -757,14 +757,49 @@ def run_gate(image: str, keep: bool, evidence: str | None,
         session_cmd = ("run " if session_foreground else "spawn ") + \
             "/disk/bin/ferrum-session --session gnome --socket /run/wayland-0"
         send_checked(s, session_cmd)
+        # The launcher allocates one writable runtime directory per login under
+        # /tmp/ferrum-dm-session (the display manager does the same for its
+        # sessions) and relays the session bus into it: /run/dbus is root-owned
+        # for the system bus, so a desktop broker must not live there.  The
+        # exact directory carries the login slot, so parse it instead of
+        # hard-coding a path, and require the broker marker and the launcher's
+        # own view to name the same socket.
+        r = s.serial.read_until(b"SESSION-BUS-READY socket=", 300)
+        expect(r, b"SESSION-START id=gnome", "session start")
+        log("  PASS session start")
+        expect(r, b"SESSION-BUS-READY socket=", "native session bus")
+        # Read to the end of the marker's line: the prefix arrives before the
+        # path bytes, so stopping at `socket=` would parse an empty string.
+        r += s.serial.read_until(b"\n", 60)
+        m = re.search(rb"SESSION-BUS-READY socket=(/\S+)\r?\n", r)
+        if not m:
+            raise Fail("SESSION-BUS-READY carried no socket path:\n"
+                       + r.decode("utf-8", "replace")[-4000:])
+        bus_socket = m.group(1)
+        if not bus_socket.startswith(b"/tmp/ferrum-dm-session/"):
+            raise Fail("session bus is not in the per-login runtime dir: "
+                       + bus_socket.decode("utf-8", "replace"))
+        report["session_bus_socket"] = bus_socket.decode("utf-8", "replace")
+        log(f"  PASS native session bus ({report['session_bus_socket']})")
         for needle, label, timeout in (
-            (b"SESSION-START id=gnome", "session start", 300),
-            (b"SESSION-BUS-READY socket=/run/dbus/session_bus_socket",
-             "native session bus", 300),
             (b"GNOME-LAUNCH-GPU mode=", "GPU renderer selection", 300),
             (b"GNOME-LAUNCH session=gnome", "gnome-launch", 300),
-            (b"GNOME-SESSION-BUS path=/run/dbus/session_bus_socket",
-             "session bus connect", 300),
+            (b"GNOME-SESSION-BUS path=", "session bus connect", 300),
+        ):
+            r = s.serial.read_until(needle, timeout)
+            expect(r, needle, label)
+            if needle == b"GNOME-SESSION-BUS path=":
+                r += s.serial.read_until(b"\n", 60)
+                m = re.search(rb"GNOME-SESSION-BUS path=(/\S+)\r?\n", r)
+                if not m:
+                    raise Fail("GNOME-SESSION-BUS carried no path")
+                if m.group(1) != bus_socket:
+                    raise Fail(
+                        "gnome-launch connected to a different bus: "
+                        f"{m.group(1).decode()} != "
+                        f"{bus_socket.decode()}")
+            log(f"  PASS {label}")
+        for needle, label, timeout in (
             (b"GNOME-SESSION-XWAYLAND", "outer Xwayland", 300),
             (b"GNOME-SESSION-WM-READY", "X11 redirect WM", 1200),
             (b"GNOME-SESSION-EGLPROBE-OK", "EGL probe", 1200),
