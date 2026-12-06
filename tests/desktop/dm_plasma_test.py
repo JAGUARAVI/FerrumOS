@@ -306,15 +306,21 @@ def base_ffs2(work: str) -> str:
         "--put-mode", os.path.join(AUTH_ETC, "etc/pam.d/su"),
         "/etc/pam.d/su", "0644",
     ]
-    for name in ("libpam.so.0", "libpam_unix.so", "libpam_permit.so",
-                 "libpam_deny.so", "libpam_limits.so", "libpam_env.so",
-                 "libpam_nologin.so", "libpam_systemd.so", "libpam_loginuid.so",
-                 "libpam_securetty.so", "libpam_motd.so", "libpam_mail.so",
-                 "libpam_umask.so", "libpam_faillock.so", "libpam_pwquality.so",
-                 "libpam_keyinit.so", "libpam_gnome_keyring.so"):
+    # libpam.so.0 carries a DT_NEEDED entry for the *whole* module closure,
+    # not only the modules a given PAM stack names.  The transport downloads
+    # every module and the native loader resolves all of them before `main`,
+    # so a missing module is NATIVEDYN-FAIL LOAD code=61 at login time, long
+    # after the greeter painted.  Stage every module the PAM build produced.
+    modules = sorted(n for n in os.listdir(PAM)
+                     if n.startswith("libpam") and ".so" in n)
+    for name in modules:
+        if not name.endswith(".so") and not name.endswith(".so.0"):
+            continue
         src = os.path.join(PAM, name)
-        require(src, "run make test-pam")
+        if not os.path.isfile(src):
+            continue
         cmd += ["--put", src, "/lib/" + name]
+    out(f"  stage {len(modules)} PAM module files")
     run(cmd, quiet=True)
     pairs = []
     for name in sorted(os.listdir(PACKAGES)):
