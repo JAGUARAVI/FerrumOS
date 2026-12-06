@@ -492,6 +492,12 @@ class Qemu:
         return False
 
     def send(self, text, timeout=60):
+        # The console echoes one byte at a time and, on a contended TCG host,
+        # an echo can take seconds (the scheduler may not run the shell before
+        # a guest process finishes).  This is a per-echo-byte ceiling, not the
+        # command's completion budget: the caller's `run()` timeout still
+        # bounds the command itself.  Scale it with the host's contention.
+        timeout = max(float(timeout), 60.0) * SCALE
         time.sleep(0.2)
         for ch in (text + "\n").encode():
             start = len(self.buf)
@@ -755,9 +761,9 @@ def run_firmware(firmware, a, boot, fs, native, scratch, args, result, checks):
             "linux /disk/cli/claude/vendor/ripgrep/x64-linux/rg --files "
             "--hidden --follow --no-ignore --glob '*.md' "
             "/work/home/.claude/agents", 300, ["ferrum-probe.md"], [0])
-        agent_cmd = ("linux /disk/bin/runlimit2 300 /disk/bin/ptyrun "
+        agent_cmd = ("linux /disk/bin/runlimit2 900 /disk/bin/ptyrun "
                      "/disk/bin/dash /disk/cli/bin/claude-tui agents")
-        ok, out = q.run(agent_cmd, 900)
+        ok, out = q.run(agent_cmd, 1200 * SCALE)
         plain = strip_ansi(out)
         code = parse_exit(out)
         hit = "ferrum-probe" in out or "ferrum-probe" in plain
@@ -770,7 +776,7 @@ def run_firmware(firmware, a, boot, fs, native, scratch, args, result, checks):
                                        "cmd": agent_cmd, "returned": ok,
                                        "exit": code, "markers": ["ferrum-probe"],
                                        "marker_hits": [], "tail": out[-3000:]})
-            ok, out = q.run(agent_cmd, 900)
+            ok, out = q.run(agent_cmd, 1200 * SCALE)
             plain = strip_ansi(out)
             code = parse_exit(out)
             hit = "ferrum-probe" in out or "ferrum-probe" in plain
