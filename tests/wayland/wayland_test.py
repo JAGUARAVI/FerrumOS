@@ -90,8 +90,9 @@ class Serial:
     stream; `buf` is the not-yet-consumed suffix.
     """
 
-    def __init__(self, sock):
+    def __init__(self, sock, session=None):
         self.sock = sock
+        self.session = session
         self.sock.setblocking(False)
         self.buf = b""
         self.all = bytearray()
@@ -129,6 +130,17 @@ class Serial:
                     out = self.buf[: idx + len(needle)]
                     self.buf = self.buf[idx + len(needle):]
                     return out
+            # A guest that died (QEMU exit, host kill) can never produce the
+            # marker; waiting out a multi-minute timeout hides the real cause
+            # and, on a shared build host, looks like a slow guest.  Name it.
+            sess = self.session
+            if sess is not None and getattr(sess, "proc", None) is not None:
+                rc = sess.proc.poll()
+                if rc is not None:
+                    raise Fail(
+                        f"QEMU exited (status {rc}) while waiting for "
+                        f"{needle!r}; guest console tail:\n"
+                        + bytes(self.all[-8000:]).decode(errors="replace"))
             time.sleep(0.01)
         with self.lock:
             out = self.buf
@@ -370,7 +382,7 @@ class Session:
         self.stderr_file = open(self.stderr_path, "wb")
         self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
                                      stderr=self.stderr_file)
-        self.serial = Serial(connect_unix(self.serial_path, 300))
+        self.serial = Serial(connect_unix(self.serial_path, 300), session=self)
         self.monitor = Monitor(connect_unix(self.monitor_path, 300))
         self.qmp = QMP(connect_unix(self.qmp_path, 300))
         self._pick_tablet()
