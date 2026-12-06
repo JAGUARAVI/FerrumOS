@@ -419,6 +419,11 @@ static void write_plasma_config(void)
     snprintf(path, sizeof(path), "%s/plasma-org.kde.plasma.desktop-appletsrc",
              cfgdir);
     mkdir_p(cfgdir, 0755);
+    /* mkdir_p() only creates the parents of its argument; create the config
+     * directory itself too (the per-login override path is new). */
+    if (mkdir(cfgdir, 0755) != 0 && errno != EEXIST)
+        fprintf(stderr, "plasma-launch: mkdir %s: %s\n", cfgdir,
+                strerror(errno));
     int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) {
         fprintf(stderr, "plasma-launch: %s: %s\n", path, strerror(errno));
@@ -764,9 +769,13 @@ static int run_session(const char *parent_display)
         fflush(stdout);
         dump_log_tail("/tmp/plasma-kwin-probe.log", "KWIN-PROBE", 8);
         if (pst < 0 || !WIFEXITED(pst) || WEXITSTATUS(pst) != 0) {
-            printf("PLASMA-KWIN-UNAVAILABLE\n");
+            /* Advisory only.  The probe is a diagnostic: a hung `--version`
+             * says the loader/backend path is in trouble, but the real KWin
+             * start below is what decides the session.  Treating the probe
+             * timeout as fatal would turn a slow TCG child into a login
+             * failure with no second chance. */
+            printf("PLASMA-KWIN-PROBE-FAIL advisory=1\n");
             fflush(stdout);
-            return 1;
         }
     }
     pid_t activity = start_kactivitymanagerd("/tmp/plasma-activity.log");
