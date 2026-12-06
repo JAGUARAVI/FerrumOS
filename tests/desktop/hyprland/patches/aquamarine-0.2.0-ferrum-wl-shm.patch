@@ -273,7 +273,7 @@ index bd8fb5b..f8e8549 100644
  }
  
  eBackendType Aquamarine::CWaylandBackend::type() {
-@@ -82,6 +87,19 @@ bool Aquamarine::CWaylandBackend::start() {
+@@ -82,6 +87,27 @@ bool Aquamarine::CWaylandBackend::start() {
          return false;
      }
  
@@ -301,7 +301,7 @@ index bd8fb5b..f8e8549 100644
      waylandState.registry = makeShared<CCWlRegistry>((wl_proxy*)wl_display_get_registry(waylandState.display));
  
      backend->log(AQ_LOG_DEBUG, std::format("Got registry at 0x{:x}", (uintptr_t)waylandState.registry->resource()));
-@@ -93,22 +111,22 @@ bool Aquamarine::CWaylandBackend::start() {
+@@ -93,22 +113,22 @@ bool Aquamarine::CWaylandBackend::start() {
  
          if (NAME == "wl_seat") {
              TRACE(backend->log(AQ_LOG_TRACE, std::format("  > binding to global: {} (version {}) with id {}", name, 9, id)));
