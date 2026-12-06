@@ -51,3 +51,41 @@ set"; the four static steps above all passed before it.
   packaged paths are not claimed by this evidence.
 * Wall-clock numbers are QEMU TCG with the host at load 25-40 on 4 cores;
   they are not a performance claim.
+
+
+## Open blocker: a large FFS2 install can wedge the guest (2026-12-06)
+
+A clean fresh-target run of the full 21-package closure (with
+`FERRUM_PKG_INSTALL_TIMEOUT=7200` and a 1800 s per-command floor) installed
+these packages, measured with the guest's own timings:
+
+| package | guest wall-clock |
+|---|---|
+| base-01 | 307.6 s |
+| sysroot-01 | 185.0 s |
+| sysroot-02 | 230.2 s |
+| sysroot-03 | 527.0 s |
+| sysroot-04 | 825.0 s |
+| sysroot-05 | 1460.9 s |
+| sysroot-06 | **never completed** |
+
+During `sysroot-06` (97.4 MB, 325 files) the guest stopped making disk
+progress: the target image's mtime froze, `wchar` on the QEMU process stayed
+at 156.3 MB for 12+ minutes while host CPU stayed at ~19 %, and the serial
+console stopped answering — a newline and `run /bin/ps` produced no output at
+all for 30 s.  The same "no serial, no writes, spinning" pattern hit
+`python-01` twice in earlier long runs, and *not* when `python-01` was
+installed alone (318.9 s).  So the trigger is the accumulated install, not a
+particular package.
+
+This is a kernel/FFS2 issue (group-commit batch + serial-console wakeup), not
+a toolchain one, and it is **outside this lane's scope to fix safely**.  The
+honest status of the packaged closure is therefore: C/C++ compilers, sysroot
+and static archives install and are proven (the static C and C++ runs above);
+the remaining packages are not claimed end to end.
+
+Smallest next step: reproduce with the kernel's `ps`, `ffs2stat /disk` and a
+serial-console heartbeat *before* the wedge (e.g. `run /bin/ps` every 30 s
+from the harness) to capture whether the wedged task is in
+`SYS_FS_TXN`/`finish_batch`, the block layer's `poll_yield` path or the
+serial write, then cut the batch's dirty overlay at a bounded size.
