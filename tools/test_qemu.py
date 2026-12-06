@@ -252,23 +252,46 @@ class SerialLink:
             raise HarnessError(f"serial write failed: {exc}") from exc
 
     def wait_for(self, pattern: re.Pattern, start: int,
-                 timeout: float) -> tuple[bool, bool, str]:
+                 timeout: float, echo: str | None = None
+                 ) -> tuple[bool, bool, str]:
         """Wait until `pattern` matches raw[start:].
 
         Returns (matched, eof, output_text).  `output_text` is the stripped
         text from `start` to the end of the match, or to EOF / timeout.
+
+        When `echo` names the command line the caller just sent, the prompt
+        must appear *after* that echo.  A loaded TCG guest can emit the
+        previous command's prompt after the settle window; accepting it made
+        the command look like it produced no output and moved its real output
+        into the next case (the false `ls`/`wc` failures).  If the console
+        never echoes (a non-TTY path), fall back to the first prompt match.
         """
         deadline = time.monotonic() + timeout
+        echo_seen = False
         while True:
             with self.lock:
                 tail = bytes(self.raw[start:])
             text = strip_ansi(tail)
-            m = pattern.search(text)
+            if echo:
+                pos = text.find(echo)
+                if pos >= 0:
+                    echo_seen = True
+                    m = pattern.search(text, pos + len(echo))
+                else:
+                    m = None
+            else:
+                m = pattern.search(text)
             if m:
                 return True, self.eof, text[:m.end()]
             if self.eof:
                 return False, True, text
             if time.monotonic() >= deadline or interrupted():
+                if echo and not echo_seen:
+                    # Non-echoing console: accept a plain prompt match rather
+                    # than failing the case for a property it cannot show.
+                    m = pattern.search(text)
+                    if m:
+                        return True, self.eof, text[:m.end()]
                 return False, self.eof, text
             time.sleep(0.05)
 
@@ -647,7 +670,7 @@ def run_case(link: SerialLink, case: Case, timeout: float) -> Result:
     mark = link.mark()
     link.send(case.text, newline=True)
     matched, eof, output = link.wait_for(
-        link.prompt, mark, timeout=timeout)
+        link.prompt, mark, timeout=timeout, echo=case.text)
     res.output = output
 
     panic = find_panic(output)
