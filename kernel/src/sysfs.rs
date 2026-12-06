@@ -223,12 +223,12 @@ const K_KERNEL_HOSTNAME: u8 = 165;
 // Platform facts the real-hardware bring-up needs to read from userland:
 // firmware handoff, PCIe/ECAM, IOMMU state, and ACPI objects.  These are
 // generated from live kernel state, never placeholders.
-const K_PLATFORM_DIR: u8 = 26;
-const K_PLATFORM_IOMMU: u8 = 27;
-const K_PLATFORM_IOMMU_STATE: u8 = 28;
-const K_PLATFORM_IOMMU_UNITS: u8 = 29;
-const K_PLATFORM_IOMMU_DOMAINS: u8 = 30;
-const K_PLATFORM_PCIE_ECAM: u8 = 31;
+const K_PLATFORM_DIR: u8 = 70;
+const K_PLATFORM_IOMMU: u8 = 71;
+const K_PLATFORM_IOMMU_STATE: u8 = 72;
+const K_PLATFORM_IOMMU_UNITS: u8 = 73;
+const K_PLATFORM_IOMMU_DOMAINS: u8 = 74;
+const K_PLATFORM_PCIE_ECAM: u8 = 75;
 const K_PLATFORM_PCIE_DEVICES: u8 = 58;
 const K_PLATFORM_ACPI_SLEEP: u8 = 59;
 const K_PLATFORM_ACPI_OBJECTS: u8 = 60;
@@ -244,9 +244,9 @@ const K_BATTERY_UEVENT: u8 = 69;
 const K_KERNEL_MM_DIR: u8 = 166;
 const K_THP_ENABLED: u8 = 167;
 const K_THP_DEFRAG: u8 = 168;
-const K_THP_SHMEM_ENABLED: u8 = 29;
-const K_THP_USE_ZERO_PAGE: u8 = 30;
-const K_THP_HUGEPAGES_DIR: u8 = 31;
+const K_THP_SHMEM_ENABLED: u8 = 76;
+const K_THP_USE_ZERO_PAGE: u8 = 77;
+const K_THP_HUGEPAGES_DIR: u8 = 78;
 const K_THP_HUGEPAGES_COUNT: u8 = 180;
 const K_THP_HUGEPAGES_SIZE: u8 = 181;
 // Per-interface carrier state.
