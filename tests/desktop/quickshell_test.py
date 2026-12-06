@@ -861,6 +861,20 @@ def main() -> int:
         out(f"  PASS compositor background (40,{sh//2}) = {bg}")
 
         if not args.no_end4:
+            # The endpoint shell is still running and holds both the Wayland
+            # socket and the console.  Two QuickShell instances cannot share
+            # the console (the second's output never reaches the serial log)
+            # and the end-4 stage's markers would be indistinguishable from
+            # the endpoint's, so stop it first by pid.
+            out("== stop the endpoint panel")
+            r = cmd(s, "ps", 120)
+            m = re.search(rb"\b(\d+)\b[^\n]*quickshell", r)
+            if not m:
+                raise Fail("endpoint shell is not in `ps`; cannot stop it:\n"
+                           + r.decode(errors="replace")[-2000:])
+            cmd(s, f"kill {m.group(1).decode()}", 120)
+            time.sleep(3)
+
             out("== start the packaged end-4 (ii) configuration")
             start = len(all_text(s))
             text = run_until_marker(s, "linux-spawn /disk/bin/qs-session "

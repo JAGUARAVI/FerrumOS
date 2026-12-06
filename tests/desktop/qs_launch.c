@@ -62,9 +62,11 @@ static char *const ENV[] = {
     "FONTCONFIG_PATH=/disk/etc/fonts",
     "XKB_CONFIG_ROOT=/disk/share/xkb",
     /* QuickShell parses QT_LOGGING_RULES itself (QS_LOGGING_RULES is not a
-     * Qt variable); `scene` covers ShellRoot/proxy window creation, which is
-     * what a stall after the log header is inside. */
-    "QT_LOGGING_RULES=*=true",
+     * Qt variable).  Keep the set narrow: a serial console at 115200 baud is
+     * ~11 KiB/s, and category-everything turns the 988-file end-4 scan into
+     * minutes of console drain that is indistinguishable from a hang.  The
+     * panel's own FERRUM-QS markers are qml console.log and always show. */
+    "QT_LOGGING_RULES=qt.qpa.wayland=true;qt.scenegraph.general=true;quickshell.wayland=true",
     NULL,
 };
 
