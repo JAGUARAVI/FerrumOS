@@ -406,7 +406,7 @@ the same 256 MiB entry bound, 2 GiB total payload and a 2304 MiB package
 file.  The parser selects the bound set from the magic; a v1 manifest
 without a `format 2` line is still held to the v1 caps, and v2 records the
 format explicitly.  The `Pkg` record and manifest buffer live in a bounded
-32 MiB demand-zero mapping because two 8192-entry records do not fit on the
+16 MiB demand-zero mapping because two 8192-entry records do not fit on the
 2 MiB user stack.  The index (v3) and
 sidecar carry relation objects `{name, op, version}` with `op` in
 `>= > = < <=`; the v1 payload carries only the unique names.  Index v2

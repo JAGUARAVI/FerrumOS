@@ -92,12 +92,15 @@ const MAX_FILES_IN_MANIFEST: usize = MAX_ENTRIES;
 /// updates instead of six hundred thousand.
 const PAYLOAD_CHUNK: usize = 256 * 1024;
 /// Transaction scratch arena for the large `Pkg` records and manifest text.
-/// An 8192-entry `Pkg` is ~2.1 MiB, and an install holds two of them (the
-/// candidate and the installed record) plus manifest text, so keeping them on
-/// the 2 MiB user stack is not possible.  The arena is demand-zero, one
-/// mapping per process, and reset by an [`ArenaMark`] at the end of each
-/// command.
-const PKG_ARENA_SIZE: usize = 32 * 1024 * 1024;
+/// An 8192-entry `Pkg` is ~1.9 MiB, and an install holds two of them (the
+/// candidate and the installed record) plus 2 MiB manifest text, so keeping
+/// them on the 2 MiB user stack is not possible.  The arena is demand-zero,
+/// one mapping per process, and reset by an [`ArenaMark`] at the end of each
+/// command.  It must stay below the native user mmap window, which is
+/// `USER_MMAP_LIMIT - USER_MMAP_BASE` = 32 MiB - 4 KiB (`kernel/src/user.rs`);
+/// a 32 MiB request always fails with ENOMEM ("cannot map the transaction
+/// arena").  16 MiB holds two records and the manifest buffers with headroom.
+const PKG_ARENA_SIZE: usize = 16 * 1024 * 1024;
 
 /// Relation operators.  `REL_ANY` is the unconstrained v1 name form; the
 /// index/sidecar v3 object form carries one of the five explicit operators.
