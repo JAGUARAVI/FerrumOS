@@ -70,7 +70,11 @@ ACCENT = (0x8A, 0xA9, 0xFF)
 GREEN = (0x92, 0xDB, 0xB0)
 YELLOW = (0xF0, 0xCF, 0x9A)
 DOCK_MANTLE = (0x10, 0x14, 0x1F)
-FB_BG = (63, 63, 63)
+# The compositor paints a 32 px checkerboard when nothing covers a pixel:
+# 0x18_2028 and 0x20_2830 (user/wayland/compositor.rs).  A sample equal to
+# either is "the desktop painted nothing here", which is what the end-4 bar
+# check counts against.
+FB_BG = {(0x18, 0x20, 0x28), (0x20, 0x28, 0x30)}
 
 
 class Fail(Exception):
@@ -892,10 +896,11 @@ def main() -> int:
             top = [pixel(px3, sw3, x, 8) for x in range(40, sw3 - 40, 40)]
             mid = [pixel(px3, sw3, x, sh3 // 2) for x in
                    range(40, sw3 - 40, 40)]
-            non_bg = sum(1 for c in top if c != FB_BG)
+            non_bg = sum(1 for c in top if c not in FB_BG)
             if non_bg < len(top) * 3 // 4:
                 raise Fail(f"end-4 bar not painted: {non_bg}/{len(top)} "
-                           "top samples differ from the framebuffer")
+                           "top samples differ from the compositor "
+                           "background")
             out(f"  PASS end-4 bar strip painted ({non_bg}/{len(top)} "
                 f"samples, {len(set(top))} colours)")
             if len(set(mid)) == 1:
