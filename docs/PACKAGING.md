@@ -130,7 +130,7 @@ fallback), so one package shape serves both.
 The guest parser (`user/programs/pkg.rs`) selects the bound set from the
 magic; v1 manifests without a `format` line are still checked against the v1
 bounds.  The `Pkg` record (8192 entries / 1024 dirs, ~2.1 MiB) and the
-manifest text buffer live in a bounded 32 MiB demand-zero arena, not on the
+manifest text buffer live in a bounded 16 MiB demand-zero arena, not on the
 2 MiB user stack; an install holds two records (candidate and installed) at
 once.  Payload staging and transaction backups use 256 KiB writes (and the
 package parser 4 MiB write transactions) so one FFS2 COW commit covers many
