@@ -315,6 +315,45 @@ def cmd(s, line: str, timeout: float = 300) -> bytes:
     return wait_prompt(s, timeout)
 
 
+def boot_to_prompt(s, label: str, timeout: float = 1500,
+                   stall_after: float = 150.0) -> bytes:
+    """Wait for a responsive shell prompt, or declare the guest wedged.
+
+    On a heavily loaded shared host a TCG guest occasionally stops making
+    progress in early boot: the serial ends after the banner and QEMU
+    accumulates no CPU time.  That is an infrastructure stall, not a session
+    defect.  Detect it from QEMU's own CPU accounting and return early so the
+    caller can restart; a guest that is merely slow keeps accruing CPU time
+    and is still given the full timeout.
+    """
+    boot = b""
+    end = time.time() + timeout
+    last_cpu = None
+    last_cpu_at = time.time()
+    while time.time() < end:
+        boot += s.serial.read_until(b"ferrum:/#", 60)
+        if boot.rstrip().endswith(b"ferrum:/#"):
+            return boot
+        if b"FerrumOS" not in boot:
+            return boot
+        try:
+            with open(f"/proc/{s.proc.pid}/stat", "rb") as f:
+                fields = f.read().split()
+            cpu = int(fields[13]) + int(fields[14])
+        except (OSError, IndexError, ValueError, AttributeError):
+            cpu = None
+        now = time.time()
+        if cpu is not None:
+            if last_cpu is None or cpu != last_cpu:
+                last_cpu = cpu
+                last_cpu_at = now
+            elif now - last_cpu_at > stall_after:
+                out(f"  {label}: QEMU made no CPU progress for "
+                    f"{int(stall_after)} s; treating the boot as wedged")
+                return boot
+    return boot
+
+
 def shell_ready(s, label: str, timeout: float = 900) -> None:
     """Block until the fresh boot's shell actually runs a command.
 
@@ -620,14 +659,7 @@ def main() -> int:
             for attempt in range(3):
                 s = hypr.new_session(disk, args.keep, gpu)
                 s.start()
-                boot = b""
-                endb = time.time() + 900
-                while time.time() < endb:
-                    boot += s.serial.read_until(b"ferrum:/#", 120)
-                    if boot.rstrip().endswith(b"ferrum:/#"):
-                        break
-                    if b"FerrumOS" not in boot:
-                        break
+                boot = boot_to_prompt(s, "installer")
                 if b"FerrumOS" in boot and boot.rstrip().endswith(b"ferrum:/#"):
                     break
                 out(f"  installer boot attempt {attempt + 1} did not reach a "
@@ -654,14 +686,7 @@ def main() -> int:
             for attempt in range(3):
                 s = hypr.new_session(disk, args.keep, gpu)
                 s.start()
-                boot = b""
-                endb = time.time() + 900
-                while time.time() < endb:
-                    boot += s.serial.read_until(b"ferrum:/#", 120)
-                    if boot.rstrip().endswith(b"ferrum:/#"):
-                        break
-                    if b"FerrumOS" not in boot:
-                        break
+                boot = boot_to_prompt(s, "display manager")
                 if b"FerrumOS" in boot and boot.rstrip().endswith(b"ferrum:/#"):
                     break
                 last = boot.decode(errors="replace")[-2000:]
@@ -923,10 +948,35 @@ def main() -> int:
         # Its two-band palette (dark blue over green) and the white clock
         # strip must be visible in the QMP frame; that proves Hyprland
         # composited a layer-surface client, not just accepted the protocol.
+        def terms_mapped() -> bool:
+            text = bytes(s.serial.all)
+            return text.count(b"DE-TERM-MAP ") >= 2
+
         shot_bar = os.path.join(work, "hypr-bar.ppm")
         bar_hits = None
         blue = green_band = white = []
-        for _ in range(30):
+        for attempt in range(30):
+            # The nested compositor only re-renders damaged regions, and its
+            # output FBO can stay at the pre-bar frame after a layer-surface
+            # commit (observed as 67 bar draws with no bar pixel in the
+            # readback).  Nudge the pointer, and periodically toggle the
+            # workspace to force a full-output repaint; the bar is layer 2
+            # (top) and therefore survives a workspace switch.  The pixel
+            # assertion itself is unchanged.
+            s.qmp.abs(40, 40)
+            time.sleep(0.15)
+            s.qmp.abs(60, 60)
+            time.sleep(0.25)
+            # Only repaint once every toplevel has been configured: a
+            # workspace switch while the terminals are still waiting for
+            # their first xdg_surface.configure leaves them unconfigured in
+            # Hyprland's layout (observed once as two `de-term` windows with
+            # no DE-TERM-MAP and no client-list entry).
+            if attempt in (3, 8, 15, 22) and terms_mapped():
+                combo(s, "meta_l", "2")
+                time.sleep(0.6)
+                combo(s, "meta_l", "1")
+                time.sleep(0.9)
             s.qmp.screendump(shot_bar)
             bw, bh, bpx = w.read_ppm(shot_bar)
             blue = find_colour(bpx, bw, bh, (45, 90, 136), tol=10, step=2)
@@ -937,6 +987,8 @@ def main() -> int:
                 break
             time.sleep(0.8)
         if bar_hits is None:
+            if w.save_png(shot_bar, os.path.join(BUILD, "dm-hyprland-bar-fail.png")):
+                out("  wrote build/dm-hyprland-bar-fail.png")
             fail("QMP never showed the layer-shell bar palette "
                  f"(blue={len(blue)}, green={len(green_band)}, "
                  f"white={len(white)})")
@@ -959,6 +1011,15 @@ def main() -> int:
         # foot constructs its window asynchronously (font config, PTY, first
         # frame); under TCG it can take a minute after the helper's pid
         # marker.  Wait for it to appear instead of sampling once.
+        # Hyprland must configure each toplevel before it can map.  Under
+        # heavy TCG load that configure has been observed to stall for
+        # minutes; require it explicitly so a compositor stall is reported as
+        # such instead of as a missing client later on.
+        if not has_marker(s, b"DE-TERM-MAP w=", session_start, 420):
+            fail("Hyprland never sent the terminal an xdg_surface configure "
+                 "(no DE-TERM-MAP); Hyprland created the Window objects but "
+                 "left them unconfigured:\n"
+                 + all_text(s)[session_start:].decode(errors="replace")[-6000:])
         r = probe(s, "clients")
         for _ in range(48):
             # Both terminals must have mapped, not just the first.
@@ -1286,6 +1347,10 @@ def main() -> int:
         return 0
     except Exception as exc:  # noqa: BLE001
         out(f"DM-HYPRLAND: FAIL {exc}")
+        # A bare OSError here is usually a socket race during a QEMU restart;
+        # keep the traceback so it is not mistaken for a session defect.
+        import traceback
+        out(traceback.format_exc().rstrip())
         if s is not None:
             try:
                 tail = bytes(s.serial.all).decode("utf-8", "replace")

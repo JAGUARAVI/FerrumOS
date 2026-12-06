@@ -135,6 +135,14 @@ class Serial:
             self.buf = b""
         return out
 
+    def close(self) -> None:
+        """Stop the drain thread and close the console socket."""
+        self.closed = True
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
     def send(self, text: str, pace: float = 0.0, newline: bool = True):
         """Send one shell line.
 
@@ -424,6 +432,21 @@ class Session:
                 self.qmp.cmd("quit")
         except Exception:
             pass
+        # A wedged or already-dead guest can reset these sockets; closing them
+        # explicitly also stops the serial drain thread before the temp dir
+        # (and the QEMU process that owns it) is removed.
+        try:
+            if self.serial:
+                self.serial.close()
+        except Exception:
+            pass
+        for sock in ("qmp", "monitor"):
+            obj = getattr(self, sock, None)
+            try:
+                if obj is not None:
+                    obj.sock.close()
+            except Exception:
+                pass
         if self.proc and self.proc.poll() is None:
             self.proc.terminate()
             try:

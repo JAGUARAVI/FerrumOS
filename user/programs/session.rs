@@ -1062,7 +1062,7 @@ fn start_session(session_in: &Desktop, dry_run: bool, no_parent: bool, no_compos
             "/run/hypr".to_string()
         };
     }
-    if !compositor_runtime.is_empty() && !owned.compositor_socket.is_empty() {
+    if hyprland && !compositor_runtime.is_empty() && !owned.compositor_socket.is_empty() {
         let name = owned
             .compositor_socket
             .rsplit('/')
@@ -1105,30 +1105,36 @@ fn start_session(session_in: &Desktop, dry_run: bool, no_parent: bool, no_compos
         }
     }
     if !session.runtime_dir.is_empty() {
-        // A display-manager login supplies the freedesktop per-user runtime
-        // directory (/run/user/<uid>) and dm already created it with the
-        // account credentials.  The direct root-shell path has no DM, so fall
-        // back to the short socket directory when the per-user one cannot be
-        // created.  The client must never see a directory it cannot write.
-        let mut ok = if session.runtime_dir.starts_with("/run/user/") {
-            let _ = mkdir(b"/run/user");
+        if hyprland {
+            // A display-manager login supplies the freedesktop per-user
+            // runtime directory (/run/user/<uid>) and dm already created it
+            // with the account credentials.  The direct root-shell path has
+            // no DM, so fall back to the short socket directory.  The client
+            // must never see a directory it cannot write.
+            let mut ok = if session.runtime_dir.starts_with("/run/user/") {
+                let _ = mkdir(b"/run/user");
+                let _ = mkdir(session.runtime_dir.as_bytes());
+                let _ = chmod(session.runtime_dir.as_bytes(), 0o700);
+                path_exists(&session.runtime_dir)
+            } else {
+                false
+            };
+            if !ok && !session.socket_dir.is_empty() {
+                let _ = mkdir(session.socket_dir.as_bytes());
+                let _ = chmod(session.socket_dir.as_bytes(), 0o700);
+                if path_exists(&session.socket_dir) {
+                    ok = true;
+                    set_env(&mut env, "XDG_RUNTIME_DIR", &session.socket_dir);
+                }
+            }
+            if !ok {
+                set_env(&mut env, "XDG_RUNTIME_DIR", &session.runtime_dir);
+            }
+        } else {
+            // Historical contract: `--runtime-dir` is both the launcher's
+            // XDG_RUNTIME_DIR and the compositor socket directory.
             let _ = mkdir(session.runtime_dir.as_bytes());
             let _ = chmod(session.runtime_dir.as_bytes(), 0o700);
-            path_exists(&session.runtime_dir)
-        } else {
-            false
-        };
-        if !ok {
-            let _ = mkdir(session.runtime_dir.as_bytes());
-            let _ = chmod(session.runtime_dir.as_bytes(), 0o700);
-            ok = path_exists(&session.runtime_dir);
-        }
-        if !ok && !session.socket_dir.is_empty() {
-            // The caller's --runtime-dir is the writable short directory.
-            let _ = mkdir(session.socket_dir.as_bytes());
-            let _ = chmod(session.socket_dir.as_bytes(), 0o700);
-            set_env(&mut env, "XDG_RUNTIME_DIR", &session.socket_dir);
-        } else {
             set_env(&mut env, "XDG_RUNTIME_DIR", &session.runtime_dir);
         }
     }
@@ -1197,7 +1203,10 @@ fn start_session(session_in: &Desktop, dry_run: bool, no_parent: bool, no_compos
         // path, so relay the broker to that well-known path only when this is
         // a user session (the DM's root system bus is never replaced).
         let mut sock = declared.clone();
-        let bus_root = if !session.socket_dir.is_empty() {
+        // A descriptor that opts into the per-user runtime keeps its bus in
+        // the short socket directory (the historical single directory for
+        // every other session).
+        let bus_root = if hyprland && !session.socket_dir.is_empty() {
             session.socket_dir.clone()
         } else {
             session.runtime_dir.clone()

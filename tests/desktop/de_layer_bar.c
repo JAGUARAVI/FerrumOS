@@ -50,6 +50,7 @@ struct bar {
     struct wl_compositor *compositor;
     struct wl_shm *shm;
     struct zwlr_layer_shell_v1 *layer_shell;
+    struct wl_output *output;
     struct wl_surface *surface;
     struct zwlr_layer_surface_v1 *layer;
     struct wl_buffer *buffer;
@@ -187,6 +188,12 @@ static void registry_global(void *data, struct wl_registry *reg, uint32_t name,
         b->layer_shell = wl_registry_bind(reg, name,
                                           &zwlr_layer_shell_v1_interface,
                                           version < 4 ? version : 4);
+    } else if (strcmp(interface, wl_output_interface.name) == 0 && !b->output) {
+        /* Hyprland enters a surface onto a monitor only for clients that
+         * have bound that monitor's wl_output; bind it like any real
+         * desktop client so the layer surface is assigned to the output. */
+        b->output = wl_registry_bind(reg, name, &wl_output_interface, 1);
+        logline("DE-BAR-OUTPUT bound wl_output name=%u version=%u", name, version);
     }
 }
 

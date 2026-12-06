@@ -1300,6 +1300,27 @@ mistaken for the replacement greeter closing its socket and restart it.
 The gate asserts the returned greeter's card/field/button pixels and then
 uses that greeter's Power off control, not a serial-side logind call.
 
+The nested path has one observed presentation limit: the native parent
+composites only damaged regions, and Hyprland's output FBO readback can keep
+a pre-layer-surface frame even while the bar commits new buffers (one run
+showed 67 `DE-BAR-DRAW` frames and zero bar pixels in the readback; three
+other runs had the palette in 131-622 frames).  The layer shell itself is
+correct, and a pointer nudge plus a workspace toggle forces the full-output
+repaint the gate then judges.  This is a frame-damage/readback artefact of
+the nested `wl_shm` path, not a claim of correct damage tracking.
+
+One protocol detail matters for raw (non-toolkit) clients: Hyprland 0.42
+records the surfaces it can enter onto a monitor through
+`CWLSurfaceResource::enter()`, which returns early with
+`[ERR] [WLCompositor] Cannot enter surface ... client hasn't bound the
+output` when the client has not bound that monitor's `wl_output`.  A client
+in that state is never sent `xdg_surface.configure` (toplevel) or an
+arrange (layer surface), so it can create windows that never map.  GTK
+clients bind outputs themselves, which is why the packaged session shell
+always mapped while the in-tree `de-term`/`de-layer-bar` intermittently did
+not; both now bind `wl_output` explicitly.  This is the same requirement
+the native compositor documents for its own clients.
+
 Non-claims: this is a nested `wl_shm` presentation session; the GPU path is
 Mesa virgl on the virtio-gpu render node with an explicit CPU FBO readback,
 not dmabuf import/presentation or DRM scanout.  The bar is a real
@@ -1807,7 +1828,21 @@ greeter`, returned-greeter pixels, `PASS returned greeter painted after
 logout`, `PASS logind session count is 0 after logout`, `PASS returned
 greeter Power off reached logind`, `PASS QEMU exited after logind PowerOff`,
 `PASS post-install FFS2 check`, `PASS post-poweroff FFS2 check`,
-`DM-HYPRLAND: PASS`.
+`DM-HYPRLAND: PASS`.  A later 2026-12-05 rerun (exit 0) also asserted the
+scoped runtime contract: `DM-SESSION-ENV ... runtime=/run/user/1000`,
+`DM-SESSION-PAM-ENV XDG_RUNTIME_DIR=/run/user/1000`,
+`SESSION-COMPOSITOR-READY socket=/run/hypr/wayland-1` and
+`SESSION-START id=hyprland ... display=/run/hypr/wayland-1`, with the
+session bus left at `/tmp/ferrum-dm-session/run-<pid>/bus`.
+
+A third 2026-12-05 run (exit 0) exercised the gate's infrastructure
+recovery: on a host running several TCG guests, the display-manager boot
+stopped accumulating QEMU CPU time and the gate reported
+`display manager: QEMU made no CPU progress for 150 s; treating the boot as
+wedged`, restarted the guest, and then passed every session assertion from
+`PASS display-manager boot shell is responsive` onward.  That retry is not a
+relaxed assertion: each attempt must still reach a responsive shell and the
+full marker chain.
 
 The `make` run also exercises the prerequisite graph: `hyprland-stage`
 reuses the prefix only when the recorded port-patch hash matches, and the

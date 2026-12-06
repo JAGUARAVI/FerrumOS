@@ -56,6 +56,13 @@ struct term {
     struct wl_compositor *compositor;
     struct wl_shm *shm;
     struct wl_seat *seat;
+    /* Hyprland 0.42 enters a wl_surface onto a monitor only for clients that
+     * have bound that monitor's wl_output; without it, enter() logs
+     * "client hasn't bound the output" and the toplevel is never configured
+     * (no xdg_surface.configure, so it can never map).  A plain wl_shm
+     * client such as this one must bind wl_output itself; GTK does it for
+     * the session shell, which is why that one always worked. */
+    struct wl_output *output;
     struct wl_keyboard *keyboard;
     struct xdg_wm_base *wm_base;
     struct wl_surface *surface;
@@ -455,6 +462,9 @@ static void registry_global(void *data, struct wl_registry *reg, uint32_t name,
     } else if (strcmp(iface, xdg_wm_base_interface.name) == 0) {
         t->wm_base = wl_registry_bind(reg, name, &xdg_wm_base_interface, 1);
         xdg_wm_base_add_listener(t->wm_base, &wm_listener, t);
+    } else if (strcmp(iface, wl_output_interface.name) == 0 && !t->output) {
+        t->output = wl_registry_bind(reg, name, &wl_output_interface, 1);
+        logline("DE-TERM-OUTPUT bound wl_output name=%u version=%u", name, version);
     }
 }
 
@@ -503,7 +513,22 @@ int main(void)
     /* Main loop: Wayland events plus PTY output polled together. */
     t.configured = 1;
     int rounds = 0;
+    int reconfigure_at = 25;
+    int reconfigure_count = 0;
     while (t.configured && rounds++ < 20000) {
+        /* Hyprland can create the Window and predict its size before the
+         * monitor/workspace arrangement is finished, and then not send the
+         * first xdg_surface.configure.  An initial commit is normally enough
+         * to be configured; re-commit while the surface is still unmapped so
+         * a lost/not-yet-processed initial commit is retried instead of
+         * leaving a permanent unmapped toplevel. */
+        if (!t.mapped && reconfigure_count < 20 && rounds >= reconfigure_at) {
+            reconfigure_count++;
+            reconfigure_at = rounds + 25;
+            logline("DE-TERM-RECONFIGURE attempt=%d round=%d",
+                    reconfigure_count, rounds);
+            wl_surface_commit(t.surface);
+        }
         struct pollfd fds[2] = {
             { .fd = wl_display_get_fd(t.display), .events = POLLIN },
             { .fd = t.master_fd, .events = POLLIN },

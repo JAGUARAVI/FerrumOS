@@ -113,6 +113,7 @@ git_clone https://github.com/hyprwm/hyprcursor.git v0.1.9 hyprcursor-0.1.9
 build_cmake hyprutils-0.2.6
 build_cmake hyprlang-0.5.3
 git -C "$SRC/hyprcursor-0.1.9" reset --hard -q HEAD
+git -C "$SRC/hyprcursor-0.1.9" clean -fdq
 git -C "$SRC/hyprcursor-0.1.9" apply "$PATCHES/hyprcursor-0.1.9-ferrum-no-svg.patch"
 build_cmake hyprcursor-0.1.9
 
@@ -125,6 +126,7 @@ meson install -C "$SRC/build-hlproto" >/dev/null
 
 git_clone https://github.com/hyprwm/aquamarine.git v0.2.0 aquamarine-0.2.0
 git -C "$SRC/aquamarine-0.2.0" reset --hard -q HEAD
+git -C "$SRC/aquamarine-0.2.0" clean -fdq
 git -C "$SRC/aquamarine-0.2.0" apply "$PATCHES/aquamarine-0.2.0-ferrum-wl-shm.patch"
 # Aquamarine's 0.4 scanner is installed in its own prefix.
 PATH="$SRC/scanner46/bin:$PATH" configure_cmake "$SRC/aquamarine-0.2.0" \
@@ -136,6 +138,7 @@ PATH="$SRC/scanner46/bin:$PATH" cmake --install "$SRC/build-aquamarine" >/dev/nu
 
 git_clone https://github.com/hyprwm/Hyprland.git v0.42.0 Hyprland-0.42.0
 git -C "$SRC/Hyprland-0.42.0" reset --hard -q HEAD
+git -C "$SRC/Hyprland-0.42.0" clean -fdq
 git -C "$SRC/Hyprland-0.42.0" apply "$PATCHES/hyprland-0.42.0-ferrum-software-renderer.patch"
 if [ ! -d "$SRC/Hyprland-0.42.0/subprojects/udis86/.git" ]; then
     git_clone_commit https://github.com/canihavesomecoffee/udis86.git \
