@@ -43,6 +43,11 @@ WRITE = os.path.join(ROOT, "ffs2", "target", "release", "ffs2-write")
 READ = os.path.join(ROOT, "ffs2", "target", "release", "ffs2-read")
 
 PROMPT = rb"ferrum:[^\r\n]*# "
+# Boot window for each guest.  A shared TCG builder can spend minutes in the
+# loader/FAT/FFS2 init under load, and `read_until` returns b"" on timeout, so
+# a too-small window reports every later marker as "missing ... got: <empty>"
+# instead of a real mismatch.  CI keeps 240 s; a contended host raises it.
+BOOT_TIMEOUT = float(os.environ.get("FERRUM_BOOT_TIMEOUT", "240"))
 ANSI = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
 PANIC = re.compile(r"PANIC|EXCEPTION|triple fault", re.I)
 
@@ -493,7 +498,7 @@ def session_valid_ata(fx, bad, notes, failures):
     q = Qemu([(1, bad["bad_crc.img"]), (2, bad["bad_magic.img"]), (3, fx["good"])])
     q.start()
     try:
-        boot = strip(q.read_until(PROMPT, 240))
+        boot = strip(q.read_until(PROMPT, BOOT_TIMEOUT))
         for marker in ("FerrumFS2 mounted at /disk", "FAT32 mounted read-only at /esp"):
             expect(failures, boot, marker, "boot")
         notes.append("ATA boot: /disk and /esp mounted")
@@ -612,7 +617,7 @@ def session_corrupt_trees(bad, notes, failures):
               (3, bad["bad_cycle.img"])])
     q.start()
     try:
-        boot = strip(q.read_until(PROMPT, 240))
+        boot = strip(q.read_until(PROMPT, BOOT_TIMEOUT))
         expect(failures, boot, "FerrumFS2 mounted at /disk", "boot")
         for dev, img, label in (
             ("ata0s", "bad_version", "bad version"),
@@ -635,7 +640,7 @@ def session_partition_and_extent(bad, part_img, notes, failures):
               (3, part_img)])
     q.start()
     try:
-        boot = strip(q.read_until(PROMPT, 240))
+        boot = strip(q.read_until(PROMPT, BOOT_TIMEOUT))
         expect(failures, boot, "FerrumFS2 mounted at /disk", "boot")
         out = q.send("mount ata0s /mnt/bad-extent -t ffs2")
         expect(failures, out, "Corrupt", "out-of-range extent")
@@ -663,7 +668,7 @@ def session_ahci_nvme(fx, work, notes, failures):
     q = Qemu([(1, ahci)], nvme=nvme, machine="q35")
     q.start()
     try:
-        boot = strip(q.read_until(PROMPT, 240))
+        boot = strip(q.read_until(PROMPT, BOOT_TIMEOUT))
         for marker in ("AHCI", "NVMe"):
             if marker.lower() not in boot.lower():
                 failures.append(f"q35 boot missing {marker!r}")
