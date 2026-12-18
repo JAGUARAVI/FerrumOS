@@ -48,6 +48,13 @@ user_pref("media.hardware-video-decoding.enabled", false);
 user_pref("widget.wayland.fractional-scale.enabled", false);
 user_pref("widget.wayland.session-management.enabled", false);
 user_pref("widget.gtk.global-menu.wayland.enabled", false);
+// QEMU user-net has no globally routable IPv6 and the gate's external loads
+// use the slirp IPv4 DNS (10.0.2.3).  Without these, Firefox's AAAA/DoH/QUIC
+// attempts turn an otherwise working external HTTPS load into "Problem
+// loading page" (verified on https://example.com and https://www.youtube.com).
+user_pref("network.dns.disableIPv6", true);
+user_pref("network.trr.mode", 5);
+user_pref("network.http.http3.enable", false);
 user_pref("browser.startup.page", 0);
 user_pref("browser.newtabpage.enabled", false);
 user_pref("browser.startup.homepage", "about:blank");

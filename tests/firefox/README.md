@@ -632,6 +632,36 @@ HTTP/2/HTTP/3, redirects beyond one 302, proxy/PAC, HSTS, or a general
 network-stack audit.  The error page is proven by the failed handshake and
 the absence of the fixture, not by reading its text.
 
+### External HTTPS on the QEMU test bench (manual probe, 2026-12-18)
+
+The window image's profile left Firefox's AAAA/DoH/HTTP3 paths enabled.
+QEMU user-net has no globally routable IPv6, so an external load failed with
+Firefox's "Problem loading page" even though the guest's IPv4 DNS, UDP, TCP
+and TLS paths worked (the native browser loads `https://example.com/` on the
+same image; see `make test-browser-external`).
+
+The guest DNS server is the slirp IPv4 resolver (`10.0.2.3`).  The test
+profile now sets:
+
+```js
+user_pref("network.dns.disableIPv6", true);
+user_pref("network.trr.mode", 5);
+user_pref("network.http.http3.enable", false);
+```
+
+With those prefs, a manual BIOS/q35/TCG boot of the browser-full window image
+(`firefox-window-net-bios.img`, e1000 user-net) rendered
+`https://example.com/` as a real page (tab title `Example Domain`, content
+pixels, multilingual text), and loaded `https://www.youtube.com/` with tab
+title `YouTube`.  The YouTube SPA content area was still blank after four
+minutes under TCG, so this is **not** a YouTube playback, media or
+render-parity claim, and no committed gate has been rerun with the prefs yet.
+It does establish that the earlier external failure was Firefox's IPv6/DoH/
+HTTP3 preference path, not the QEMU user-net backend.
+
+The same prefs are emitted by `compat/firefox/stage-profile.py` and appended
+to the window profile by `tests/firefox/window-prefs.js`.
+
 ### Guest NSS client-certificate gate (`window-nss`, PASS 2026-11-30)
 
 `make test-firefox-window-nss` builds a disposable image whose profile has a

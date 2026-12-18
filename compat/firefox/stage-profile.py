@@ -106,6 +106,14 @@ user_pref("media.cubeb.backend", "null");
 user_pref("network.captive-portal-service.enabled", false);
 user_pref("network.connectivity-service.enabled", false);
 user_pref("network.dns.disablePrefetch", true);
+// The QEMU user-net test bench has no globally routable IPv6: DNS AAAA
+// answers are unreachable and Happy Eyeballs turns every external load into a
+// stall/failure.  System DNS (10.0.2.3) is IPv4, DoH adds an unreachable
+// dependency, and HTTP/3 is not needed to prove the TCP/TLS path.  These are
+// test-profile prefs, not a hardware IPv6 policy.
+user_pref("network.dns.disableIPv6", true);
+user_pref("network.trr.mode", 5);
+user_pref("network.http.http3.enable", false);
 user_pref("network.prefetch-next", false);
 user_pref("security.enterprise_roots.enabled", false);
 user_pref("security.OCSP.enabled", 0);
