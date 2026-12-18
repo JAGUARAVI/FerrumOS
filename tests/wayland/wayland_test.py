@@ -278,7 +278,7 @@ class QMP:
 class Session:
     def __init__(self, image: str, virtio: bool, keep: bool = False,
                  disk_if: str = "ide", guestfwd=None, gpu: str = "2d",
-                 uefi: bool = False, extra_qemu=None):
+                 uefi: bool = False, extra_qemu=None, nic: str | None = None):
         self.dir = tempfile.mkdtemp(
             prefix=os.environ.get("FERRUM_QEMU_TMP_PREFIX", "ferrum-wayland-"))
         self.keep = keep
@@ -297,6 +297,16 @@ class Session:
         # mounts the same FFS2 partition.
         self.disk_if = disk_if
         self.guestfwd = guestfwd
+        # Real desktop sessions need the same NIC the shipped `make run`
+        # machine has: without it the guest logs "no usable PCI NIC -
+        # networking disabled" and a browser launched from the GUI cannot
+        # reach a network at all.  `nic` is the exact QEMU `-nic` value;
+        # `"none"` keeps a gate isolated (Settings supplies its own netdev).
+        # `FERRUM_GUI_NIC=none` restores the old isolated default for a
+        # single run.
+        self.nic = (nic if nic is not None
+                    else os.environ.get("FERRUM_GUI_NIC",
+                                        "user,model=e1000"))
         # "2d" is the historical virtio-gpu-pci scanout.  "gl" selects
         # virtio-gpu-gl-pci + egl-headless so the guest gets a virgl render
         # node; "auto" uses GL only when tests/gpu/virgl_host.py proves the
@@ -334,10 +344,11 @@ class Session:
             "-serial", serial_chardev,
             "-monitor", f"unix:{self.monitor_path},server=on,wait=off",
             "-qmp", f"unix:{self.qmp_path},server=on,wait=off",
-            "-nic", "none" if not self.guestfwd else
-            "user,model=e1000,host=10.0.2.254," + ",".join(
-                f"guestfwd=tcp:10.0.2.2:{g}-cmd:{shutil.which('nc') or '/usr/bin/nc'} 127.0.0.2 {h}"
-                for g, h in self.guestfwd),
+            "-nic", (self.nic if not self.guestfwd else
+                     "user,model=e1000,host=10.0.2.254," + ",".join(
+                         f"guestfwd=tcp:10.0.2.2:{g}-cmd:"
+                         f"{shutil.which('nc') or '/usr/bin/nc'} 127.0.0.2 {h}"
+                         for g, h in self.guestfwd)),
             "-device", "virtio-tablet-pci",
         ]
         cmd += self.extra_qemu

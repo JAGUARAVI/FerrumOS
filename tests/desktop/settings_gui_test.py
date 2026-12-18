@@ -67,10 +67,10 @@ def fail(msg: str) -> None:
 class NetSession(w.Session):
     """Desktop Session plus an e1000 NIC on QEMU user-net.
 
-    `tests/wayland/wayland_test.py` deliberately boots with `-nic none`; the
-    Settings gate needs a real link so `SYS_NETCTL` GET/DHCP/SET and the
-    DHCP<->static Apply path are exercised.  Everything else (q35,
-    virtio-gpu, virtio-tablet, QMP, serial) matches that harness.
+    This gate supplies its own `-netdev`/`-device` pair (rather than the
+    shared Session NIC) so it can prove the exact QEMU user-net topology the
+    Settings DHCP/static Apply path edits.  Everything else (q35,
+    virtio-gpu, virtio-tablet, QMP, serial) matches the shared harness.
     """
 
     def start(self):

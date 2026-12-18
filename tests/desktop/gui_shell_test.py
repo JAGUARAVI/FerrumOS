@@ -204,9 +204,11 @@ def check_desktop(s, stage: str, out_w: int, out_h: int, transcript: list,
         if wid is None:
             fail(f"{stage}: focused window {name!r} id={model_id} has no "
                  f"DESKTOP-WINDOW record")
-        # Wait for the focused surface's *tiled* map: the desktop creates it
-        # floating first, then the compositor configures it to the cell size
-        # and the client re-maps at the tile origin.  Matching the tile height
+        # Wait for the compositor's tiled-geometry record for the focused
+        # surface.  The desktop creates the window floating and the surface
+        # stays mapped while it is configured to the cell size, so there is
+        # deliberately no second WAYLAND-MAP; WAYLAND-TILE is the record that
+        # carries the real x/y/w/h after the layout.  Matching the tile height
         # avoids sampling the stale floating position.
         top = 48
         tm = re.search(rb"WAYLAND-TILING enabled gap=\d+ border=\d+ top=(\d+)",
@@ -214,7 +216,8 @@ def check_desktop(s, stage: str, out_w: int, out_h: int, transcript: list,
         if tm is not None:
             top = int(tm.group(1))
         tile_h = out_h - top - 2 * gap - 2 * border
-        pat = (rb"WAYLAND-MAP client=0 surface=%d x=(-?\d+) y=(-?\d+) "
+        pat = (rb'WAYLAND-TILE client=0 toplevel=\d+ surface=%d '
+               rb'title="[^"]*" ws=\d+ seq=\d+ x=(-?\d+) y=(-?\d+) '
                rb"w=(\d+) h=(\d+)" % wid)
         end = time.time() + 90
         wm = None
