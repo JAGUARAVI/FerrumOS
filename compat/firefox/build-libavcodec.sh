@@ -6,8 +6,9 @@
 # /disk/firefox, /disk/lib and /disk/lib64 only, so a host /usr/lib libavcodec
 # is not usable inside the sandbox.  This script builds a small, real FFmpeg
 # 7.1 (libavcodec.so.61) from the pinned upstream tarball with the PCM/PCM-WAV
-# decoders the audio gate needs, plus enough common audio decoders for a
-# useful probe, and stages the three resulting DSOs.
+# decoders the audio gate needs, common audio decoders, and the video decoders
+# (H.264/AAC MP4 plus VP8/VP9/AV1) the YouTube/media playback path uses, and
+# stages the three resulting DSOs.
 #
 # It is deliberately *not* a Firefox-specific codec reimplementation: the
 # libraries are unmodified upstream FFmpeg, built for x86_64-linux-gnu.  The
@@ -72,7 +73,8 @@ cd "$WORK"
     --disable-network --disable-everything --disable-x86asm \
     --disable-autodetect --disable-libdrm --disable-vaapi \
     --disable-vdpau --disable-vulkan \
-    --enable-decoder=pcm_s16le,pcm_u8,pcm_s24le,pcm_s32le,pcm_f32le,pcm_f64le,mp3,flac,vorbis,opus \
+    --enable-decoder=pcm_s16le,pcm_u8,pcm_s24le,pcm_s32le,pcm_f32le,pcm_f64le,mp3,flac,vorbis,opus,h264,aac,vp8,vp9,av1 \
+    --enable-parser=h264,aac,av1 \
     --enable-swresample --enable-shared --disable-static --enable-pic \
     > "$CACHE/configure.log" 2>&1
 make -j"$(nproc)" > "$CACHE/make.log" 2>&1
@@ -104,7 +106,8 @@ manifest = {
         "--disable-autodetect --disable-libdrm --disable-vaapi "
         "--disable-vdpau --disable-vulkan "
         "--enable-decoder=pcm_s16le,pcm_u8,pcm_s24le,pcm_s32le,pcm_f32le,"
-        "pcm_f64le,mp3,flac,vorbis,opus --enable-swresample --enable-shared "
+        "pcm_f64le,mp3,flac,vorbis,opus,h264,aac,vp8,vp9,av1 "
+        "--enable-parser=h264,aac,av1 --enable-swresample --enable-shared "
         "--disable-static --enable-pic"),
     "libs": libs,
     "why": (

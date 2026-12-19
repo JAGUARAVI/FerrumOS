@@ -16,6 +16,10 @@ user_pref("security.sandbox.content.level", 3);
 // certificate verification is unchanged.
 user_pref("security.default_personal_cert", "Select Automatically");
 user_pref("media.cubeb.sandbox", true);
+// Disposable test profile: media fixtures and page-load gates start muted
+// autoplay without a synthetic click; playback still needs the real decoders.
+user_pref("media.autoplay.default", 0);
+user_pref("media.autoplay.blocking_policy", 0);
 // Diagnostic-only content-viewport probe (FERRUM_FIREFOX_PAGE_DIMS=1): the
 // probe fixture reports window.innerWidth/Height from the content process via
 // dump(), which needs this pref.  Harmless in the gate path, which never loads
@@ -37,6 +41,11 @@ user_pref("security.sandbox.content.read_path_whitelist",
           "/disk/fonts/,/disk/etc/fonts/,/disk/etc/fonts.conf,/tmp/fc-cache/,/disk/window-page.html,/disk/window-input.html");
 user_pref("security.sandbox.content.write_path_whitelist",
           "/tmp/fc-cache/,/tmp/cache/");
+// Software-rendered TCG: stop CSS shimmer animations and bound the refresh
+// driver so a loading page does not spend the whole vCPU repainting.  These
+// are disposable-window test-profile prefs; KVM/hardware runs can lift them.
+user_pref("ui.prefersReducedMotion", 1);
+user_pref("layout.frame_rate", 30);
 user_pref("gfx.webrender.software", true);
 user_pref("gfx.webrender.software.opengl", false);
 user_pref("gfx.webrender.compositor", false);

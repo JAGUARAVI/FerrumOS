@@ -652,15 +652,36 @@ user_pref("network.http.http3.enable", false);
 With those prefs, a manual BIOS/q35/TCG boot of the browser-full window image
 (`firefox-window-net-bios.img`, e1000 user-net) rendered
 `https://example.com/` as a real page (tab title `Example Domain`, content
-pixels, multilingual text), and loaded `https://www.youtube.com/` with tab
-title `YouTube`.  The YouTube SPA content area was still blank after four
-minutes under TCG, so this is **not** a YouTube playback, media or
-render-parity claim, and no committed gate has been rerun with the prefs yet.
-It does establish that the earlier external failure was Firefox's IPv6/DoH/
-HTTP3 preference path, not the QEMU user-net backend.
+pixels, multilingual text), and loaded `https://www.youtube.com/`.
 
-The same prefs are emitted by `compat/firefox/stage-profile.py` and appended
-to the window profile by `tests/firefox/window-prefs.js`.
+The earlier "blank after four minutes" observation was premature.  Under TCG
+the YouTube app shell first paints a loading skeleton and later replaces it:
+with the RAM profile copied to `/tmp/profile` (avoiding multi-second FFS2
+profile commits), `FERRUM_FIREFOX_TCG_TB=1024`, and the reduced-motion /
+30 Hz test-profile prefs, the homepage fully rendered (logo, search bar,
+sign-in button, feed message) and the watch page rendered the player
+container, video title, channel and recommendation thumbnails.  YouTube's
+player then refused this host's IP with **"Sign in to confirm you're not a
+bot"** on both the watch page and a normal page-referred embed.  That is a
+YouTube server-side anti-abuse response, not a FerrumOS failure; YouTube
+playback is therefore **not** claimed.  No committed gate has been rerun with
+the network prefs yet.
+
+**Media decoder fix (2026-12-19).** The pinned FFmpeg DSOs were previously
+built audio-only, so Firefox's H.264/AAC MP4 path failed with
+`no decoder found for video/avc` / `audio/mp4a-latm`.
+`compat/firefox/build-libavcodec.sh` now also enables the `h264`, `aac`,
+`vp8`, `vp9` and `av1` decoders and the `h264`, `aac`, `av1` parsers.
+`window_image.py` stages those DSOs under `/lib` for every window/desktop
+image (not only `with_audio`) and includes their hashes in the image
+signature.  A 4 s local H.264/AAC MP4 served over HTTP played in the real
+Firefox window on a fresh integration2-built image: the page's muted autoplay
+`playing` event set the toplevel title to `MEDIA-LOCAL-OK`, QMP frames showed
+the test pattern pixels, and the serial log had no decode errors.  This is a
+manual probe; a dedicated media gate is still future work.
+
+The same network prefs are emitted by `compat/firefox/stage-profile.py` and
+appended to the window profile by `tests/firefox/window-prefs.js`.
 
 ### Guest NSS client-certificate gate (`window-nss`, PASS 2026-11-30)
 

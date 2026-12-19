@@ -22,6 +22,10 @@ python3 compat/firefox/stage-libs.py
 #    (host certutil/modutil; falls back to text-only only with a warning)
 python3 compat/firefox/stage-profile.py
 
+# 3b. pinned FFmpeg 7.1 DSOs under stage/ffmpeg/ (real decoders: PCM/MP3/
+#     FLAC/Vorbis/Opus plus H.264/AAC/VP8/VP9/AV1; required by window images)
+compat/firefox/build-libavcodec.sh
+
 # 4. 2 GiB sparse hybrid image: 64 MiB ESP + 1.5 GiB FFS2, kernel after
 #    the FS tail, bundle + libs + profile + local test page
 make kernel bios esp

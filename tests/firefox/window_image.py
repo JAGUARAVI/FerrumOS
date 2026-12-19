@@ -392,7 +392,10 @@ def extra_files(with_desktop: bool = False,
             (PULSEAUDIO, "/bin/pulseaudio"),
         ]
         files += pulse_runtime_files()
-        files += ffmpeg_runtime_files()
+    # Every window/desktop image gets the real FFmpeg DSOs: the media utility
+    # process needs them for H.264/AAC playback (YouTube/media pages), not
+    # just for the audio gate.  The pinned build now enables those decoders.
+    files += ffmpeg_runtime_files()
     if ram_profile_root:
         files += ram_profile_files(ram_profile_root)
     # make_image rejects duplicate guest paths; keep the first occurrence.
@@ -477,12 +480,12 @@ def signature(test_ca: str | None = None, with_audio: bool = False,
             "pulse_libs_sha256": hashlib.sha256(
                 "\n".join(f"{guest}:{sha256_file(src)}"
                           for src, guest in pulse_runtime_files()
-                          ).encode()).hexdigest(),
-            "ffmpeg_libs_sha256": hashlib.sha256(
-                "\n".join(f"{guest}:{sha256_file(src)}"
-                          for src, guest in ffmpeg_runtime_files()
                           ).encode()).hexdigest()}
            if with_audio else {}),
+        "ffmpeg_libs_sha256": hashlib.sha256(
+            "\n".join(f"{guest}:{sha256_file(src)}"
+                      for src, guest in ffmpeg_runtime_files()
+                      ).encode()).hexdigest(),
     }
 
 
