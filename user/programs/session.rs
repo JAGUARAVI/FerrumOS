@@ -1011,6 +1011,28 @@ fn start_x11_session(
     if code == 0 { 0 } else { 5 }
 }
 
+/// Name passed to a compositor's own `--socket[=]NAME` option, if any.
+/// A relative name is created under the launcher's XDG_RUNTIME_DIR, so when
+/// a display manager supplies a per-login `--runtime-dir` override the
+/// expected compositor socket must be rebased onto that directory too.
+fn compositor_socket_option(command: &str) -> Option<String> {
+    let mut toks = command.split_whitespace();
+    while let Some(tok) = toks.next() {
+        if let Some(name) = tok.strip_prefix("--socket=") {
+            if !name.is_empty() {
+                return Some(name.to_string());
+            }
+        } else if tok == "--socket" {
+            if let Some(name) = toks.next() {
+                if !name.is_empty() {
+                    return Some(name.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
 fn start_session(session_in: &Desktop, dry_run: bool, no_parent: bool, no_compositor: bool,
                  inherit_display: bool, parent_display: &str, runtime_dir: &str,
                  extra_env: &[String]) -> i32 {
@@ -1038,13 +1060,28 @@ fn start_session(session_in: &Desktop, dry_run: bool, no_parent: bool, no_compos
     if !runtime_dir.is_empty() {
         owned.runtime_dir = inherited_runtime.clone();
         owned.socket_dir = runtime_dir.to_string();
-        if !owned.compositor.is_empty() && !owned.compositor.contains("--socket") {
-            owned.compositor_socket = {
-                let mut s = runtime_dir.to_string();
-                s.push_str("/wayland-1");
-                s
-            };
-            owned.display = owned.compositor_socket.clone();
+        if !owned.compositor.is_empty() {
+            if let Some(name) = compositor_socket_option(&owned.compositor) {
+                // A compositor with its own `--socket=NAME` (Weston uses
+                // `--socket=weston-0`) creates that relative name under the
+                // per-login XDG_RUNTIME_DIR, not under the descriptor's
+                // static runtime directory.  Rebase both the wait path and
+                // the client display onto the override directory.
+                if !name.starts_with('/') {
+                    let mut s = runtime_dir.to_string();
+                    s.push('/');
+                    s.push_str(&name);
+                    owned.compositor_socket = s.clone();
+                    owned.display = s;
+                }
+            } else {
+                owned.compositor_socket = {
+                    let mut s = runtime_dir.to_string();
+                    s.push_str("/wayland-1");
+                    s
+                };
+                owned.display = owned.compositor_socket.clone();
+            }
         }
     }
     // Hyprland derives BOTH its nested Wayland socket and its IPC socket from

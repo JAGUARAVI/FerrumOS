@@ -303,8 +303,8 @@ fn execute(text: &str) {
             crate::kprintln!("  reboot | shutdown    power management");
         }
         "uname" | "about" => {
-            crate::kprintln!("FerrumOS 0.1.3 x86_64  (monolithic Rust kernel)");
-            crate::kprintln!("kernel: ferrum 0.1.3  |  boot: {}", if crate::acpi::valid() { "ACPI" } else { "legacy" });
+            crate::kprintln!("FerrumOS 0.1.4 x86_64  (monolithic Rust kernel)");
+            crate::kprintln!("kernel: ferrum 0.1.4  |  boot: {}", if crate::acpi::valid() { "ACPI" } else { "legacy" });
         }
         "cpuinfo" => cpuinfo(),
         "mem" => meminfo(),

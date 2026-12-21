@@ -22,7 +22,7 @@
 
 include!("../userlib.rs");
 
-const VERSION: &str = "0.1.3";
+const VERSION: &str = "0.1.4";
 
 const RESET: &[u8] = b"\x1b[0m";
 const BOLD: &[u8] = b"\x1b[1m";
@@ -185,7 +185,7 @@ const LOGO: [&[u8]; 8] = [
     b"      +---------+ |",
     b"      | FERRUM  | |",
     b"      |   Fe    | +",
-    b"      | OS 0.1.3|/ ",
+    b"      | OS 0.1.4|/ ",
     b"      +---------+",
     b" F E R R U M O S",
 ];

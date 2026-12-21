@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use opentui::prelude::*;
 
-const VERSION: &str = "0.1.3";
+const VERSION: &str = "0.1.4";
 
 const CYAN: Color = Color::rgb(0, 225, 255);
 const MAGENTA: Color = Color::rgb(255, 45, 210);

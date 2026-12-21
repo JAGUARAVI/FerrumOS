@@ -28,5 +28,11 @@ export QT_QPA_PLATFORM
 # software (raster) scenegraph into wl_shm buffers.
 : "${QT_QUICK_BACKEND:=software}"
 export QT_QUICK_BACKEND
+# QuickShell links the host/glibc libpam.so.0, while /disk/lib/libpam.so.0
+# is the native FerrumOS PAM library used by sddm/dm-auth.  The host copy is
+# packaged in /disk/lib/host, so prefer that directory only for this process.
+: "${LD_LIBRARY_PATH:=/disk/lib:/lib:/disk/lib64:/lib64}"
+LD_LIBRARY_PATH="/disk/lib/host:$LD_LIBRARY_PATH"
+export LD_LIBRARY_PATH
 
 exec /disk/bin/quickshell -p "$CONFIG"

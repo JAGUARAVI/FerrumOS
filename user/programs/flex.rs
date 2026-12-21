@@ -18,7 +18,7 @@
 include!("../userlib.rs");
 include!("../tui.rs");
 
-const VERSION: &str = "0.1.3";
+const VERSION: &str = "0.1.4";
 
 const PALETTE: [&[u8]; 6] = [
     TUI_CYAN, TUI_MAGENTA, TUI_GREEN, TUI_YELLOW, TUI_BLUE, TUI_CYAN,

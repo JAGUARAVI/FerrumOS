@@ -492,15 +492,59 @@ Consequences:
 
 ## 6. Alpha release asset manifest
 
-**Current identity is `0.1.3`, and it is not spelled out by hand anywhere.**
+**Current identity is `0.1.4`, and it is not spelled out by hand anywhere.**
 `tools/alpha_release.py` owns `RELEASE_VERSION` and derives `RELEASE_TAG`,
 `RELEASE_TITLE`, `RELEASE_BASE` and `RELEASE_PREFIX` from it, and every asset
 filename, `.fpkg` manifest version, repo `--base` and default `--tag`/`--title`
-reads those constants.  The `0.1.3` asset names are therefore
-`ferrum-0.1.3-bios.img.xz`, `ferrum-0.1.3-uefi.img.xz`,
-`ferrum-0.1.3-test-desktop-firefox.img.xz`, `ferrum-0.1.3-packages.tar.xz`,
-`ferrum-0.1.3-toolchain.tar.xz`, `ferrum-0.1.3-sdk.tar.xz` and
-`ferrum-0.1.3-host-tools.tar.xz`; there is no `-alpha.N` infix.
+reads those constants.  The `0.1.4` asset names are therefore
+`ferrum-0.1.4-bios.img.xz`, `ferrum-0.1.4-uefi.img.xz`,
+`ferrum-0.1.4-full.img.xz`, `ferrum-0.1.4-packages.tar.xz`,
+`ferrum-0.1.4-toolchain.tar.xz`, `ferrum-0.1.4-sdk.tar.xz` and
+`ferrum-0.1.4-host-tools.tar.xz`; there is no `-alpha.N` infix.
+
+### 6.0 All-in-one full desktop image (`tools/full_image.py`)
+
+The 0.1.4 `ferrum-0.1.4-full.img.xz` asset is the default desktop product:
+one 2178 MiB BIOS+UEFI hybrid disk whose 2 GiB FFS2 partition contains the
+base system plus the combined desktop/Firefox payload, the 19 real desktop
+`.fpkg` payloads (SDDM/GDM, session/Sway/GTK, Hyprland, GNOME 46, Plasma
+5.27 and Qt6/QuickShell/end-4), Mesa runtime and X11 helpers, with
+`/etc/sddm.enabled` set so the packaged SDDM Breeze greeter starts at boot.
+The four auth-fixture accounts are removed from the release `/etc/passwd`,
+`/etc/group` and `/etc/shadow`, leaving `root` and `ferrum` (alpha password
+`ferrum`).  QuickShell's host libpam copy lives in `/lib/host/libpam.so.0`
+while `/lib/libpam.so.0` remains the native PAM ABI used by SDDM/dm-auth.
+The stale Weston descriptor is omitted from the release image because host
+Weston's `wl_shm_pool.resize` calls `mremap` on a MAP_SHARED memfd mapping
+that the Linux ABI rejects.
+
+Build inputs on the release host are the current base images (`make`), the
+combined desktop+Firefox image
+(`tests/firefox/window_image.ensure_image(..., with_desktop=True)`),
+`build/packages` from `tests/desktop/de_packages.py --hyprland --gnome` plus
+`tests/desktop/plasma_pkg.py`, `build/quickshell-packages` from
+`tests/desktop/quickshell_pkg.py`, Mesa under `build/mesa-host` (built by
+`tests/desktop/hyprland/build.sh`), and the pinned Firefox cache under
+`compat/firefox/`.  Rebuild with:
+
+```sh
+export PATH=$HOME/.cargo/bin:/usr/sbin:/usr/bin:$PATH
+make
+tests/desktop/de_packages.py --hyprland --gnome --out build/packages
+tests/desktop/plasma_pkg.py --out build/packages --force
+tests/desktop/quickshell_pkg.py --out build/quickshell-packages
+python3 tools/full_image.py          # writes build/ferrum-full-{bios,uefi}.img
+python3 tests/desktop/full_image_test.py --image build/ferrum-full-bios.img
+```
+
+`tools/full_image.py` writes `build/ffs2-full.img`, verifies the hybrid
+layout with `tools/verify_image.sh` (21 checks) and `fsck.ffs2 --check`, and
+emits byte-identical BIOS and UEFI full images (one hybrid disk).  The test
+is a focused QEMU/TCG smoke: SDDM autostart, the eight available sessions,
+typed PAM login to a selected session, `loginctl`, and QMP screenshots.  The
+full-image smoke evidence for 0.1.4 is `docs/media/full-image-{greeter,
+desktop}.png` (native desktop; Hyprland and X11 sessions were also logged in
+during development).
 
 Everything in §6.1 and §6.2 below that names a **version in a command** has been
 updated to the current identity.  The measured-size table in §6.2 and the

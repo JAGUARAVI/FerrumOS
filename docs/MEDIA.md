@@ -12,6 +12,8 @@ produced them, and the non-claim.
 
 | File | Kind | Source | Command / run | SHA-256 | Honest caption |
 |---|---|---|---|---|---|
+| `full-image-greeter.png` | QMP capture | `build/full-image-greeter.png` (0.1.4 full image) | `python3 tests/desktop/full_image_test.py` on `build/ferrum-full-bios.img`, BIOS/QEMU TCG, 2026-12-21: SDDM autostart with the single `ferrum` account and the 8 installed-session chooser | `9425f68d…` | The shipped 0.1.4 all-in-one full image at the packaged SDDM Breeze greeter. It boots into this screen automatically; sessions are selectable with arrows/Enter, not all shown in the closed dropdown. |
+| `full-image-desktop.png` | QMP capture | `build/full-image-desktop.png` (0.1.4 full image) | Same run: typed PAM login as `ferrum` -> kernel/logind session -> installed `ferrum.desktop` native Nocturne desktop; QMP scanout | `2192c6f2…` | The native Ferrum Nocturne desktop after a real SDDM/PAM login from the full image: panel, workspaces, terminal, clock and dock. |
 | `login-greeter.png` | QMP capture | `build/dm-greeter-first.png` (final 0.1.3 DM run) | `make test-dm`, QMP scanout 2026-11-29 | `b2afaacd…` | The FerrumOS display manager before login. Account, masked password, session chooser and PAM sign-in. |
 | `login-flow.gif` | QMP sequence | `dm-greeter-first.png`, `dm-desktop.png`, `dm-greeter-return.png` | One `test-dm` run, three QMP frames: greeter → desktop → greeter; 180/240/180 ms, looped | `69a54839…` | A three-frame login/logout sequence from one run, not a video or a composited UI. |
 | `desktop-session.png` | QMP capture | `build/dm-desktop.png` (final 0.1.3 DM run) | `make test-dm`, QMP scanout 2026-11-29 | `d0d9b2fb…` | The native Nocturne desktop after a real DM login: panel, workspaces, terminal, clock and dock. |
@@ -33,7 +35,7 @@ produced them, and the non-claim.
 | `perf/perf-ffs2.svg` | Generated chart | CSV rows `ffs2` | same; source `tests/perf/results/ffs2-commit-ab-*` | `3f683bef…` | FFS2 baseline vs batched COW commit. Log scale. |
 | `perf/perf-pipe.svg` | Generated chart | CSV rows `pipe` | same; source `tests/perf/results/pipe-waitq-final` | `98442f39…` | Pipe wait queue vs 2 ms polling. Same workload/fixture. |
 | `flex-dashboard.png` | QMP capture | `docs/media/flex-dashboard.png` (QMP framebuffer) | `run /bin/flex --demo` on the final 0.1.3 BIOS image, 2026-11-29 | `14639d93…` | One complete FLEX dashboard frame from the same draw path as the animated TUI: live identity, memory, disk, network, tasks, session, audit and health, with the neon FERRUMOS block wordmark and signal trace. Static demo frame; animation is driven by `make test-tui` through PTYs. |
-| `hero.svg` | Hand-authored diagram | This repository | Text/geometry edited in-tree; no external assets | `aaaff8f4…` | Brand banner. The terminal excerpt is an illustration of `/bin/status`; the real report is in `system-status.png` and the test log. |
+| `hero.svg` | Hand-authored diagram | This repository | Text/geometry edited in-tree; no external assets | `d88e4ea7…` | Brand banner. The terminal excerpt is an illustration of `/bin/status`; the real report is in `system-status.png` and the test log. |
 | `architecture.svg` | Hand-authored diagram | This repository | Text/geometry edited in-tree | `49f6b0b6…` | A component map, not a screenshot. Claims in it are owned by the linked docs. |
 
 `media/perf/perf-data.csv` is the source of record for every chart value;
@@ -43,14 +45,20 @@ verify its output with `python3 tools/perf_chart.py --check`.
 
 ## Known gaps in this release
 
-- Hyprland is not captured: Aquamarine needs GBM/EGL/dmabuf and DRM paths
-  the current compositor does not implement.
-- Firefox has not rendered YouTube; the external HTTPS proof is the native
-  browser on example.com/Wikipedia, and the Firefox proof is a loopback
-  HTTP/HTTPS fixture with request/TLS logs.
-- The GNOME capture shows the parent compositor’s checkerboard because a
-  nested compositor has no output of its own; the Nocturne wallpaper is drawn
-  by `user/desktop` in the guest.
+- Weston is not included in the 0.1.4 full image: its `wl_shm_pool.resize`
+  uses `mremap` on MAP_SHARED memfd pages, which the Linux ABI rejects, so
+  the release image drops the stale Weston descriptor.  Its `--no-config`
+  path and `/usr/lib` compatibility link remain outside the release image.
+- Firefox has not played YouTube: YouTube returned its server-side
+  sign-in/bot gate for this host IP.  The external HTTPS proof for Firefox is
+  `https://example.com/` in the window; the local H.264/AAC MP4 plays with
+  the in-tree FFmpeg decoders.  No render-parity, GPU or general-site claim
+  is made.
+- The GNOME, Hyprland, Sway, Plasma and end-4 captures run as nested sessions
+  on the native `wl_shm` compositor; the GNOME capture shows the parent
+  compositor’s checkerboard because a nested compositor has no output of its
+  own.  These are session proofs, not GBM/DRM/Weston/KWin/Mutter desktop
+  parity.
 - QMP frames are the source for UI captures; serial transcripts are the
   source for console screenshots such as `system-status.png`.
 

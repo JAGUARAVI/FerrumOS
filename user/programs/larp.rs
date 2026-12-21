@@ -16,7 +16,7 @@
 
 include!("../userlib.rs");
 
-const VERSION: &str = "0.1.3";
+const VERSION: &str = "0.1.4";
 
 fn kind_name(kind: u8) -> &'static [u8] {
     match kind {

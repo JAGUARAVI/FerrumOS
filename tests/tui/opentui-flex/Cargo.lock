@@ -27,7 +27,7 @@ checksum = "63939e224728303b812653dfd6472abf13037082ffe89d9c6fe83d21b0ab027c"
 
 [[package]]
 name = "flex-opentui"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "libc",
  "opentui",

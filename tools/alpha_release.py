@@ -8,22 +8,22 @@ packages images that already exist or that it can build with `make`.
 
 Default output (build/release/<tag>/):
 
-  ferrum-0.1.3-bios.img.xz
-  ferrum-0.1.3-uefi.img.xz
-  ferrum-0.1.3-test-desktop-firefox.img.xz
-  ferrum-0.1.3-packages.tar.xz
-  ferrum-0.1.3-host-tools.tar.xz
-  ferrum-0.1.3-toolchain.tar.xz
-  ferrum-0.1.3-sdk.tar.xz
+  ferrum-0.1.4-bios.img.xz
+  ferrum-0.1.4-uefi.img.xz
+  ferrum-0.1.4-full.img.xz
+  ferrum-0.1.4-packages.tar.xz
+  ferrum-0.1.4-host-tools.tar.xz
+  ferrum-0.1.4-toolchain.tar.xz
+  ferrum-0.1.4-sdk.tar.xz
   SHA256SUMS
   RELEASE-NOTES.md
   README-alpha.md
 
-The desktop image is the base FFS2 image plus `/bin/wayland-native` and
-`/bin/ferrum-desktop`; it is the test-desktop payload, not a separate desktop
-product.  The Firefox image is the disposable 2 GiB non-headless window image
-built by tests/firefox/window_image.py.  It contains the pinned Firefox 160.0.1
-bundle and the host library closure; it is a test image, not the lean base.
+The full image is the all-in-one product image built by tools/full_image.py:
+base FFS2 + native desktop + SDDM autostart + Hyprland, Sway, GNOME Shell 46,
+Plasma 5.27, end-4/QuickShell, X11/Xwayland and real Firefox 160.0.1 with
+FFmpeg decoders.  It is a single BIOS+UEFI hybrid disk.  The lean base
+BIOS/UEFI images remain for serial tests and recovery.
 """
 from __future__ import annotations
 
@@ -51,6 +51,8 @@ DESKTOP_FFS2 = os.path.join(BUILD, "desktop-ffs2.img")
 DESKTOP_IMG = os.path.join(BUILD, "ferrum-desktop-test.img")
 FIREFOX = os.path.join(BUILD, "ferrum-firefox-alpha.img")
 COMBINED_IMG = os.path.join(BUILD, "ferrum-desktop-firefox.img")
+FULL_IMG = os.path.join(BUILD, "ferrum-full-bios.img")
+FULL_IMG_UEFI = os.path.join(BUILD, "ferrum-full-uefi.img")
 HOSTFS = os.path.join(ROOT, "hostfs", "target", "release", "hostfs")
 WAYLAND_NATIVE = os.path.join(BUILD, "diskbin", "wayland-native")
 FERRIUM_DESKTOP = os.path.join(BUILD, "diskbin", "ferrum-desktop")
@@ -64,9 +66,9 @@ FIX_LAYOUT = os.path.join(ROOT, "tests", "net", "fix_layout.py")
 # version, repo base and default tag derives from these two strings; before
 # this they were spelled out by hand in ~20 places and a bump could silently
 # leave stale ones behind (the 0.1.0 -> 0.1.1 bump hit exactly that).
-RELEASE_VERSION = "0.1.3"
+RELEASE_VERSION = "0.1.4"
 RELEASE_TAG = f"v{RELEASE_VERSION}"
-RELEASE_TITLE = f"FerrumOS {RELEASE_VERSION} — first public alpha"
+RELEASE_TITLE = f"FerrumOS {RELEASE_VERSION} — full desktop alpha"
 RELEASE_BASE = f"ferrum-{RELEASE_VERSION}"
 RELEASE_PREFIX = f"ferrum-{RELEASE_VERSION}-"
 
@@ -335,6 +337,33 @@ def build_combined(dry_run: bool) -> str:
     run([sys.executable, "-c", code])
     require_file(out, "combined desktop+Firefox image")
     return out
+
+
+def build_full(dry_run: bool) -> str:
+    """Return the all-in-one full desktop image (BIOS+UEFI hybrid)."""
+    script = os.path.join(ROOT, "tools", "full_image.py")
+    require_file(FFS2, "run make")
+    require_file(os.path.join(BUILD, "ferrum-desktop-firefox.img"),
+                 "run tests/firefox/window_image.py with_desktop=True")
+    for d, why in (
+        (os.path.join(BUILD, "packages"),
+         "run tests/desktop/de_packages.py --hyprland --gnome"),
+        (os.path.join(BUILD, "quickshell-packages"),
+         "run tests/desktop/quickshell_pkg.py"),
+    ):
+        if not os.path.isdir(d):
+            die(f"missing package directory {d} ({why})")
+    if not os.path.isfile(FULL_IMG) or not os.path.isfile(FULL_IMG_UEFI):
+        if dry_run:
+            log(f"would build {FULL_IMG} and {FULL_IMG_UEFI} with {script}")
+            return FULL_IMG
+        cmd = [sys.executable, script]
+        if os.path.isdir(os.path.join(BUILD, "full-root", "root")):
+            cmd.append("--reuse-staging")
+        run(cmd)
+    require_file(FULL_IMG, "full BIOS/UEFI hybrid image")
+    require_file(FULL_IMG_UEFI, "full UEFI image (same hybrid bytes)")
+    return FULL_IMG
 
 
 def build_firefox(dry_run: bool) -> str:
@@ -614,21 +643,20 @@ def write_tar_xz(dst: str, entries: list[tuple[str, str]], dry_run: bool) -> Non
 def write_notes(path: str, tag: str, assets: list[tuple[str, str]],
                 tests: str | None, commit: str) -> None:
     lines = [
-        f"# FerrumOS {tag} — first public alpha",
+        f"# FerrumOS {tag} — full desktop alpha",
         "",
         f"Source commit: `{commit}`.",
         "",
-        "This is the **first public alpha** of FerrumOS, a from-scratch x86_64",
+        "This is a **public alpha** of FerrumOS, a from-scratch x86_64",
         "operating system. It boots under QEMU BIOS and UEFI with a native",
         "freestanding userland, the native ABI, a Linux ABI compatibility layer,",
         "a native Wayland desktop/compositor, a native browser and a native",
         "package manager. It is not a Linux distribution and does not use a Linux",
         "VM.",
         "",
-        "The repository is public for the first time with this release. The",
-        "README, media provenance, performance charts and `/bin/larp`/`/bin/status` are part of",
-        "the release, not an afterthought: a headline claim should have a gate,",
-        "a log or a QMP capture behind it.",
+        "The README, media provenance, performance charts and",
+        "`/bin/larp`/`/bin/status` ship alongside the images: a headline claim",
+        "should have a gate, a log or a QMP capture behind it.",
         "",
         "## Assets",
         "",
@@ -645,52 +673,41 @@ def write_notes(path: str, tag: str, assets: list[tuple[str, str]],
     ]
     lines += [
         "",
-        "## New in 0.1.3",
+        "## New in 0.1.4",
         "",
-        "- **Typed SDDM-class greeter** with an installed-session chooser:",
-        "  greeter -> PAM (Argon2id shadow) -> kernel/logind session -> desktop ->",
-        "  logout.  The chooser can launch the native desktop, the Sway/GTK",
-        "  session or the opt-in X11/Xwayland session.  Gates: `make test-dm`,",
-        "  `make test-dm-sddm`, `make test-dm-x11`, `make test-pam`.",
-        "- **Real GNOME Shell 46 / Mutter 46.2** runs nested on the native",
-        "  compositor through Xwayland 24.1.6 with QMP-evidenced pixels.  This is",
-        "  a nested partial session, not a GNOME desktop product.",
-        "- **In-guest native C/C++**: Clang/LLVM 18, GNU binutils 2.42, the musl",
-        "  runtime, `ferrum-cc`/`ferrum-c++` and TLS-aware linking.  Gates:",
-        "  `make test-toolchain`, `make test-sdk-full`.",
-        "- **In-guest GCC 13.3.0** with PIE `cc1`/`cc1plus`, plus real Linux",
-        "  `openat2`/`mseal`/`membarrier`/`fsopen`/`fsmount`/`move_mount`/`open_tree`",
-        "  syscalls (357 live, 29 documented ENOSYS; `SYSCALL-NEXT-GATE-PASS`",
-        "  BIOS+UEFI).  The full toolchain KVM gate still needs one uninterrupted",
-        "  run; the exact C and C++17-thread compile/run evidence is committed.",
-        "- **Mesa virgl 3D UAPI**: the virtio-gpu render path advertises 3D",
-        "  features, creates a context and accepts submits (`VIRGL-PROBE-PASS`,",
-        "  renderer `virgl`, 0 -> 3 submits).  Gate: `make test-virgl`.",
-        "- **FerrumFS2 free/refcount/checksum fix** (`6be4deee`) and the Firefox",
-        "  network-window gate: HTTP 200, 302 -> trusted HTTPS 200, rejected",
-        "  certificate page, sandboxed e10s content.",
-        "- **`/bin/larp`**: the deterministic live system report behind the",
-        "  README 'Is this a LARP?' section, with `--json` and",
-        "  `fabricated_metrics: 0`.  Gate: `make test-larp`.",
-        "- **`/bin/status`**: a live system status report (identity, uptime,",
-        "  memory/storage, network/DHCP, session and privilege, busiest tasks",
-        "  and buffered audit events) with ANSI colour, a neofetch-style",
-        "  `--fetch` layout and `--json`/`--short`/`--check` forms.  Gate:",
-        "  `make test-status`.",
-        "- **`/bin/htop` + `/bin/flex`**: a native interactive process/resource",
-        "  view and an animated FLEX neon dashboard.  Both use raw termios and",
-        "  the alternate screen, accept real keys and restore the terminal on",
-        "  exit.  Gate: `make test-tui` (PTY, BIOS + UEFI).",
-        "- **Kernel image `.bss` win** from main `40945029`: 13,268,224 ->",
-        "  10,047,168 bytes (-3,221,056, -24.28%) by moving inotify, epoll and",
-        "  the diagnostic IPC ring from `.data` to `.bss`.  The final 0.1.3 image",
-        "  adds the LARP/status/FLEX/htop userland and measures 10,104,512 bytes",
-        "  (-23.84% versus the pre-`.bss` image).  The Rust research report is",
-        "  `REPORT.md`; its P0/P1/P2 stack/ownership/wait-queue items are",
-        "  recommendations and are not claimed as implemented here.",
-        "- **Public-repo media**: `docs/MEDIA.md` records the run and command for",
-        "  every image; `tools/perf_chart.py` regenerates the performance SVGs",
-        "  from `docs/media/perf/perf-data.csv`.",
+        "- **All-in-one full desktop image** (`ferrum-0.1.4-full.img.xz`): one",
+        "  BIOS+UEFI hybrid disk that boots straight into the packaged",
+        "  SDDM-class Breeze greeter (`/etc/sddm.enabled`).  It includes the",
+        "  native Ferrum Nocturne desktop, Hyprland 0.42/Aquamarine, Sway 1.9 +",
+        "  GTK3 session, GNOME Shell 46/Mutter, KDE Plasma 5.27, end-4",
+        "  (illogical-impulse) QuickShell 0.3.2, X11 via Xwayland, real Firefox",
+        "  160.0.1 with FFmpeg H.264/AAC/VP8/VP9/AV1 decoders, Mesa",
+        "  softpipe/virgl, libpam, D-Bus, ALSA/PulseAudio, GTK3/GTK4, Qt6 and",
+        "  the native apps.  The greeter lists all 8 installed sessions; the",
+        "  full-image smoke run verified PAM login into the native desktop,",
+        "  Hyprland and X11 sessions plus `loginctl` (BIOS/QEMU TCG).",
+        "- **Single clean login account**: the release image removes the auth",
+        "  test fixtures (`expired`/`pwexpired`/`blocked`/`newuser`) and keeps",
+        "  `root` + `ferrum`; the alpha document password for `ferrum` is",
+        "  `ferrum` (change it after first login).",
+        "- **SDDM/display-manager fixes**: packaged SDDM now creates the",
+        "  per-user `/run/user/<uid>` and `/run/hypr` runtime directories for",
+        "  Hyprland/end-4 before dropping privileges; the session launcher",
+        "  rebases a compositor's relative `--socket=NAME` onto the per-login",
+        "  runtime directory.  QuickShell's host libpam copy is isolated under",
+        "  `/disk/lib/host` so the native libpam/PAM stack remains authoritative.",
+        "- **Firefox**: the pinned real Firefox 160.0.1 window loads external",
+        "  `https://example.com/` over TLS 1.3/ALPN h2; the in-tree FFmpeg",
+        "  libavcodec DSOs add H.264/AAC/VP8/VP9/AV1 decoders and a local",
+        "  H.264/AAC MP4 plays in the window.  YouTube playback is **not**",
+        "  claimed: YouTube returned its server-side sign-in/bot gate for this",
+        "  host IP.",
+        "- **X11 helpers** (`x11-launch`/`x11-wm`/`x11-probe` + dash) are",
+        "  installed in the full image so the Ferrum X11 session is selectable",
+        "  and was verified through the SDDM login path.",
+        "- **Packaging**: the unsigned package repository carries the DE/Plasma/",
+        "  GNOME/Hyprland/SDDM packages and the Qt6/QuickShell/end-4 packages;",
+        "  index validation accepts FERRPKG2's 255-byte path components.",
         "",
         "## What is in this build",
         "",
@@ -698,10 +715,11 @@ def write_notes(path: str, tag: str, assets: list[tuple[str, str]],
         "  plus native `chmod`/`chown`/`ln`/`stat`/`du` VFS tools.",
         "- Native Wayland desktop with launcher, panel, terminal, browser and the",
         "  opt-in master/stack tiling mode (`--tiling`).",
-        "- Native libpam-compatible ABI (`libpam.so.0` + six real modules) and a",
+        "- Native libpam-compatible ABI (`libpam.so.0` + real modules) and a",
         "  graphical login manager: greeter -> PAM -> kernel/logind session ->",
-        "  desktop -> logout.  `dm` is opt-in so the serial root shell remains",
-        "  the recovery console.",
+        "  desktop -> logout.  The full image autostarts the packaged SDDM",
+        "  Breeze greeter; the lean base keeps `dm`/`sddm` opt-in so the serial",
+        "  root shell remains the recovery console.",
         "- Native D-Bus broker with `.service` activation, Properties,",
         "  ObjectManager, notifications and logind; a real libdbus-1 client",
         "  interoperates over AF_UNIX.",
@@ -734,18 +752,19 @@ def write_notes(path: str, tag: str, assets: list[tuple[str, str]],
         "- NTFS read-only M1 (`$MFT`, attribute lists, runlists, index records,",
         "  dirty-volume warning) and exFAT read/write M1, both checked against",
         "  host `ntfs-3g`/`exfatprogs` oracles.",
-        "- The Firefox asset is a **test image**: the real Firefox 160.0.1",
-        "  binary through the Linux ABI in a non-headless Wayland window.  The",
-        "  about:blank window runs the Linux content sandbox at level 3",
-        "  (`Seccomp: 2`, `NoNewPrivs: 1`).  The local",
-        "  `file:///disk/window-page.html` stage paints its three-colour fixture",
-        "  through the explicit single-process render fallback; it makes no",
-        "  e10s/sandbox claim.  The network-window gate uses a loopback HTTP",
-        "  server and a test CA: HTTP 200, 302 -> trusted HTTPS 200, and a",
-        "  rejected-certificate page with no plaintext request on the bad",
-        "  listener.  There is **no YouTube or general external-site claim**, no",
-        "  guest NSS SQL-open claim, no input/IME claim and no Zen claim.  GPU",
-        "  sandbox/process remain disabled.  The asset is not the lean base image.",
+        "- The Firefox payload is an **alpha test image**, not a browser-parity",
+        "  claim: the real Firefox 160.0.1 binary runs through the Linux ABI in",
+        "  a non-headless Wayland window.  The about:blank window runs the Linux",
+        "  content sandbox at level 3 (`Seccomp: 2`, `NoNewPrivs: 1`); the local",
+        "  `file:///disk/window-page.html` fixture paints its three-colour page",
+        "  through the e10s path; the network-window gate uses a loopback",
+        "  HTTP/HTTPS test CA; manual probes loaded external",
+        "  `https://example.com/` over TLS 1.3/ALPN h2; FFmpeg libavcodec DSOs",
+        "  decode a local H.264/AAC MP4.  There is **no YouTube playback claim**",
+        "  (YouTube returned its server-side sign-in/bot gate for this host IP),",
+        "  no general external-site/render-parity claim, no input/IME claim and",
+        "  no Zen/WebKit/Chrome or GPU-sandbox claim.  GPU sandbox/process remain",
+        "  disabled.  The asset is not the lean base image.",
         "",
         "## Evidence and limits",
         "",
@@ -763,43 +782,57 @@ def write_notes(path: str, tag: str, assets: list[tuple[str, str]],
         "are bounded;",
         "e1000e has one shared MSI-X notification vector and IPv4 TCP/UDP checksum",
         "offload only, with no per-queue/TSO/RSS/IPv6-offload claim; no",
-        "DRM-atomic/vblank/layer-shell; Mesa is softpipe (no hardware GPU);",
-        "no Linux/Firefox parity;",
-        "Hyprland is not available (GBM/EGL/dmabuf and DRM paths are missing),",
-        "and no Hyprland screenshot is published; GNOME Shell is a nested partial",
-        "session, not a GNOME desktop product; the Firefox local page uses the",
-        "single-process fallback and no YouTube/external-site Firefox page is",
-        "claimed; no physical-hardware validation.",
+        "DRM-atomic/vblank/layer-shell; Mesa is softpipe/virgl in QEMU (no",
+        "physical GPU or hardware DRM/GBM/EGL desktop parity claim);",
+        "Hyprland, Sway, GNOME Shell, Plasma and end-4/QuickShell are nested",
+        "bounded sessions on the native wl_shm compositor, not Weston/KWin/",
+        "Mutter desktop parity; no physical-hardware validation;",
+        "Weston is not included in the full image: its",
+        "`wl_shm_pool.resize` uses `mremap` on MAP_SHARED memfd pages, which",
+        "the Linux ABI rejects; the stale Weston descriptor is removed from the",
+        "release image;",
+        "the Firefox window-input and general external-site gates are not",
+        "claimed; YouTube playback is blocked by YouTube's server-side bot gate",
+        "on the tested host IP; no Firefox/Zen/WebKit/Chrome render parity;",
+        "the Firefox audio output backend remains a test configuration;",
+        "no physical-hardware validation.",
         "",
-        "### Firefox local-page rendering",
+        "### Firefox window rendering",
         "",
-        "The page-cache reclaim fix (`mmapfix`) makes a fresh `MAP_SHARED`",
-        "fault survive when the bounded cache is full: clean mapped pages are",
-        "unmapped and retried, while dirty pages stay pinned.  The non-headless",
-        "`file:///disk/window-page.html` gate paints the real page in a",
-        "sandboxed `file:// Content` process (`Seccomp: 2`, `NoNewPrivs: 1`, 58",
-        "sandboxed tasks) and verifies the blocks/band from QMP pixels.  The",
-        "launch race and network/TLS pages remain separate gates; GPU process",
-        "and sandbox remain disabled.  Do not read the Firefox asset as browser",
-        "parity.",
+        "The real Firefox 160.0.1 window renders the external",
+        "`https://example.com/` page over TLS 1.3/ALPN h2 (QMP-evidenced",
+        "pixels) and plays a local H.264/AAC MP4 with the in-tree FFmpeg",
+        "decoders.  The local three-colour fixture also paints under the real",
+        "e10s content sandbox.  The pointer/keyboard page-input stage is still",
+        "red and the full browser-parity and YouTube playback claims are",
+        "explicitly absent.",
         "",
         "## Boot",
+        "",
+        "The full all-in-one desktop image boots into the SDDM-class greeter:",
+        "",
+        "```",
+        "qemu-system-x86_64 -M q35 -accel tcg -cpu max -m 2048 \\",
+        f"  -drive file={RELEASE_PREFIX}full.img,format=raw,if=virtio \\",
+        "  -nic user,model=e1000 -device virtio-gpu-pci -device virtio-tablet-pci",
+        "```",
+        "",
+        "The base BIOS/UEFI images are lean serial-console images:",
         "",
         "```",
         "qemu-system-x86_64 -M q35 -accel tcg -cpu max -m 2048 \\",
         f"  -drive file={RELEASE_PREFIX}bios.img,format=raw,if=ide",
         "```",
         "",
-        "UEFI needs OVMF (`OVMF_CODE.4m.fd`/`OVMF_VARS.4m.fd`) and the UEFI image.",
-        "The Firefox image is larger and needs `-m 2048` plus the test harness",
-        "documented in tests/firefox/README.md.",
-        "",
-        "The console defaults to the text shell -- there is no graphical",
-        "autostart, so the image is usable on a serial console with no display.",
+        "UEFI needs OVMF (`OVMF_CODE.4m.fd`/`OVMF_VARS.4m.fd`); the full image is",
+        "a BIOS+UEFI hybrid disk.  The `ferrum` account's documented alpha",
+        "password is `ferrum`; change it before exposing the machine.",
         "",
         "## Starting the desktop",
         "",
-        "The base image boots to the text console.  Add a display to see it:",
+        "The full image starts its display manager automatically.  The base",
+        "image boots to the text console; add a display and start the native",
+        "desktop on demand:",
         "",
         "```",
         "qemu-system-x86_64 -M q35 -accel tcg -cpu max -m 2048 \\",
@@ -807,15 +840,13 @@ def write_notes(path: str, tag: str, assets: list[tuple[str, str]],
         "  -device virtio-gpu-pci -device virtio-tablet-pci -display gtk",
         "```",
         "",
-        "Then, at the `ferrum:/#` prompt, either start the desktop on demand:",
+        "Then, at the `ferrum:/#` prompt:",
         "",
         "```",
         "gui                      # compositor + desktop shell",
         "```",
         "",
-        "or make it come up at boot by setting the persisted layout and adding",
-        "`gui` to whatever boot command you use.  The layout itself is a saved",
-        "setting, so it needs no flag:",
+        "The persisted layout options are unchanged:",
         "",
         "```",
         "tiling on                # next session starts in master/stack",
@@ -830,12 +861,15 @@ def write_notes(path: str, tag: str, assets: list[tuple[str, str]],
         "",
         "## Graphical login",
         "",
-        "The display manager is opt-in.  At the `ferrum:/#` prompt run `dm` to",
-        "start the greeter; it authenticates through libpam/pam_unix against",
-        "the FFS2 shadow database, creates a kernel session and a logind",
-        "record, and starts the selected desktop session.  Meta+Q logs out and",
-        "returns to a fresh greeter.  `ferrum-session list` shows the",
-        "installed sessions; Sway/GTK is the verified session in this alpha.",
+        "The full image boots the packaged SDDM-class Breeze greeter from",
+        "`/etc/sddm.enabled`.  It authenticates through native libpam/pam_unix",
+        "against the FFS2 shadow database, creates a kernel session and logind",
+        "record, and starts the chosen installed session.  The session chooser",
+        "lists Ferrum Desktop (native), Hyprland, Sway, GNOME, Plasma, end-4,",
+        "Ferrum GTK and Ferrum X11; the lean base image keeps `dm`/`sddm` opt-in",
+        "so the serial root shell remains the recovery console.  Logout",
+        "returns to a fresh greeter.  `ferrum-session list` shows installed",
+        "sessions.",
         "",
         "## In-guest toolchain",
         "",
@@ -867,7 +901,7 @@ def write_notes(path: str, tag: str, assets: list[tuple[str, str]],
         "",
         "## Packages",
         "",
-        "`ferrum-0.1.3-packages.tar.xz` is the unsigned local `.fpkg` repository",
+        f"`{RELEASE_PREFIX}packages.tar.xz` is the unsigned local `.fpkg` repository",
         "(index plus SHA-256 sidecars).  `pkg repo add`, `pkg search` and",
         "`pkg install` consume it; the repository is local and trusted, not a",
         "signature/HTTPS distribution channel.  See `docs/PACKAGING.md`.",
@@ -888,8 +922,10 @@ def write_readme(path: str, tag: str, commit: str) -> None:
 Source commit: `{commit}`.
 
 This directory contains the release assets. Start with `RELEASE-NOTES.md` and
-verify `SHA256SUMS` before booting. The BIOS/UEFI images are the base system;
-the Firefox image is a larger disposable test image. Use QEMU; this is not a
+verify `SHA256SUMS` before booting. `ferrum-{RELEASE_VERSION}-full.img.xz` is
+the all-in-one desktop image (SDDM autostart with native desktop, Hyprland,
+Sway, GNOME, Plasma, end-4, X11 and Firefox); the base BIOS/UEFI images are
+the lean serial-console/recovery system. Use QEMU; this is not a
 physical-hardware release.
 
 The repository is the source of truth. `docs/AGENT_LEDGER.md` records which
@@ -965,6 +1001,10 @@ def main() -> int:
     ap.add_argument("--xz-level", type=int, default=6)
     ap.add_argument("--skip-build", action="store_true")
     ap.add_argument("--skip-desktop", action="store_true")
+    ap.add_argument("--skip-full", action="store_true",
+                    help="do not include the all-in-one full desktop image")
+    ap.add_argument("--legacy-images", action="store_true",
+                    help="also build/upload the older combined desktop+Firefox image")
     ap.add_argument("--skip-firefox", action="store_true")
     ap.add_argument("--skip-packages", action="store_true")
     ap.add_argument("--skip-host-tools", action="store_true")
@@ -1004,15 +1044,16 @@ def main() -> int:
         build_base(a.dry_run, a.jobs)
     require_file(BIOS, "base BIOS image")
     require_file(UEFI, "base UEFI image")
+    full = None
     desktop = None
     firefox = None
-    if not a.skip_firefox:
-        # One 2 GiB test image carries both the native desktop and Firefox, so
-        # the desktop's Firefox entry launches the real browser.  The lean
-        # 512 MiB desktop image is only built when Firefox is skipped.
-        firefox = build_combined(a.dry_run)
-    elif not a.skip_desktop:
-        desktop = build_desktop(a.dry_run)
+    if not a.skip_full:
+        full = build_full(a.dry_run)
+    if a.legacy_images:
+        if not a.skip_firefox:
+            firefox = build_combined(a.dry_run)
+        elif not a.skip_desktop:
+            desktop = build_desktop(a.dry_run)
 
     assets: list[tuple[str, str]] = []
 
@@ -1026,6 +1067,11 @@ def main() -> int:
               "base system, BIOS boot (q35, TCG)")
     add_image(UEFI, RELEASE_PREFIX + "uefi.img.xz",
               "base system, UEFI boot (OVMF)")
+    if full:
+        add_image(full, RELEASE_PREFIX + "full.img.xz",
+                  "all-in-one desktop: SDDM autostart + native desktop, Hyprland, "
+                  "Sway/GTK, GNOME Shell 46, Plasma 5.27, end-4/QuickShell, X11, "
+                  "Firefox 160.0.1 (BIOS+UEFI hybrid, 2.1 GiB raw)")
     if firefox:
         add_image(firefox, RELEASE_PREFIX + "test-desktop-firefox.img.xz",
                   "2 GiB desktop + real Firefox 160.0.1 (test image)")

@@ -645,11 +645,6 @@ def main() -> int:
     weston = package_weston(args.out, args.stage)
     if weston:
         pkgs.append(weston)
-    # The runtime's glibc carries the same one-site popen()/system() patch as
-    # the GNOME image: Xwayland needs /tmp/sh, and ferrum-gnome must not own a
-    # second libc.so.6 just to carry that patch.  This must happen after the
-    # Sway/GTK add_binary() calls, which collect (and would overwrite) libc.
-    RUNTIME["lib/libc.so.6"] = patched_runtime_libc()
     # Once the Hyprland prefix exists, build the real package even when the
     # caller only asked for --gnome.  A repository is shared by the GNOME,
     # Hyprland and DM gates; replacing the real Hyprland payload with the
@@ -670,6 +665,13 @@ def main() -> int:
             "GPU/EGL/GBM stack; the native compositor is wl_shm/CPU only.  This "
             "package installs only the honest session descriptor; `session list` "
             "reports it unavailable."))
+    # The runtime's glibc carries the same one-site popen()/system() patch as
+    # the GNOME image: Xwayland needs /tmp/sh, and ferrum-gnome must not own a
+    # second libc.so.6 just to carry that patch.  Re-apply it after *all*
+    # add_binary()/collect_runtime() calls (Sway, GTK, and Hyprland's foot/
+    # weston-terminal); the last collect would otherwise put the unpatched
+    # host libc back into RUNTIME and the GNOME comparison rejects it.
+    RUNTIME["lib/libc.so.6"] = patched_runtime_libc()
     pkgs.extend(package_runtime(args.out, args.stage))
     if args.gnome:
         pkgs.append(package_gnome(args.out, args.stage, args.gnome_force))

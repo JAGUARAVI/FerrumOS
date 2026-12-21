@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/JAGUARAVI/FerrumOS/releases/tag/v0.1.3"><img alt="release" src="https://img.shields.io/github/v/release/JAGUARAVI/FerrumOS?include_prereleases&label=release&color=4f7cff"></a>
+  <a href="https://github.com/JAGUARAVI/FerrumOS/releases/tag/v0.1.4"><img alt="release" src="https://img.shields.io/github/v/release/JAGUARAVI/FerrumOS?include_prereleases&label=release&color=4f7cff"></a>
   <img alt="platform" src="https://img.shields.io/badge/platform-x86__64%20BIOS%20%2B%20UEFI-4f7cff">
   <img alt="kernel" src="https://img.shields.io/badge/kernel-monolithic%20Rust-4f7cff">
   <img alt="license" src="https://img.shields.io/badge/license-MIT-2da44e">
@@ -24,7 +24,7 @@ libc in the kernel or third-party kernel crate. QEMU is the test machine; real
 x86_64 hardware is the target. This alpha makes no physical-hardware claim
 beyond the validated firmware paths.
 
-> **The 0.1.3 rule:** where a claim can be tested, it names the gate, log,
+> **The 0.1.4 rule:** where a claim can be tested, it names the gate, log,
 > QMP capture or raw measurement behind it. Where it cannot, the limitation
 > is stated. The method is described in [Claims and evidence](#claims-and-evidence) and [Is this a LARP?](#is-this-a-larp).
 
@@ -61,8 +61,8 @@ from-scratch path honest:
 
 | | |
 |---|---|
-| ![FerrumOS display manager](docs/media/login-greeter.png) | ![FerrumOS Nocturne desktop](docs/media/desktop-session.png) |
-| **Display manager.** A typed SDDM-class greeter: account, masked password, installed-session chooser, PAM authentication. Captured by `make test-dm`. | **Nocturne desktop.** Native panel, launcher, workspaces, dock, terminal with a real PTY, clock and system monitor. Captured after a real DM login. |
+| ![FerrumOS 0.1.4 full image SDDM greeter](docs/media/full-image-greeter.png) | ![FerrumOS 0.1.4 full image Nocturne desktop](docs/media/full-image-desktop.png) |
+| **Full image greeter (0.1.4).** `ferrum-0.1.4-full.img.xz` boots straight into the packaged SDDM Breeze greeter with the `ferrum` account and all 8 installed sessions selectable. Captured by the full-image smoke run. | **Nocturne desktop from the full image.** Typed PAM login as `ferrum` through SDDM -> kernel/logind session -> native desktop. The same image also installs Hyprland, Sway, GNOME Shell 46, Plasma 5.27, end-4/QuickShell, X11/Xwayland and Firefox. |
 | ![Firefox on FerrumOS](docs/media/firefox-network-window.png) | ![External HTTPS in the native browser](docs/media/browser-https-example-com.png) |
 | **Real Firefox 160.0.1.** The Mozilla binary in a Wayland `xdg_toplevel`, loading the HTTP→HTTPS redirect fixture from `make test-firefox-window-net`. This is a loopback fixture, not YouTube. | **Real external HTTPS.** The in-tree browser loading `https://example.com/` through the network stack, rustls and HTTP/2. Captured by `make test-browser-external`. |
 | ![GNOME Shell 46 on FerrumOS](docs/media/gnome-shell-46.png) | ![Wikipedia in the native browser](docs/media/browser-https-wikipedia.png) |
@@ -138,9 +138,9 @@ the FAT32 ESP and the FFS2 partition extents on both images.
 The kernel image was reduced from 13,268,224 to 10,047,168 bytes
 (**-3,221,056 bytes, -24.28%**) on main `40945029` by moving the inotify
 instance table, the epoll table and the diagnostic IPC ring from `.data` to
-`.bss` (`.data` 6,665,472 -> 3,452,608 bytes). The final 0.1.3 release image
-adds the LARP/status/FLEX/htop userland to the embedded initrd and measures
-**10,104,512 bytes**, still 3,163,712 bytes (**-23.84%**) below the pre-`.bss`
+`.bss` (`.data` 6,665,472 -> 3,452,608 bytes). The 0.1.3 image measured
+**10,104,512 bytes** with the LARP/status/FLEX/htop userland in the embedded
+initrd, 3,163,712 bytes (**-23.84%**) below the pre-`.bss`
 image. The PMM excludes the linked kernel range and the loader's
 full 16–80 MiB reservation, then places metadata above it. The Rust research
 report and its host prototypes are in [REPORT.md](REPORT.md); its stack-budget
@@ -218,9 +218,9 @@ limitations (the GCC 13.3 PIE front ends are present but the full toolchain KVM 
 
 ```text
 ferrum:/# status
-  FERRUMOS STATUS  v0.1.3
+  FERRUMOS STATUS  v0.1.4
   ------------------------------------------------------------
-[ok]   identity   FerrumOS 0.1.3 x86_64  |  native ABI v2  |  1 CPU
+[ok]   identity   FerrumOS 0.1.4 x86_64  |  native ABI v2  |  1 CPU
 [ok]   uptime     00:00:02 (2 s)  |  4 tasks  |  3 runnable
 [ok]   memory     1023 MiB total  |  929 MiB free  |  9% used
 [ok]   storage    /disk 369 MiB free of 384 MiB (96% free)
@@ -299,7 +299,7 @@ layer-shell.
   <img src="docs/media/settings-system.png" alt="FerrumOS Settings — System pane, release 0.1.3" width="100%">
 </p>
 
-*The four-pane Settings app on 0.1.3: live hostname, release, uptime, native ABI
+*The four-pane Settings app on 0.1.3 (image capture from that release): live hostname, release, uptime, native ABI
 and DHCP state. Its About pane states the real boundary: the serial console and
 this desktop run as uid 0, and there is no authentication or daemon separation
 behind the store.*
@@ -437,7 +437,7 @@ Evidence: [BROWSER.md](docs/BROWSER.md),
 
 The external HTTPS proof is example.com and Wikipedia; the Firefox network
 proof is a loopback HTTP→HTTPS fixture. No YouTube capture or playback claim
-is made for 0.1.3.
+is made for 0.1.4.
 
 ---
 
@@ -554,7 +554,7 @@ events, and derived warnings. It reads `SYS_UNAME`, `SYS_INFO`, `SYS_CRED`,
 `SYS_AUDIT` at run time; nothing is sampled from a host. `--short` is one
 line, `--json` is canonical, and `--check` exits non-zero on warnings or a
 failed read. The gate is `make test-status`: it boots both firmware paths,
-checks the 0.1.3 version, ABI line, live sections and JSON schema, and fails
+checks the 0.1.4 version, ABI line, live sections and JSON schema, and fails
 if the kernel and userspace disagree about the release.
 
 ### Known limits in this alpha
@@ -604,7 +604,7 @@ for it: `/bin/larp` reads `SYS_UNAME`, `SYS_INFO`, `SYS_MOUNTS`,
 values are live kernel facts. It is a diagnostic, not a substitute for the
 gates; `/bin/status` is the calmer triage companion added alongside it.
 
-The gate is `make test-larp`: it boots BIOS and UEFI, checks the 0.1.3
+The gate is `make test-larp`: it boots BIOS and UEFI, checks the 0.1.4
 version, native ABI line, mount list and JSON schema, and fails if the report
 claims a release the kernel does not report. The capture below comes from that
 BIOS gate.
@@ -615,23 +615,23 @@ BIOS gate.
 
 ## Releases
 
-The current release is **v0.1.3**, the first public alpha. Start with
-[the release notes](https://github.com/JAGUARAVI/FerrumOS/releases/tag/v0.1.3)
+The current release is **v0.1.4**, the full desktop alpha. Start with
+[the release notes](https://github.com/JAGUARAVI/FerrumOS/releases/tag/v0.1.4)
 and verify the assets with `SHA256SUMS` before booting:
 
 | Asset | What it is |
 |---|---|
-| `ferrum-0.1.3-bios.img.xz` | Base hybrid image, BIOS boot (q35, TCG/KVM) |
-| `ferrum-0.1.3-uefi.img.xz` | Base hybrid image, UEFI boot (OVMF) |
-| `ferrum-0.1.3-test-desktop-firefox.img.xz` | Disposable 2 GiB test image with the desktop and real Firefox 160.0.1 |
-| `ferrum-0.1.3-packages.tar.xz` | Unsigned local `.fpkg` repository + index |
-| `ferrum-0.1.3-host-tools.tar.xz` | `hostfs`, `ffs2-read`, `ffs2-write`, `fsck.ffs2` |
-| `ferrum-0.1.3-toolchain.tar.xz` | In-guest Clang/LLVM, Python, Node, rustc volumes |
-| `ferrum-0.1.3-sdk.tar.xz` | Native C/C++/Rust SDK + musl/libc++ runtime |
+| `ferrum-0.1.4-full.img.xz` | **All-in-one desktop image**: SDDM autostart, native Nocturne desktop, Hyprland, Sway/GTK, GNOME Shell 46, Plasma 5.27, end-4/QuickShell, X11/Xwayland and real Firefox 160.0.1 (BIOS+UEFI hybrid, 2.1 GiB raw) |
+| `ferrum-0.1.4-bios.img.xz` | Lean base hybrid image, BIOS boot (q35, TCG/KVM) |
+| `ferrum-0.1.4-uefi.img.xz` | Lean base hybrid image, UEFI boot (OVMF) |
+| `ferrum-0.1.4-packages.tar.xz` | Unsigned local `.fpkg` repository + index (DE/Plasma/GNOME/Hyprland/SDDM + Qt6/QuickShell/end-4 packages) |
+| `ferrum-0.1.4-host-tools.tar.xz` | `hostfs`, `ffs2-read`, `ffs2-write`, `fsck.ffs2` |
+| `ferrum-0.1.4-toolchain.tar.xz` | In-guest Clang/LLVM, Python, Node, rustc volumes |
+| `ferrum-0.1.4-sdk.tar.xz` | Native C/C++/Rust SDK + musl/libc++ runtime |
 
-The BIOS and UEFI base images are byte-identical by design: both firmware
-paths boot the same hybrid disk. Download one. The Firefox image is a test
-image, not the lean base.
+The full image is the default desktop product; the `ferrum` alpha password is
+`ferrum` (change it after first login). The BIOS and UEFI base images are
+byte-identical by design and remain lean serial-console/recovery images.
 
 See [CHANGELOG.md](CHANGELOG.md) for the short version history. Build assets
 yourself with `tools/alpha_release.py`; the release gate is

@@ -191,7 +191,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         toolchain-image test-toolchain toolchain-pkg test-toolchain-pkg \
         test-toolchain-full toolchain-gcc-pkg toolchain-pkg-volumes \
         test-toolchain-package \
-        bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-nativedyn test-nativefork test-wayland test-libwayland test-wayland-native test-wayland-tiling test-wayland-clipboard test-desktop test-gui-shell test-settings-gui test-audio test-audio-alsa test-audio-mmap test-audio-session test-x11 x11-artifacts test-de \
+        bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-nativedyn test-nativefork test-wayland test-libwayland test-wayland-native test-wayland-tiling test-wayland-clipboard test-desktop full-image test-full-image test-gui-shell test-settings-gui test-audio test-audio-alsa test-audio-mmap test-audio-session test-x11 x11-artifacts test-de \
         test-gnome-pkg test-webview test-gnome-gpu \
         test-gnome-nested-gpu test-x11-apps \
         test-blitz test-blitz-host test-blitz-guest test-blitz-uefi test-browser-native test-browser-native-abi \
@@ -1394,6 +1394,20 @@ test-wayland-desktop: $(BIOS_IMG) $(FFS2_IMG) $(WAYLAND_NATIVE_ELF) $(WL_CLIENT_
 test-wayland-clipboard: $(BIOS_IMG) $(FFS2_IMG) $(WAYLAND_NATIVE_ELF) $(WL_DESKTOP_ELF) $(WL_CLIENT_ELF) $(HOSTFS_BIN)
 	@echo "== Wayland clipboard/data-device M1 (q35, virtio-gpu, QMP)"
 	@set -eu; python3 tests/wayland/clipboard_test.py
+
+# All-in-one full desktop product image: base + combined desktop/Firefox
+# payload + the real desktop packages (SDDM/GDM, Sway/GTK, Hyprland, GNOME,
+# Plasma, QuickShell/end-4) + Mesa + X11 helpers, with SDDM autostart.  The
+# prerequisites are heavy lane artifacts documented in docs/PACKAGING.md 6.0;
+# tools/full_image.py prints the missing input path if one is absent.
+full-image:
+	@echo "== all-in-one full desktop image (SDDM + all sessions + Firefox)"
+	@python3 tools/full_image.py
+
+test-full-image: $(BIOS_IMG) $(FFS2_IMG) $(HOSTFS_BIN) $(FFS2_TOOLS_STAMP)
+	@echo "== full-image SDDM autostart -> session list -> PAM login smoke (BIOS/QMP)"
+	@test -f build/ferrum-full-bios.img || { echo "missing build/ferrum-full-bios.img; run make full-image" >&2; exit 1; }
+	@set -eu; python3 tests/desktop/full_image_test.py
 
 $(WL_DESKTOP_ELF): $(WL_DESKTOP_SRCS)
 	@./user/desktop/build.sh
@@ -2782,6 +2796,8 @@ help:
 	@echo "  make test-wayland-tiling opt-in master/stack tiling, workspaces, floating (BIOS)"
 	@echo "  make test-wayland-desktop desktop protocols, multi-output, layer-shell, frame clock"
 	@echo "  make test-wayland-clipboard Wayland text selection handoff + desktop Notes copy/paste"
+	@echo "  make full-image    build the all-in-one SDDM + all sessions + Firefox image"
+	@echo "  make test-full-image SDDM autostart -> session list -> PAM login smoke (BIOS/QMP)"
 	@echo "  make test-desktop  native desktop toolkit/shell + QMP pixels/input (BIOS)"
 	@echo "  make test-de       .fpkg session/DE install + Sway/GTK3 session (BIOS)"
 	@echo "  make test-gui-shell  boot shipped image, type gui, require desktop pixels (BIOS)"

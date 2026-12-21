@@ -4,6 +4,32 @@ FerrumOS uses release tags for public drops. This file is a short index; the
 authoritative evidence and boundaries are in the owning document and the
 `RELEASE-NOTES.md` attached to each release.
 
+## 0.1.4 — full desktop alpha (2026-12-21)
+
+- **All-in-one full image** (`ferrum-0.1.4-full.img.xz`): boots into the
+  packaged SDDM Breeze greeter with one clean `ferrum` account and all eight
+  installed sessions selectable — native Ferrum Nocturne desktop, Hyprland
+  0.42/Aquamarine, Sway 1.9 + GTK3, GNOME Shell 46/Mutter, KDE Plasma 5.27,
+  end-4/QuickShell 0.3.2, Ferrum GTK and Ferrum X11/Xwayland — plus real
+  Firefox 160.0.1 with FFmpeg H.264/AAC/VP8/VP9/AV1 decoders, Mesa
+  softpipe/virgl, libpam, D-Bus, ALSA/PulseAudio, GTK3/GTK4 and Qt6.
+- Focused full-image smoke (BIOS/QEMU TCG): SDDM autostart, eight sessions
+  listed, typed PAM login into native desktop, Hyprland and X11 sessions,
+  `loginctl` visibility, QMP screenshots (`docs/media/full-image-*.png`).
+- SDDM now creates `/run/user/<uid>` and `/run/hypr` for Hyprland/end-4
+  before the credential switch; the session launcher rebases a compositor's
+  relative `--socket=NAME` onto the per-login runtime directory.  X11
+  helpers (`x11-launch`/`x11-wm`/`x11-probe`, dash) ship in the full image.
+- QuickShell's host libpam copy is isolated under `/lib/host` so the native
+  libpam/PAM stack is not overwritten; v2 package index validation accepts
+  255-byte path components.
+- Firefox window loads external `https://example.com/` over TLS 1.3/ALPN h2
+  and plays a local H.264/AAC MP4; YouTube playback is not claimed (blocked
+  by YouTube's server-side bot gate for this host IP).
+- Not included: Weston in the full image (its `wl_shm_pool.resize` uses
+  `mremap` on shared memfd pages, rejected by the Linux ABI); stale Weston
+  descriptor is dropped from the release image.
+
 ## 0.1.3 — first public alpha (2026-11-29)
 
 - Repository made public; README, media gallery, architecture diagram,

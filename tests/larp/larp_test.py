@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """`/bin/larp` gate: the honest LARP report on BIOS and UEFI.
 
-The report is a joke, but its numbers are not: the test checks the v0.1.3
+The report is a joke, but its numbers are not: the test checks the v0.1.4
 version string, the native ABI line, the live mount list, the session state
 and the machine-readable `--json` form.  It also proves `uname` was bumped in
 the same build, so the report cannot claim a release the kernel does not

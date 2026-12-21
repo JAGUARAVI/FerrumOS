@@ -409,9 +409,12 @@ def stage_end4(tree: str) -> None:
     shims = os.path.join(ROOT, "system", "quickshell", "qml-shims")
     if os.path.isdir(shims):
         copy_into(tree, shims, "lib/qt6/qml")
+    # The display manager and ferrum-session scan /usr/share/wayland-sessions
+    # (and its /disk mirror); a descriptor under share/wayland-sessions is
+    # invisible to SDDM and the session chooser.
     copy_into(tree, os.path.join(ROOT, "system", "sessions",
                                  "wayland-sessions", "end4.desktop"),
-              "share/wayland-sessions/end4.desktop")
+              "usr/share/wayland-sessions/end4.desktop")
     # end-4 uses the Quickshell IPC socket and per-user dirs; the launcher
     # wrapper makes the pinned config path explicit and finds `qs` on PATH.
     wrapper = os.path.join(ROOT, "system", "quickshell", "end4-session.sh")
@@ -454,7 +457,13 @@ def package_qt_runtime(out_dir: str, stage_root: str) -> list[str]:
         stage = make_stage(stage_root, name)
         total = 0
         for rel, src in group:
-            copy_into(stage, src, rel)
+            # The base FerrumOS image already owns the native libpam.so.0
+            # (and native pam modules) at /lib/libpam.so.0.  QuickShell links
+            # the host (glibc) libpam ABI, so keep that copy in a private
+            # directory that end4-session.sh prepends to LD_LIBRARY_PATH
+            # instead of clobbering the native PAM stack.
+            dst = "lib/host/libpam.so.0" if rel == "lib/libpam.so.0" else rel
+            copy_into(stage, src, dst)
             total += os.path.getsize(src)
         if suffix.startswith("qt6"):
             # Plugins belong to the Qt package (their library closure is

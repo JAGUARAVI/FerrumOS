@@ -180,11 +180,16 @@ def validate_sidecar(side: dict, path: str, parsed: dict) -> dict:
     if len(side_files) != len(parsed["files"]):
         raise IndexError_(f"{path}: file count does not match the package")
     by_path = {}
+    # FERRPKG2 raises the per-component path bound from 63 to 255 bytes (the
+    # shared-mime-info database has 65-byte MIME names such as
+    # vnd.openxmlformats-officedocument.presentationml.presentation.xml).
+    component_max = (mkpkg.MAX_COMPONENT2 if side_format == "fpkg-v2"
+                     else mkpkg.MAX_COMPONENT)
     for f in side_files:
         if not isinstance(f, dict):
             raise IndexError_(f"{path}: file entry is not an object")
         p = f.get("path")
-        if not isinstance(p, str) or not mkpkg.valid_rel_path(p):
+        if not isinstance(p, str) or not mkpkg.valid_rel_path(p, component_max):
             raise IndexError_(f"{path}: invalid file path")
         if p in by_path:
             raise IndexError_(f"{path}: duplicate file {p}")

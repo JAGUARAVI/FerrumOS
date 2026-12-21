@@ -131,6 +131,11 @@ struct SessionDesc {
     /// its payload lives under `/disk`.  dm publishes them as root before it
     /// switches to the account uid; a user session cannot create them.
     usr_links: String,
+    /// `X-Ferrum-Per-User-Runtime=true`: clients derive private sockets from
+    /// XDG_RUNTIME_DIR (Hyprland's IPC socket path is close to the AF_UNIX
+    /// limit), so give them /run/user/<uid> and hand the short /run/hypr
+    /// compositor directory to the account.
+    per_user_runtime: bool,
     x11: bool,
 }
 
@@ -501,6 +506,7 @@ fn parse_session(id: &str, x11: bool, data: &[u8]) -> Option<SessionDesc> {
     let mut try_exec: &[u8] = b"";
     let mut desktop_names: &[u8] = b"";
     let mut usr_links: &[u8] = b"";
+    let mut per_user_runtime = false;
     let mut ty: &[u8] = b"Application";
     let mut hidden = false;
     let mut no_display = false;
@@ -528,6 +534,9 @@ fn parse_session(id: &str, x11: bool, data: &[u8]) -> Option<SessionDesc> {
             b"TryExec" => try_exec = value,
             b"DesktopNames" => desktop_names = value,
             b"X-Ferrum-Usr-Links" => usr_links = value,
+            b"X-Ferrum-Per-User-Runtime" => {
+                per_user_runtime = value.eq_ignore_ascii_case(b"true")
+            }
             b"Type" => ty = value,
             b"Hidden" => hidden = value.eq_ignore_ascii_case(b"true"),
             b"NoDisplay" => no_display = value.eq_ignore_ascii_case(b"true"),
@@ -548,6 +557,7 @@ fn parse_session(id: &str, x11: bool, data: &[u8]) -> Option<SessionDesc> {
         try_exec: String::from_utf8_lossy(try_exec).to_string(),
         desktop_names: String::from_utf8_lossy(desktop_names).to_string(),
         usr_links: String::from_utf8_lossy(usr_links).to_string(),
+        per_user_runtime,
         x11,
     })
 }
@@ -638,6 +648,7 @@ fn scan_sessions() -> Vec<SessionDesc> {
             try_exec: String::new(),
             desktop_names: "Ferrum".to_string(),
             usr_links: String::new(),
+            per_user_runtime: false,
             x11: false,
         });
         sddm_log!("SDDM-SESSION-FALLBACK id=desktop");
@@ -1515,6 +1526,21 @@ fn parse_umask(s: &str) -> Option<u32> {
     if v > 0o777 { None } else { Some(v) }
 }
 
+/// The session's `XDG_RUNTIME_DIR`.  Descriptors that opt into a per-user
+/// runtime get the short freedesktop `/run/user/<uid>` directory (Hyprland's
+/// IPC socket path is close to the AF_UNIX `sun_path` limit); everything else
+/// keeps the historical `/tmp/ferrum-dm-session`.
+fn session_runtime_dir(auth: &Auth, desc: &SessionDesc) -> String {
+    let mut rdir = String::new();
+    if desc.per_user_runtime {
+        rdir.push_str("/run/user/");
+        rdir.push_str(&auth.uid.to_string());
+    } else {
+        rdir.push_str("/tmp/ferrum-dm-session");
+    }
+    rdir
+}
+
 fn build_session_env(
     auth: &Auth,
     session_id: &str,
@@ -1531,7 +1557,8 @@ fn build_session_env(
     env_set(&mut env, "XDG_SESSION_DESKTOP", &desc.id);
     env_set(&mut env, "XDG_CURRENT_DESKTOP", desc.current_desktop());
     env_set(&mut env, "DESKTOP_SESSION", &desc.id);
-    env_set(&mut env, "XDG_RUNTIME_DIR", "/tmp/ferrum-dm-session");
+    let rdir = session_runtime_dir(auth, desc);
+    env_set(&mut env, "XDG_RUNTIME_DIR", &rdir);
     env_set(&mut env, "WAYLAND_DISPLAY", socket);
     env_set(&mut env, "WAYLAND_SOCKET", socket);
     env_set(&mut env, "HOME", &auth.home);
@@ -1634,6 +1661,42 @@ fn run_session(dm: &mut Dm, auth: &Auth, desc: &SessionDesc) {
     publish_usr_links(desc);
     let pam_session = auth.session_id.clone();
     ensure_dir(SESSION_DIR, auth.uid, auth.gid);
+    // Per-user runtime directory.  The Hyprland/end-4 sessions use
+    // /run/user/<uid> as XDG_RUNTIME_DIR and the short /run/hypr directory
+    // for the nested compositor socket; /run is root-owned, so create and
+    // hand both to the account while sddm still has the root credential.
+    if desc.per_user_runtime {
+        let mut user_run = [0u8; 32];
+        let mut n = 0usize;
+        for b in b"/run/user/" {
+            user_run[n] = *b;
+            n += 1;
+        }
+        let mut digits = [0u8; 20];
+        let mut d = 0usize;
+        let mut v = auth.uid;
+        if v == 0 {
+            digits[0] = b'0';
+            d = 1;
+        } else {
+            while v > 0 {
+                digits[d] = b'0' + (v % 10) as u8;
+                v /= 10;
+                d += 1;
+            }
+        }
+        while d > 0 {
+            d -= 1;
+            if n < user_run.len() {
+                user_run[n] = digits[d];
+                n += 1;
+            }
+        }
+        let _ = mkdir(b"/run/user");
+        ensure_dir(&user_run[..n], auth.uid, auth.gid);
+        let _ = mkdir(b"/run/hypr");
+        ensure_dir(b"/run/hypr", auth.uid, auth.gid);
+    }
     if dm.comp == 0 || dm.socket_len == 0 {
         sddm_log!("SDDM-SESSION-FAIL no-compositor");
         release_auth(auth);
@@ -1713,7 +1776,7 @@ fn run_session(dm: &mut Dm, auth: &Auth, desc: &SessionDesc) {
             session_id,
             if desc.x11 { "x11" } else { "wayland" },
             desc.current_desktop(),
-            "/tmp/ferrum-dm-session",
+            session_runtime_dir(auth, desc),
             core::str::from_utf8(socket).unwrap_or("?")
         );
         for key in [

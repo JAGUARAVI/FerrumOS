@@ -22,7 +22,7 @@
 include!("../userlib.rs");
 include!("../tui.rs");
 
-const VERSION: &str = "0.1.3";
+const VERSION: &str = "0.1.4";
 const MAX: usize = 128;
 
 #[derive(Clone, Copy)]
